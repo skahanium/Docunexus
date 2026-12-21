@@ -93,7 +93,7 @@ struct PageData {
 
 struct Placed {
     x: f32,
-    baseline: f32,
+    top: f32,
     ch: char,
 }
 
@@ -107,8 +107,8 @@ fn cell_origin(col: usize, row: usize) -> (f32, f32) {
     (MARGIN_LEFT + col as f32 * CELL_W, MARGIN_TOP + row as f32 * CELL_H)
 }
 
-fn baseline_in_row(m: &Metrics, row_top: f32) -> f32 {
-    row_top + (CELL_H - (m.ascent + m.descent)) / 2.0 + m.ascent
+fn line_top_in_row(m: &Metrics, row_top: f32) -> f32 {
+    row_top + (CELL_H - (m.ascent + m.descent)) / 2.0
 }
 
 /// 我们的网格排版：逐字算出位置，满行折到下一行。cpui 不参与断行。
@@ -139,7 +139,7 @@ fn place_paragraph(
             break;
         }
         let row_top = MARGIN_TOP + row as f32 * CELL_H;
-        out.push(Placed { x: pen, baseline: baseline_in_row(&m, row_top), ch });
+        out.push(Placed { x: pen, top: line_top_in_row(&m, row_top), ch });
         pen += advance;
     }
     out
@@ -156,7 +156,7 @@ fn push_paragraph(
     for p in place_paragraph(system, font, col, row, text) {
         cmds.push(Cmd::Text {
             font,
-            at: (p.x, p.baseline),
+            at: (p.x, p.top),
             text: p.ch.to_string(),
             color: Color::hex(INK),
         });
@@ -227,7 +227,7 @@ fn measure_page(fonts: &Fonts, system: &FontSystem) -> PageData {
         let (x, y) = cell_origin(col, row);
         cmds.push(Cmd::Text {
             font: body,
-            at: (x, baseline_in_row(&m, y)),
+            at: (x, line_top_in_row(&m, y)),
             text: ch.to_string(),
             color: Color::hex(INK),
         });
@@ -744,7 +744,8 @@ impl App for WindowProbe {
                 p.line((0.0, 0.0), (0.0, h), 1.0, border);
                 p.line((w, 0.0), (w, h), 1.0, border);
                 let ink = if had_text { Color::hex(0x1C232B) } else { Color::hex(0x5F6B7A) };
-                p.text(Font::ui(14.0), (8.0, h * 0.5 + 5.0), shown.as_str(), ink);
+                let text_top = (h - 18.0) * 0.5;
+                p.text(Font::ui(14.0), (8.0, text_top), shown.as_str(), ink);
             });
             if let Some(ime) = ui.ime_on(&editor) {
                 self.note.push_str(ime.text());
