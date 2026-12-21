@@ -1,0 +1,9 @@
+# 工具链与编辑器
+.zcode/
+target/
+*.rs.bk
+
+# 操作系统
+Thumbs.db
+Desktop.ini
+.DS_Store
