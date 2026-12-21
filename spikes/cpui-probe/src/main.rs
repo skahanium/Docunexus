@@ -724,18 +724,39 @@ struct WindowProbe {
 impl App for WindowProbe {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         ui.column().w_fill().h_fill().p(12).gap(8).children(|ui| {
-            ui.text("滚轮翻页；点下面的输入条后用中文输入法打字，验证 IME 能否上屏").muted();
+            ui.text("IME 测试：点下面的输入条，用中文输入法打字；字应出现在框里，候选框不遮挡输入条").muted();
+
+            // 输入条放在滚动区之前并画出来，否则只有一个透明画布，看不见。
+            let shown = if self.note.is_empty() {
+                "点这里，然后用中文输入法打字…".to_string()
+            } else {
+                self.note.clone()
+            };
+            let had_text = !self.note.is_empty();
+            let editor = ui.canvas(Sizing::FILL, 36).ime().paint(|p| {
+                let (w, h) = p.size();
+                let focused = p.response().focused();
+                let bg = Color::hex(0xFFFFFF);
+                let border = if focused { Color::hex(0x1C232B) } else { Color::hex(0x8A94A6) };
+                p.rect(Rect::new(0.0, 0.0, w, h), bg);
+                p.line((0.0, 0.0), (w, 0.0), 1.0, border);
+                p.line((0.0, h), (w, h), 1.0, border);
+                p.line((0.0, 0.0), (0.0, h), 1.0, border);
+                p.line((w, 0.0), (w, h), 1.0, border);
+                let ink = if had_text { Color::hex(0x1C232B) } else { Color::hex(0x5F6B7A) };
+                p.text(Font::ui(14.0), (8.0, h * 0.5 + 5.0), shown.as_str(), ink);
+            });
+            if let Some(ime) = ui.ime_on(&editor) {
+                self.note.push_str(ime.text());
+            }
+            ui.text(format_args!("输入法上屏：{}", self.note));
+
             let pages = &self.pages;
             ui.scroll().w_fill().h_fill().children(|ui| {
                 for page in pages {
                     ui.canvas(PAGE_W, PAGE_H).paint(|p| replay(p, page));
                 }
             });
-            let editor = ui.canvas(Sizing::FILL, 28).ime().paint(|_| {});
-            if let Some(ime) = ui.ime_on(&editor) {
-                self.note.push_str(ime.text());
-            }
-            ui.text(format_args!("输入法上屏：{}", self.note));
         });
     }
 }
