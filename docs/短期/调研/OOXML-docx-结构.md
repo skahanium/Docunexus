@@ -1,0 +1,421 @@
+# OOXML docx 结构调研
+
+> 类型：短期
+> 状态：生效
+> 创建：2026-12-21
+> 最后更新：2026-12-21
+> **服务阶段**：docx 后端实现（**未结束**）
+> 关联：[ADR-0005](../../长期/ADR/0005-docx走语义路径由Word排版.md)、[ADR-0007](../../长期/ADR/0007-docx手写OOXML与最小ZIPwriter.md)、[公文版式规范.md](../../长期/公文版式规范.md)
+
+## 1. 本文档的寿命
+
+**服务阶段未结束，结束后本文档即删除。** 阶段关闭的条件：
+
+- `dnx-docx` 实现完成，生成的 docx 用 Word 打开验证通过
+- V-06 / V-07 关闭（`linePitch=579` / `charSpace=-848` 实测结果确定）
+
+阶段结束时，先把结论提炼进 ADR-0007、[公文版式规范.md](../../长期/公文版式规范.md) 或代码注释，再删除本文档。
+
+**调研日期：2026-12-21。** 本文所有数值来自 OOXML schema / ISO 文本与算术推导，**没有任何 Word 生成的文件可供对照**。
+
+## 2. 单位
+
+所有 `w:pgSz` / `w:pgMar` 值是 **twips**（二十分之一磅；1 英寸 = 1440 twips；1 毫米 = 56.6929 twips）。
+
+- `w:ST_TwipsMeasure` = "Twentieths of a Point"
+- `w:sz` 是 `ST_HpsMeasure` = **半磅**
+- `w:pBdr` 的 `w:sz` 是 **1/8 磅**
+
+## 3. 页面设置
+
+| 项 | 毫米 | twips（精确） | 采用 |
+|---|---|---|---|
+| 页宽 | 210 | 11905.5 | **11906** |
+| 页高 | 297 | 16838.6 | **16838** |
+| 上边距（天头） | 37 | 2097.6 | **2098** |
+| 下边距 | 35 | 1984.3 | **1984** |
+| 左边距（订口） | 28 | 1587.4 | **1587** |
+| 右边距 | 26 | 1474.0 | **1474** |
+
+版心：11906 − 1587 − 1474 = **8845 twips = 156.02 mm**；16838 − 2098 − 1984 = **12756 twips = 225.01 mm**。与 156×225 mm 误差 0.02 mm（标准对页边距容差 ±1 mm）。
+
+```xml
+<w:sectPr>
+  <w:pgSz w:w="11906" w:h="16838"/>
+  <w:pgMar w:top="2098" w:right="1474" w:bottom="1984" w:left="1587"
+           w:header="851" w:footer="1227" w:gutter="0"/>
+  <w:cols w:space="425"/>
+  <w:docGrid w:type="linesAndChars" w:linePitch="579" w:charSpace="-848"/>
+</w:sectPr>
+```
+
+**未核实**：真实公文模板里见过 `w:top="2098" w:right="1474" w:bottom="1985" w:left="1588"`（向上取整变体），版心 8844×12755 twips = 156.00×224.99 mm。两套都行，**选定一套并保持版心精确**即可。
+
+## 4. 文档网格（28 字 × 22 行）
+
+元素：`w:sectPr` 的 `w:docGrid`。
+
+### 4.1 属性语义
+
+- `w:type` — `ST_DocGrid`：`default`（无网格）、`lines`（仅行网格）、`linesAndChars`（行与字符网格）、`snapToChars`（仅字符网格）。要"指定行和字符网格"用 **`linesAndChars`**
+- `w:linePitch` — **twips**，"specifies the number of lines to be allowed on the document grid … in twentieths of a point, and defines the pitch for each line"
+- `w:charSpace` — ECMA 原文："This attribute's value shall be specified by **multiplying the difference between the desired character pitch and the character pitch for that character in the font size of the Normal font by 4096**"。ISO 示例：Normal 11 磅、期望 pitch 21 磅 → `w:charSpace="40960"`（= 10 磅 × 4096），即**单位是 1/4096 磅**
+
+### 4.2 推导
+
+```
+行：linePitch = 12756 / 22 = 579.8  →  579 twips（29.0 磅）
+    22 × 579 = 12738 ≤ 12756  ✓
+    22 × 580 = 12760 > 12756  ✗（差 5 twips，避免）
+
+字符：pitch = 156mm / 28 = 5.5714mm = 15.793 磅 = 315.9 twips
+     Normal 字体 = 3 号 = 16 磅
+     charSpace = 4096 × (15.793 − 16) = 4096 × (−0.207) = −848
+```
+
+```xml
+<w:docGrid w:type="linesAndChars" w:linePitch="579" w:charSpace="-848"/>
+```
+
+### 4.3 关键陷阱
+
+**`charSpace` 锚定在 Normal 样式的字号上，不是 run 的字号。** 必须把 `w:docDefaults` / `Normal` 样式设成 `w:sz w:val="32"`（16 磅），否则网格算错。
+
+### 4.4 `w:snapToGrid` 的两个层级
+
+这是**两个不同的元素**：
+
+- **段落级**（`w:pPr/w:snapToGrid`）：文档网格的**行距**是否加到每一行。如果样式层级里从未设置，段落**默认使用**网格
+- **run 级**（`w:rPr/w:snapToGrid`）：文档网格的**字符间距**是否应用于该 run。默认（从未设置）= 对齐网格。拉丁文本占两个网格单位，"placed in the center of those two units"
+
+按 ECMA，段落如果设置 `w:spacing w:lineRule="exact"`，或设置 `w:snapToGrid w:val="0"`，则**覆盖**网格行距。
+
+```xml
+<!-- 让拉丁/数字 run 不受字符网格约束 -->
+<w:r><w:rPr><w:snapToGrid w:val="0"/></w:rPr><w:t>ABC</w:t></w:r>
+```
+
+## 5. 固定行距（28.9 磅）
+
+`w:spacing` 属性：`w:before`、`w:beforeLines`、`w:beforeAutospacing`、`w:after`、`w:afterLines`、`w:afterAutospacing`、`w:line`（`ST_SignedTwipsMeasure`，twips）、`w:lineRule`。
+
+`w:lineRule` 取值：**`auto` / `exact` / `atLeast`**
+
+28.9 磅 × 20 = **578 twips**：
+
+```xml
+<w:pPr>
+  <w:snapToGrid w:val="0"/>
+  <w:spacing w:line="578" w:lineRule="exact"/>
+  <w:ind w:firstLineChars="200"/>
+  <w:jc w:val="both"/>
+</w:pPr>
+```
+
+22 行 × 578 = 12716 twips ≤ 12756 可用高度 → **恰好 22 行**（第 23 行需要 13294）。
+
+`w:lineRule="exact"` 意味着行框恰好 578 twips，与字形高度无关——16 磅仿宋（320 twips em）仍放得下。
+
+## 6. 奇偶页码
+
+### 6.1 `word/settings.xml`
+
+需要 `<w:evenAndOddHeaders/>`。
+
+ISO 原文："if the val attribute is set to true, then each section shall use an odd page header for all odd numbered pages and an even page header for all even numbered pages (**counting each page in the section starting from one, regardless of the page numbering settings**)"
+
+省略时默认 false，偶数页脚被忽略。
+
+**`CT_Settings` 的子元素顺序敏感。** `w:evenAndOddHeaders` 是 99 个子元素中的**第 48 个**——在 `w:defaultTableStyle`（47）之后、`w:bookFoldRevPrinting`（49）之前。`w:characterSpacingControl` 是 61，`w:compat` 是 81，`w:rsids` 是 83，`w:themeFontLang` 是 87。
+
+```xml
+<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:zoom w:percent="100"/>
+  <w:defaultTabStop w:val="420"/>
+  <w:evenAndOddHeaders/>
+  <w:characterSpacingControl w:val="compressPunctuation"/>
+  <w:compat/>
+  <w:themeFontLang w:val="en-US" w:eastAsia="zh-CN"/>
+</w:settings>
+```
+
+### 6.2 `w:footerReference`
+
+`w:type` ∈ `default`（奇数页）、`even`、`first`。
+
+ISO：开启 `evenAndOddHeaders` 后，`type="default"` 用于"all subsequent **odd** pages"。
+
+关系类型 URI：`http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer`，TargetMode Internal。
+
+```xml
+<w:sectPr>
+  <w:footerReference w:type="default" r:id="rId7"/>   <!-- 奇数页 → 右 -->
+  <w:footerReference w:type="even"    r:id="rId8"/>   <!-- 偶数页 → 左 -->
+  <w:footerReference w:type="first"   r:id="rId9"/>   <!-- 仅当同时有 <w:titlePg/> -->
+  <w:pgSz .../>
+  ...
+</w:sectPr>
+```
+
+**不要发 `w:titlePg`**，除非首页要不同（国标把第 1 页当奇数页 → 居右）。
+
+### 6.3 `w:pgNumType`
+
+属性 `w:fmt`（`ST_NumberFormat`，如 `decimal`）、`w:start`、`w:chapStyle`、`w:chapSep`。
+
+- **连续编页：完全省略 `w:pgNumType`**（或发出但不带 `w:start`）
+- **重新编页**：`<w:pgNumType w:fmt="decimal" w:start="1"/>`
+
+**未核实**：`w:start` 的 SDK 属性页没有 ISO 备注，无法引用 ECMA 关于"省略即继续"的原句；这是 Word 文档化的行为。
+
+### 6.4 页脚几何
+
+国标：页码在版心下边缘之下 7 毫米；单页码居右空一字，双页码居左空一字；4 号半角宋体 = 14 磅 → `w:sz w:val="28"`。
+
+版心底 = 297 − 35 = 262 mm（距页顶）→ 页脚行顶在 269 mm → **距页底 28 毫米**。按约 6 mm 的页脚行高，`w:footer ≈ 28 − 6 = 22 mm ≈ 1247 twips`。
+
+```xml
+<!-- word/footer1.xml：奇数页 -->
+<w:p>
+  <w:pPr>
+    <w:spacing w:line="240" w:lineRule="auto"/>
+    <w:ind w:rightChars="100"/>
+    <w:jc w:val="right"/>
+  </w:pPr>
+  <w:r><w:rPr><w:rFonts w:ascii="宋体" w:hAnsi="宋体" w:eastAsia="宋体"/><w:sz w:val="28"/><w:szCs w:val="28"/></w:rPr><w:t>—</w:t></w:r>
+  <!-- PAGE 域，见第 8 节 -->
+</w:p>
+```
+
+偶数页页脚相同，把 `w:ind w:rightChars="100"` 换成 `w:ind w:leftChars="100"`、`w:jc` 换成 `left`。
+
+**未核实**：`w:leftChars` / `w:rightChars` 的单位。datypic 只说"in character units"；从 Word 对 2 字符缩进发出 `w:firstLineChars="200"` 推断单位是 **1/100 字符**，但没找到原句。
+
+## 7. 分节
+
+**ISO 原文确认**：
+
+> "For any other section the properties are stored as a child element of the paragraph element corresponding to the **last paragraph in the given section**… For the final section, this information is stored as the **last child element of the body element**."
+
+```xml
+<w:body>
+  <!-- 正文节 -->
+  <w:p>…正文…</w:p>
+  <w:p>
+    <w:pPr>
+      <w:sectPr>                      <!-- 分节符：前一个节的属性 -->
+        <w:footerReference w:type="default" r:id="rId7"/>
+        <w:footerReference w:type="even"    r:id="rId8"/>
+        <w:type w:val="nextPage"/>
+        <w:pgSz w:w="11906" w:h="16838"/>
+        <w:pgMar w:top="2098" w:right="1474" w:bottom="1984" w:left="1587"
+                 w:header="851" w:footer="1227" w:gutter="0"/>
+        <w:cols w:space="425"/>
+        <w:docGrid w:type="linesAndChars" w:linePitch="579" w:charSpace="-848"/>
+      </w:sectPr>
+    </w:pPr>
+  </w:p>
+
+  <!-- 附件节 -->
+  <w:p>…附件内容…</w:p>
+
+  <w:sectPr>                          <!-- 最后一节：body 的直接子元素，必须是最后一个 -->
+    <w:footerReference w:type="default" r:id="rId7"/>
+    <w:footerReference w:type="even"    r:id="rId8"/>
+    <w:type w:val="nextPage"/>
+    <w:pgSz …/><w:pgMar …/><w:cols …/><w:docGrid …/>
+  </w:sectPr>
+</w:body>
+```
+
+### 7.1 规则
+
+- 携带 `w:sectPr` 的段落**属于它所终结的那个节**，不是下一节的一部分
+- 要让附件从新页开始：把分节符放在正文末尾的（空）段落上，和/或给**下一节**的 `sectPr` 设 `<w:type w:val="nextPage"/>`。`ST_SectionMark` 取值：`nextPage`、`nextColumn`、`continuous`、`evenPage`、`oddPage`
+- `w:pPr` 里的 `w:sectPr` 必须在 `w:rPr` **之后**、`w:pPrChange` **之前**
+- **每节的 `sectPr` 必须完整**——页面尺寸、页边距、网格**不继承**自上一节；页眉页脚在省略 `footerReference` 时**才继承**（这条在 ISO 原文里明确）
+- 省略 `w:pgNumType` 则页码跨节连续
+
+## 8. 元素顺序（Word 严格）
+
+### 8.1 `w:document`（`CT_Document`）
+
+`w:background?` 然后 `w:body?`（无属性）
+
+### 8.2 `w:body`（`CT_Body`）
+
+任意数量的块级元素（`w:p`、`w:tbl`、`w:sdt`、`w:customXml`、`w:altChunk`、书签/权限/校对标记、`w:ins`/`w:del`、`m:oMath`），顺序任意，然后 **`w:sectPr?` 作为最后一个子元素**（最多 1 个）
+
+### 8.3 `w:p`（`CT_P`）
+
+`w:pPr?` **在最前**，然后 0..* 个段落内容（`w:r`、`w:fldSimple`、`w:hyperlink`、`w:bookmarkStart/End`、`w:proofErr`、`w:ins`、`w:del`、`w:sdt`、`m:oMath`、…）
+
+### 8.4 `w:r`（`CT_R`）
+
+`w:rPr?` **在最前**，然后 0..* 个 run 内容：`w:br`、`w:t`、`w:delText`、`w:instrText`、`w:fldChar`、`w:tab`、`w:sym`、`w:cr`、`w:drawing`、`w:pict`、`w:object`、`w:ruby`、`w:footnoteReference`、`w:lastRenderedPageBreak`、…
+
+### 8.5 `w:pPr`（`CT_PPr`）— 顺序强制
+
+```
+pStyle, keepNext, keepLines, pageBreakBefore, framePr, widowControl, numPr,
+suppressLineNumbers, pBdr, shd, tabs, suppressAutoHyphens, kinsoku, wordWrap,
+overflowPunct, topLinePunct, autoSpaceDE, autoSpaceDN, bidi, adjustRightInd,
+snapToGrid, spacing, ind, contextualSpacing, mirrorIndents, suppressOverlap,
+jc, textDirection, textAlignment, textboxTightWrap, outlineLvl, divId, cnfStyle,
+rPr, sectPr, pPrChange
+```
+
+全部 0..1，**顺序强制**。
+
+### 8.6 `w:rPr`（`CT_RPr`）— 顺序强制
+
+```
+rStyle, rFonts, b, bCs, i, iCs, caps, smallCaps, strike, dstrike, outline, shadow,
+emboss, imprint, noProof, snapToGrid, vanish, webHidden, color, spacing, w, kern,
+position, sz, szCs, highlight, u, effect, bdr, shd, fitText, vertAlign, rtl, cs,
+em, lang, eastAsianLayout, specVanish, oMath, rPrChange
+```
+
+`w:pPr` 里的 `w:rPr`（`CT_ParaRPr`）是同一份列表，前面加 `w:ins?`、`w:del?`、`w:moveFrom?`、`w:moveTo?`，后面加 `w:rPrChange?`。
+
+### 8.7 `w:sectPr`（`CT_SectPr`）
+
+```
+(headerReference | footerReference)*     <!-- choice，最多 6 个，可任意交错 -->
+footnotePr, endnotePr, type, pgSz, pgMar, paperSrc, pgBorders, lnNumType,
+pgNumType, cols, formProt, vAlign, noEndnote, titlePg, textDirection, bidi,
+rtlGutter, docGrid, printerSettings, sectPrChange
+```
+
+属性（全部可选）：`w:rsidR`、`w:rsidRPr`、`w:rsidDel`、`w:rsidSect`。
+
+### 8.8 其他
+
+- `w:pBdr` → `top, left, bottom, right, between, bar`
+- `w:jc` 取值（ECMA-376 第一版）：`left, center, right, both, distribute, mediumKashida, numTab, highKashida, lowKashida, thaiDistribute`。**`start`/`end` 不在第一版枚举里**
+
+## 9. 字体与字号
+
+`w:rFonts` 属性：`w:ascii`、`w:hAnsi`、`w:eastAsia`、`w:cs`（全部 `ST_String`），加 `w:hint`（`default` / `eastAsia` / `cs`）。
+
+`w:sz` 是**半磅**：3 号（16 磅）→ `w:val="32"`；2 号（22 磅）→ `44`；4 号（14 磅）→ `28`。
+
+```xml
+<!-- 正文 3 号仿宋 -->
+<w:r>
+  <w:rPr>
+    <w:rFonts w:ascii="仿宋" w:hAnsi="仿宋" w:eastAsia="仿宋" w:cs="仿宋" w:hint="eastAsia"/>
+    <w:sz w:val="32"/>
+    <w:szCs w:val="32"/>
+  </w:rPr>
+  <w:t>各地区、各部门要认真贯彻执行。</w:t>
+</w:r>
+```
+
+**建议**在 `styles.xml` 的 `w:docDefaults` 里设 `<w:lang w:val="en-US" w:eastAsia="zh-CN" w:bidi="ar-SA"/>`，`Normal` 样式设 `w:sz w:val="32"`（**网格计算需要**，见 4.3）。
+
+**注意**：把 `w:ascii` / `w:hAnsi` 也设成中文字体名，可以防止中文 run 里的拉丁字母和数字回退到 Times New Roman。
+
+## 10. PAGE 域
+
+复杂域：`begin` → `instrText` → `separate` → 结果 → `end`。
+
+`w:fldCharType` 取值是 **`begin` / `separate` / `end`**（ISO 散文里有一处写"start"，但枚举值是 `begin`）。
+
+**未闭合的域会被完全忽略，所以必须闭合。**
+
+```xml
+<w:p>
+  <w:pPr><w:ind w:rightChars="100"/><w:jc w:val="right"/></w:pPr>
+
+  <w:r><w:rPr><w:rFonts w:ascii="宋体" w:hAnsi="宋体" w:eastAsia="宋体"/><w:sz w:val="28"/></w:rPr>
+    <w:t>—</w:t></w:r>
+
+  <w:r><w:rPr><w:rFonts w:ascii="宋体" w:hAnsi="宋体" w:eastAsia="宋体"/><w:sz w:val="28"/></w:rPr>
+    <w:fldChar w:fldCharType="begin"/></w:r>
+  <w:r><w:rPr><w:rFonts w:ascii="宋体" w:hAnsi="宋体" w:eastAsia="宋体"/><w:sz w:val="28"/></w:rPr>
+    <w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>
+  <w:r><w:rPr><w:rFonts w:ascii="宋体" w:hAnsi="宋体" w:eastAsia="宋体"/><w:sz w:val="28"/></w:rPr>
+    <w:fldChar w:fldCharType="separate"/></w:r>
+  <w:r><w:rPr><w:rFonts w:ascii="宋体" w:hAnsi="宋体" w:eastAsia="宋体"/><w:sz w:val="28"/></w:rPr>
+    <w:t>1</w:t></w:r>                              <!-- 缓存结果，Word 会重算 -->
+  <w:r><w:rPr><w:rFonts w:ascii="宋体" w:hAnsi="宋体" w:eastAsia="宋体"/><w:sz w:val="28"/></w:rPr>
+    <w:fldChar w:fldCharType="end"/></w:r>
+
+  <w:r><w:rPr><w:rFonts w:ascii="宋体" w:hAnsi="宋体" w:eastAsia="宋体"/><w:sz w:val="28"/></w:rPr>
+    <w:t>—</w:t></w:r>
+</w:p>
+```
+
+`w:instrText` 需要 `xml:space="preserve"` 以保留前后空格；`w:t` 如果有前后空格也需要。
+
+数字两侧的"一字线"通常是宋体里的字面 `—`（U+2014）；也可以用全角 `－`（U+FF0D），或用带下边框的空 run。
+
+## 11. 版记
+
+**OOXML 没有"版记"元素**，它是普通段落（或表格）加上横跨版心宽度的分隔线。
+
+用段落边框的稳妥做法：
+
+```xml
+<w:p>
+  <w:pPr>
+    <w:pBdr>
+      <w:top w:val="single" w:sz="6" w:space="1" w:color="000000"/>
+    </w:pBdr>
+    <w:spacing w:line="312" w:lineRule="exact"/>
+    <w:ind w:firstLineChars="200"/>
+    <w:rPr><w:rFonts w:ascii="宋体" w:hAnsi="宋体" w:eastAsia="宋体"/><w:sz w:val="28"/></w:rPr>
+  </w:pPr>
+  <w:r><w:rPr><w:rFonts w:ascii="宋体" w:hAnsi="宋体" w:eastAsia="宋体"/><w:sz w:val="28"/></w:rPr>
+    <w:t>抄送：各省、自治区、直辖市人民政府，国务院各部委、各直属机构。</w:t></w:r>
+</w:p>
+
+<w:p>
+  <w:pPr>
+    <w:pBdr>
+      <w:top w:val="single" w:sz="6" w:space="1" w:color="000000"/>
+      <w:bottom w:val="single" w:sz="6" w:space="1" w:color="000000"/>
+    </w:pBdr>
+    <w:tabs><w:tab w:val="right" w:pos="8845"/></w:tabs>
+    <w:spacing w:line="312" w:lineRule="exact"/>
+    <w:ind w:firstLineChars="100" w:rightChars="100"/>
+    <w:rPr><w:rFonts w:ascii="宋体" w:hAnsi="宋体" w:eastAsia="宋体"/><w:sz w:val="28"/></w:rPr>
+  </w:pPr>
+  <w:r><w:rPr><w:rFonts w:ascii="宋体" w:hAnsi="宋体" w:eastAsia="宋体"/><w:sz w:val="28"/></w:rPr>
+    <w:t>××省人民政府办公厅</w:t></w:r>
+  <w:r><w:rPr><w:rFonts w:ascii="宋体" w:hAnsi="宋体" w:eastAsia="宋体"/><w:sz w:val="28"/></w:rPr>
+    <w:tab/><w:t>2012年4月16日印发</w:t></w:r>
+</w:p>
+```
+
+## 12. 打包
+
+每个页脚需要在 `word/_rels/document.xml.rels` 里有条目：
+
+```xml
+<Relationship Id="rId7"
+  Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer"
+  Target="footer1.xml"/>
+```
+
+并在 `[Content_Types].xml` 里有 Override：
+
+```xml
+<Override PartName="/word/footer1.xml"
+  ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>
+```
+
+## 13. 未能核实的项
+
+调研时明确标注为未核实，**实现时必须实测**：
+
+| # | 内容 |
+|---|---|
+| 1 | **GB/T 9704-2012 条文**。标准确认存在且现行（国标全文公开系统可查到），但全文在 JS 渲染的查看器后面，搜索引擎与百科全部被挡。**本文所有国标数值（页边距、156×225、28×22、3 号=16 磅、28.9 磅、4 号半角宋体页码、7 毫米偏移、单页码居右双页码居左、版记内容）来自委托方提供的说明与通行实践，不是抓取到的权威来源** |
+| 2 | **Word 自己的 twip 取整**：页边距（2098/1984/1587 vs 2098/1985/1588）与 `linePitch`（579 vs 580）——只有算术，没有 Word 生成的文件对照 |
+| 3 | **`w:header` / `w:footer` 的度量语义**——MS 属性名是"Spacing to Top of Header" / "Spacing to Bottom of Footer"，但 ECMA 散文没抓到；7 毫米页码位置是基于该假设的推算 |
+| 4 | **`w:pgNumType w:start` 的延续语义**——SDK 页面没有 ISO 备注；"省略即继续"是 Word 文档化的行为，不是引用的条文 |
+| 5 | **`w:leftChars` / `w:rightChars` / `w:firstLineChars` 的单位**——datypic 只说"in character units"；1/100 字符是从 Word 发出 `firstLineChars="200"` 推断的 |
+| 6 | **`linePitch=579` + `charSpace=-848` 是否真让 Word 显示每页 22 行、每行 28 字**——需要 Word 往返测试 |
+| 7 | **负 `charSpace` 的接受度**——公式允许（差值可为负），真实文件里也见过，但没找到明确说明 Word 接受负值的来源 |
