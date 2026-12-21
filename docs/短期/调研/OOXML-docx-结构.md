@@ -12,7 +12,7 @@
 **服务阶段未结束，结束后本文档即删除。** 阶段关闭的条件：
 
 - `dnx-docx` 实现完成，生成的 docx 用 Word 打开验证通过
-- S1.1 探针通过：Word 可正常打开、每页 22 行、22 磅标题是否被裁切有结论
+- ~~S1.1 探针通过：Word 可正常打开、每页 22 行、22 磅标题是否被裁切有结论~~ **已满足（2026-12-21）**
 
 > 2026-12-21 提示：版头（红头、发文字号、密级、紧急程度）、主送、抄送、印发机关与印发日期、版记**不再生成**（[ADR-0014](../../长期/ADR/0014-只做正文版式不做版头版记.md)）。本文档中这些要素的 OOXML 写法（尤其 §11 版记）保留备查，实现时不要照做。
 >
@@ -20,7 +20,9 @@
 
 阶段结束时，先把结论提炼进 ADR-0007、[公文版式规范.md](../../长期/公文版式规范.md) 或代码注释，再删除本文档。
 
-**调研日期：2026-12-21。** 本文所有数值来自 OOXML schema / ISO 文本与算术推导，**没有任何 Word 生成的文件可供对照**。
+**调研日期：2026-12-21。** 本文数值来自 OOXML schema / ISO 文本与算术推导。
+
+**2026-12-21 补充**：S1.1 已用 Word 16.0 实测回读，并只读检视了一份真实公文对照件（WPS 产出）。经实测确认或修正的条目在正文与 §13 中标注；其余仍只有算术与 schema 依据。
 
 ## 2. 单位
 
@@ -119,7 +121,26 @@
 
 22 行 × 576 = 12672 twips ≤ 12756 可用高度 → **恰好 22 行**（第 23 行需要 13248）。
 
-`w:lineRule="exact"` 意味着行框恰好 576 twips，与字形高度无关——16 磅仿宋（320 twips em）仍放得下；**22 磅标题则可能被裁切**，S1.1 实测。
+`w:lineRule="exact"` 意味着行框恰好 576 twips，与字形高度无关——16 磅仿宋（320 twips em）仍放得下；22 磅标题**实测不裁切**（`exact` 与 `atLeast` 的段间步进同为 28.8 磅），标题与正文统一用 `exact`。
+
+### 5.1 `docDefaults` 必须写 `pPrDefault`（实测陷阱）
+
+`w:docDefaults` 的内容模型是 `w:rPrDefault` → `w:pPrDefault`（顺序固定）。只写 `rPrDefault` 时，**Word 套用内置 Normal 默认**：段后 8 磅（`w:after="160"`）、行距 1.08（`w:line="259" w:lineRule="auto"`）。
+
+S1.1 实测：段落 `w:spacing` 只写 `w:line` / `w:lineRule` 时，`w:after` 仍从默认继承 → 每段多 8 磅 → 28.8 磅固定行距下每页只剩 **17 行**（应为 22）。
+
+必须显式写：
+
+```xml
+<w:docDefaults>
+  <w:rPrDefault><w:rPr>…</w:rPr></w:rPrDefault>
+  <w:pPrDefault><w:pPr>
+    <w:spacing w:after="0" w:line="240" w:lineRule="auto"/>
+  </w:pPr></w:pPrDefault>
+</w:docDefaults>
+```
+
+实测口径：段落写 `<w:spacing w:line="576" w:lineRule="exact"/>` 而不写 `w:after` 时，Word 报告该段 `SpaceAfter = 8` 磅——未写的属性从默认继承，不会因为同一元素上写了 `w:line` 就清零。
 
 ## 6. 奇偶页码
 
@@ -418,9 +439,9 @@ rtlGutter, docGrid, printerSettings, sectPrChange
 | # | 内容 |
 |---|---|
 | 1 | **GB/T 9704-2012 条文**。标准确认存在且现行（国标全文公开系统可查到），但全文在 JS 渲染的查看器后面，搜索引擎与百科全部被挡。**本文所有国标数值（页边距、156×225、28×22、3 号=16 磅、28.9 磅、4 号半角宋体页码、7 毫米偏移、单页码居右双页码居左、版记内容）来自委托方提供的说明与通行实践，不是抓取到的权威来源** |
-| 2 | **Word 自己的 twip 取整**：页边距（2098/1984/1587 vs 2098/1985/1588）与 `linePitch`（579 vs 580）——只有算术，没有 Word 生成的文件对照。**由 S1.1 的对照件解决**（`linePitch` 已因 ADR-0016 不再使用） |
-| 3 | **`w:header` / `w:footer` 的度量语义**——MS 属性名是"Spacing to Top of Header" / "Spacing to Bottom of Footer"，但 ECMA 散文没抓到；7 毫米页码位置是基于该假设的推算 |
+| 2 | ~~**Word 自己的 twip 取整**~~ **已解决**（S1.1）：对照件用下 1985 / 左 1588（向上取整），我们用 1984 / 1587（四舍五入），差 1 twip，未采纳；`linePitch` 已因 ADR-0016 不再使用 |
+| 3 | **`w:header` / `w:footer` 的度量语义**——**部分解决**（S1.1）：写入 851 / 1227 后 Word 回读 `HeaderDistance` / `FooterDistance` 正好是 42.55 / 61.35 磅，即语义就是"页面边缘到页眉顶 / 页脚底的距离"。**7 毫米页码位置仍是基于该语义的推算**，留到 S1.8 实测 |
 | 4 | **`w:pgNumType w:start` 的延续语义**——SDK 页面没有 ISO 备注；"省略即继续"是 Word 文档化的行为，不是引用的条文 |
-| 5 | **`w:leftChars` / `w:rightChars` / `w:firstLineChars` 的单位**——datypic 只说"in character units"；1/100 字符是从 Word 发出 `firstLineChars="200"` 推断的 |
+| 5 | ~~**`w:leftChars` / `w:rightChars` / `w:firstLineChars` 的单位**~~ **已解决**（S1.1）：`w:rightChars="100"` 在 Word 里报告为 16 磅 = **文档默认字号（16 磅）的一个字宽**，不是 run 字号（页脚 run 为 14 磅）。1/100 字符的单位确认 |
 | 6 | ~~**`linePitch=579` + `charSpace=-848` 是否真让 Word 显示每页 22 行、每行 28 字**~~ **不再适用**（ADR-0016：字符网格不写） |
 | 7 | ~~**负 `charSpace` 的接受度**~~ **不再适用**（ADR-0016：字符网格不写） |
