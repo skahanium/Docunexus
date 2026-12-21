@@ -1,0 +1,11 @@
+[package]
+name = "dnx-docx"
+description = "语义路径 docx 生成：手写 OOXML + 最小 ZIP writer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+dnx-core.workspace = true
+miniz_oxide.workspace = true

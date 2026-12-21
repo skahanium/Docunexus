@@ -62,6 +62,8 @@ docx 只需要 store 或 deflate，不需要加密、不需要 bzip2/lzma/zstd/x
 | 连续编页 | 省略 `w:pgNumType`；重新编页用 `w:pgNumType w:start="1"` |
 | 分节 | `w:sectPr` 放在该节**最后一个段落**的 `w:pPr` 里；最后一节的 `w:sectPr` 是 `w:body` 的最后一个子元素；每节 `sectPr` 必须完整（页面设置不继承，页眉页脚才继承） |
 | 页码域 | 复杂域：`begin` → `instrText(" PAGE ")` → `separate` → 缓存结果 → `end`，**必须闭合**；`w:instrText` 需要 `xml:space="preserve"` |
-| 版记 | 无专用元素，用普通段落 + `w:pBdr` 上下边框（`w:sz` 单位是 1/8 磅） |
+| 版记（**不做**，[ADR-0014](0014-只做正文版式不做版头版记.md)） | 无专用元素，用普通段落 + `w:pBdr` 上下边框（`w:sz` 单位是 1/8 磅）；保留备查 |
 
 **待实测（V-06 / V-07）**：`linePitch=579` + `charSpace=-848` 能否真让 Word 显示每页 22 行每行 28 字；Word 对负 `charSpace` 的接受度。
+
+2026-12-21 修订：版头版记不再生成（ADR-0014），上表"版记"一行保留备查。

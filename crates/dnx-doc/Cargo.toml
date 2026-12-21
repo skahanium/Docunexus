@@ -1,0 +1,13 @@
+[package]
+name = "dnx-doc"
+description = "属性合并、markdown 解析、校验（唯一一次）、自动编号"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+dnx-core.workspace = true
+dnx-font.workspace = true
+pulldown-cmark.workspace = true
+toml.workspace = true

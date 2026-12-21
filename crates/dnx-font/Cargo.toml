@@ -1,0 +1,11 @@
+[package]
+name = "dnx-font"
+description = "字体加载、度量、字形覆盖、family name、已安装字体检测"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+dnx-core.workspace = true
+skrifa.workspace = true

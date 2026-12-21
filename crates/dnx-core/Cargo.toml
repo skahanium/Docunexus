@@ -1,0 +1,9 @@
+[package]
+name = "dnx-core"
+description = "Docunexus 契约层：版式参数、属性、文档模型、显示列表、诊断。零外部依赖。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]

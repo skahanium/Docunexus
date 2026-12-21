@@ -1,0 +1,29 @@
+[workspace]
+members = ["crates/*"]
+# cpui-probe 没有 [workspace] 段；不排除会报 "believes it's in a workspace when it's not"，
+# 且会把 cpui 带进依赖树，破坏核心层零 UI 依赖（C-50）。
+exclude = ["spikes"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[workspace.dependencies]
+# 内部 crate
+dnx-core = { path = "crates/dnx-core" }
+dnx-font = { path = "crates/dnx-font" }
+dnx-doc = { path = "crates/dnx-doc" }
+dnx-layout = { path = "crates/dnx-layout" }
+dnx-docx = { path = "crates/dnx-docx" }
+
+# 第三方依赖：全部精确锁版本（C-68）。依据见 docs/短期/施工/阶段1-版式可验证.md S1.0-B。
+# skrifa 0.49+ 删除了 FontRef，API 整体换新；0.48.0 是最后一个签名已核对的版本。
+skrifa = "=0.48.0"
+# getopts 是给 CLI 用的、html 用不到；关掉默认特性以缩小依赖面。
+pulldown-cmark = { version = "=0.13.6", default-features = false }
+# toml 1.2 的 Value / Table 强依赖 serde feature，躲不开（纯 Rust，无 C 编译）。
+toml = "=1.2.3"
+miniz_oxide = "=0.9.1"

@@ -1,0 +1,5 @@
+# shell 脚本固定用 LF。
+# 本仓库 core.autocrlf=true，检出时默认把文本转成 CRLF；脚本一旦变成 CRLF，
+# 直接执行（./scripts/check-core-deps.sh）会因 shebang 里的 \r 而失败。
+# 只约束 .sh，不动其他文件，避免全库行尾重规范化。
+*.sh text eol=lf

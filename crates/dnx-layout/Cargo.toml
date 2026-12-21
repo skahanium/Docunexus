@@ -1,0 +1,11 @@
+[package]
+name = "dnx-layout"
+description = "网格排版：断行、字距压缩、分页、分节、页码 → 显示列表"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+dnx-core.workspace = true
+dnx-font.workspace = true
