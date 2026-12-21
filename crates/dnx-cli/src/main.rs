@@ -2,4 +2,6 @@
 //!
 //! 本步（S1.0）只有空 `main`，子命令从 S1.1 起逐步加入。
 
+#![forbid(unsafe_code)]
+
 fn main() {}

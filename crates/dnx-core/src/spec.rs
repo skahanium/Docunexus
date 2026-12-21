@@ -200,13 +200,13 @@ impl Spec {
 
     // ---- 内部坐标（磅，72 DPI）----
 
-    /// 版心宽（毫米）。
-    pub fn text_width_mm(&self) -> f64 {
+    /// 版心宽（毫米）。内部使用：对外只暴露磅与 twips 两种口径。
+    fn text_width_mm(&self) -> f64 {
         self.page.width_mm - self.page.margin_left_mm - self.page.margin_right_mm
     }
 
-    /// 版心高（毫米）。
-    pub fn text_height_mm(&self) -> f64 {
+    /// 版心高（毫米）。内部使用：对外只暴露磅与 twips 两种口径。
+    fn text_height_mm(&self) -> f64 {
         self.page.height_mm - self.page.margin_top_mm - self.page.margin_bottom_mm
     }
 
