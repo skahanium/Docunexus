@@ -120,6 +120,9 @@ try {
                 [math]::Round($primary.Range.ParagraphFormat.RightIndent, 2)
             $entry['primaryFooterLeftIndentPt'] =
                 [math]::Round($primary.Range.ParagraphFormat.LeftIndent, 2)
+            # 页脚文字相对页面顶边的纵向位置：用来核对页码落在版心下边缘之下多少
+            $entry['primaryFooterTopPt'] =
+                [math]::Round([double]$primary.Range.Information($wdVerticalPositionRelativeToPage), 2)
             if ($page.OddAndEvenPagesHeaderFooter) {
                 $even = $section.Footers.Item($wdHeaderFooterEvenPages)
                 $entry['evenFooterFields'] = $even.Range.Fields.Count
@@ -130,6 +133,8 @@ try {
                     [math]::Round($even.Range.ParagraphFormat.RightIndent, 2)
                 $entry['evenFooterLeftIndentPt'] =
                     [math]::Round($even.Range.ParagraphFormat.LeftIndent, 2)
+                $entry['evenFooterTopPt'] =
+                    [math]::Round([double]$even.Range.Information($wdVerticalPositionRelativeToPage), 2)
             }
 
             # 逐段：行数、起始页、起始行号、相对页面的纵向位置

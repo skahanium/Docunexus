@@ -156,6 +156,8 @@ fn build(spec: &Spec, variant: &Variant) -> Docx {
         .collect();
 
     let page_number = &spec.page_number;
+    // "空一字"：字符单位是 1/100 字符，取值来自 Spec，不在探针里写死
+    let inset = (page_number.inset_chars * 100.0).round() as u32;
     let make_footer = |align: Align, indent: FooterIndent| Footer {
         align,
         indent,
@@ -172,8 +174,8 @@ fn build(spec: &Spec, variant: &Variant) -> Docx {
         },
         paragraphs,
         footers: Some((
-            make_footer(page_number.odd_align, FooterIndent::Right(100)),
-            make_footer(page_number.even_align, FooterIndent::Left(100)),
+            make_footer(page_number.odd_align, FooterIndent::Right(inset)),
+            make_footer(page_number.even_align, FooterIndent::Left(inset)),
         )),
     }
 }
@@ -233,5 +235,17 @@ mod tests {
         let spec = Spec::standard();
         let variants = variants(&spec);
         assert_eq!(variants[2].line, (700, LineRule::Exact));
+    }
+
+    #[test]
+    fn footer_inset_comes_from_spec() {
+        // 页码"空一字"来自 Spec 的 inset_chars，不在探针里写死
+        let spec = Spec::standard();
+        assert_eq!(spec.page_number.inset_chars, 1.0);
+        let package = build(&spec, &variants(&spec)[0]).to_package();
+        let odd = String::from_utf8(package.part("word/footer1.xml").unwrap().to_vec()).unwrap();
+        let even = String::from_utf8(package.part("word/footer2.xml").unwrap().to_vec()).unwrap();
+        assert!(odd.contains(r#"<w:ind w:rightChars="100"/>"#));
+        assert!(even.contains(r#"<w:ind w:leftChars="100"/>"#));
     }
 }

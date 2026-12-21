@@ -26,6 +26,12 @@ pub struct PageGeom {
     pub margin_left_mm: f64,
     /// 右边距（26）。
     pub margin_right_mm: f64,
+    /// 页眉距页边的距离（15）。不使用页眉，这个值只是 `w:pgMar` 必填属性的占位。
+    pub header_mm: f64,
+    /// 页脚距页边的距离（24）。页码在页脚里。
+    pub footer_mm: f64,
+    /// 装订线（0，不做）。
+    pub gutter_mm: f64,
 }
 
 /// 段落对齐。
@@ -140,6 +146,9 @@ impl Spec {
                 margin_bottom_mm: 35.0,
                 margin_left_mm: 28.0,
                 margin_right_mm: 26.0,
+                header_mm: 15.0,
+                footer_mm: 24.0,
+                gutter_mm: 0.0,
             },
             rows_per_page: 22,
             line_pt: 28.8,
@@ -236,6 +245,21 @@ impl Spec {
         }
     }
 
+    /// `w:pgMar` 的 `w:header`（twips）。不使用页眉，仅为必填属性占位。
+    pub fn docx_header_twips(&self) -> i32 {
+        round_to_i32(mm_to_twips(self.page.header_mm))
+    }
+
+    /// `w:pgMar` 的 `w:footer`（twips）。
+    pub fn docx_footer_twips(&self) -> i32 {
+        round_to_i32(mm_to_twips(self.page.footer_mm))
+    }
+
+    /// `w:pgMar` 的 `w:gutter`（twips）。
+    pub fn docx_gutter_twips(&self) -> i32 {
+        round_to_i32(mm_to_twips(self.page.gutter_mm))
+    }
+
     /// 版心（twips）：**页 twips − 页边距 twips 的整数运算**。
     ///
     /// 不能由版心毫米数换算：156 毫米换算是 8844.09，而 `11906 − 1587 − 1474 = 8845`。
@@ -267,6 +291,22 @@ mod tests {
         let m = s.docx_margin_twips();
         assert_eq!((m.top, m.right, m.bottom, m.left), (2098, 1474, 1984, 1587));
         assert_eq!(s.docx_text_twips(), (8845, 12756));
+    }
+
+    #[test]
+    fn header_footer_and_gutter_twips_match_spec() {
+        let s = spec();
+        // 页眉 15 毫米、页脚 24 毫米、装订线 0
+        assert_eq!(s.docx_header_twips(), 850);
+        assert_eq!(s.docx_footer_twips(), 1361);
+        assert_eq!(s.docx_gutter_twips(), 0);
+    }
+
+    #[test]
+    fn footer_fits_inside_the_bottom_margin() {
+        // 页脚区域必须在下边距之内，否则会挤压正文版心
+        let s = spec();
+        assert!(s.docx_footer_twips() < s.docx_margin_twips().bottom);
     }
 
     #[test]

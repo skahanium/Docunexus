@@ -49,7 +49,7 @@
 <w:sectPr>
   <w:pgSz w:w="11906" w:h="16838"/>
   <w:pgMar w:top="2098" w:right="1474" w:bottom="1984" w:left="1587"
-           w:header="851" w:footer="1227" w:gutter="0"/>
+           w:header="850" w:footer="1361" w:gutter="0"/>
   <w:cols w:space="425"/>
   <w:docGrid w:type="linesAndChars" w:linePitch="579" w:charSpace="-848"/>
 </w:sectPr>
@@ -196,9 +196,16 @@ ISO：开启 `evenAndOddHeaders` 后，`type="default"` 用于"all subsequent **
 
 ### 6.4 页脚几何
 
-国标：页码在版心下边缘之下 7 毫米；单页码居右空一字，双页码居左空一字；4 号半角宋体 = 14 磅 → `w:sz w:val="28"`。
+国标通行说法：页码在版心下边缘之下 7 毫米；单页码居右空一字，双页码居左空一字；4 号半角宋体 = 14 磅 → `w:sz w:val="28"`。
 
-版心底 = 297 − 35 = 262 mm（距页顶）→ 页脚行顶在 269 mm → **距页底 28 毫米**。按约 6 mm 的页脚行高，`w:footer ≈ 28 − 6 = 22 mm ≈ 1247 twips`。
+**S1.1 实测（Word 16.0）**：Word 把页脚文字的**底边**放在距页底 `w:footer` 处，页脚行高约 6.4 毫米（14 磅宋体单倍行距）。因此
+
+- 页码行顶距页底 = `w:footer` + 行高
+- 页码行顶距版心下边缘 = 下边距 − `w:footer` − 行高
+
+代入本项目取值（下边距 35 毫米、`w:footer` 24 毫米 = 1361 twips）：页码行顶在版心下边缘之下 **4.6 毫米**。要落在 7 毫米，`w:footer` 需 21.6 毫米（1224 twips）。
+
+原推导（`w:footer ≈ 1247`）已被实测关系取代，不再使用。
 
 ```xml
 <!-- word/footer1.xml：奇数页 -->
@@ -215,7 +222,7 @@ ISO：开启 `evenAndOddHeaders` 后，`type="default"` 用于"all subsequent **
 
 偶数页页脚相同，把 `w:ind w:rightChars="100"` 换成 `w:ind w:leftChars="100"`、`w:jc` 换成 `left`。
 
-**未核实**：`w:leftChars` / `w:rightChars` 的单位。datypic 只说"in character units"；从 Word 对 2 字符缩进发出 `w:firstLineChars="200"` 推断单位是 **1/100 字符**，但没找到原句。
+**已核实**（S1.1）：`w:rightChars="100"` 在 Word 里报告为 16 磅 = **文档默认字号（16 磅）的一个字宽**，不按 run 字号解析（页脚 run 是 14 磅）。单位是 1/100 字符，确认。
 
 ## 7. 分节
 
@@ -235,7 +242,7 @@ ISO：开启 `evenAndOddHeaders` 后，`type="default"` 用于"all subsequent **
         <w:type w:val="nextPage"/>
         <w:pgSz w:w="11906" w:h="16838"/>
         <w:pgMar w:top="2098" w:right="1474" w:bottom="1984" w:left="1587"
-                 w:header="851" w:footer="1227" w:gutter="0"/>
+                 w:header="850" w:footer="1361" w:gutter="0"/>
         <w:cols w:space="425"/>
         <w:docGrid w:type="linesAndChars" w:linePitch="579" w:charSpace="-848"/>
       </w:sectPr>
@@ -440,7 +447,7 @@ rtlGutter, docGrid, printerSettings, sectPrChange
 |---|---|
 | 1 | **GB/T 9704-2012 条文**。标准确认存在且现行（国标全文公开系统可查到），但全文在 JS 渲染的查看器后面，搜索引擎与百科全部被挡。**本文所有国标数值（页边距、156×225、28×22、3 号=16 磅、28.9 磅、4 号半角宋体页码、7 毫米偏移、单页码居右双页码居左、版记内容）来自委托方提供的说明与通行实践，不是抓取到的权威来源** |
 | 2 | ~~**Word 自己的 twip 取整**~~ **已解决**（S1.1）：对照件用下 1985 / 左 1588（向上取整），我们用 1984 / 1587（四舍五入），差 1 twip，未采纳；`linePitch` 已因 ADR-0016 不再使用 |
-| 3 | **`w:header` / `w:footer` 的度量语义**——**部分解决**（S1.1）：写入 851 / 1227 后 Word 回读 `HeaderDistance` / `FooterDistance` 正好是 42.55 / 61.35 磅，即语义就是"页面边缘到页眉顶 / 页脚底的距离"。**7 毫米页码位置仍是基于该语义的推算**，留到 S1.8 实测 |
+| 3 | **`w:header` / `w:footer` 的度量语义**——**已解决**（S1.1）：写入 850 / 1361 后 Word 回读 `HeaderDistance` / `FooterDistance` 正好是 42.5 / 68.05 磅；页脚文字底边在距页底 `w:footer` 处，行高约 6.4 毫米（见 §6.4）。7 毫米页码位置不再是推算：实测页脚距 24 毫米时页码行顶在版心下边缘之下 4.6 毫米 |
 | 4 | **`w:pgNumType w:start` 的延续语义**——SDK 页面没有 ISO 备注；"省略即继续"是 Word 文档化的行为，不是引用的条文 |
 | 5 | ~~**`w:leftChars` / `w:rightChars` / `w:firstLineChars` 的单位**~~ **已解决**（S1.1）：`w:rightChars="100"` 在 Word 里报告为 16 磅 = **文档默认字号（16 磅）的一个字宽**，不是 run 字号（页脚 run 为 14 磅）。1/100 字符的单位确认 |
 | 6 | ~~**`linePitch=579` + `charSpace=-848` 是否真让 Word 显示每页 22 行、每行 28 字**~~ **不再适用**（ADR-0016：字符网格不写） |

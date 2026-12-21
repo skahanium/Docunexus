@@ -22,20 +22,16 @@ pub struct PageSetup {
 }
 
 impl PageSetup {
-    /// 从版式参数表构造。
-    ///
-    /// `header` / `footer` / `gutter` 目前用示例值（851 / 1227 / 0）：版式规范没有定义，
-    /// OOXML 调研 §6.4 的推导（footer ≈ 1247）与其 §7 的示例（1227）也不一致。
-    /// 取值来源待 S1.1 对照件与 S1.8 调校确认。
+    /// 从版式参数表构造。全部数值来自 [`dnx_core::Spec`]，这里不写死任何参数。
     pub fn from_spec(spec: &Spec) -> Self {
         let (page_w, page_h) = spec.docx_page_twips();
         PageSetup {
             page_w,
             page_h,
             margin: spec.docx_margin_twips(),
-            header: 851,
-            footer: 1227,
-            gutter: 0,
+            header: spec.docx_header_twips(),
+            footer: spec.docx_footer_twips(),
+            gutter: spec.docx_gutter_twips(),
         }
     }
 
@@ -71,6 +67,7 @@ mod tests {
             (page.margin.top, page.margin.right, page.margin.bottom, page.margin.left),
             (2098, 1474, 1984, 1587)
         );
+        assert_eq!((page.header, page.footer, page.gutter), (850, 1361, 0));
     }
 
     #[test]
