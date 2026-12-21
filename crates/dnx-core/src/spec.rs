@@ -1,10 +1,15 @@
 //! 版式参数表（`Spec`）。
 //!
 //! 只存 `docs/长期/公文版式规范.md` 里的**源值**；派生量一律用方法算出来，不写死。
-//! 数值来源与待核实项见该文档；字段级说明见 `docs/长期/核心管线.md` §5.1。
+//! 字段级说明见 `docs/长期/核心管线.md` §5.1。
+//!
+//! **没有字符网格**（[ADR-0016]）：不设每行字数、不做字距压缩，排版引擎按字形实际宽度
+//! 断行并做两端对齐。每页行数由固定行距与版心高共同决定。
+//!
+//! [ADR-0016]: ../../../docs/长期/ADR/0016-正文不强制每行28字采用自然字宽与固定行距.md
 
 use crate::font::FontRole;
-use crate::units::{floor_to_i32, mm_to_pt, mm_to_twips, pt_to_twips, round_to_i32};
+use crate::units::{mm_to_pt, mm_to_twips, pt_to_twips, round_to_i32};
 
 /// 页面几何。源值单位是毫米（与 C-28 一致）。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -21,15 +26,6 @@ pub struct PageGeom {
     pub margin_left_mm: f64,
     /// 右边距（26）。
     pub margin_right_mm: f64,
-}
-
-/// 网格：每行字数、每页行数（C-29）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Grid {
-    /// 每行字数（28）。
-    pub cols: u32,
-    /// 每页行数（22）。
-    pub rows: u32,
 }
 
 /// 段落对齐。
@@ -116,8 +112,8 @@ pub struct TwipsMargins {
 pub struct Spec {
     /// 页面几何（毫米）。
     pub page: PageGeom,
-    /// 网格。
-    pub grid: Grid,
+    /// 每页行数（22）。
+    pub rows_per_page: u32,
     /// 正文固定行距（磅）。
     pub line_pt: f64,
     /// 要素样式表。
@@ -127,7 +123,7 @@ pub struct Spec {
 }
 
 impl Spec {
-    /// 当前国标实践值。数值来源与待核实项见 `docs/长期/公文版式规范.md`。
+    /// 当前实践值。数值来源与待核实项见 `docs/长期/公文版式规范.md`。
     pub fn standard() -> Self {
         let fang_song = |align: Align, indent: f64| ElementStyle {
             font: FontRole::FangSong,
@@ -145,8 +141,8 @@ impl Spec {
                 margin_left_mm: 28.0,
                 margin_right_mm: 26.0,
             },
-            grid: Grid { cols: 28, rows: 22 },
-            line_pt: 28.9,
+            rows_per_page: 22,
+            line_pt: 28.8,
             styles: ElementStyles {
                 title: ElementStyle {
                     font: FontRole::XiaoBiaoSong,
@@ -220,23 +216,6 @@ impl Spec {
         mm_to_pt(self.text_height_mm())
     }
 
-    /// 格宽（磅）：版心宽 ÷ 每行字数。
-    pub fn cell_width_pt(&self) -> f64 {
-        self.text_width_pt() / f64::from(self.grid.cols)
-    }
-
-    /// 格高（磅）：版心高 ÷ 每页行数。
-    pub fn cell_height_pt(&self) -> f64 {
-        self.text_height_pt() / f64::from(self.grid.rows)
-    }
-
-    /// 每字压缩量（磅）：正文字号 − 格宽（C-30）。
-    ///
-    /// 这是公文标准自身的张力（28 字 × 16 磅 > 版心宽），不是实现瑕疵。
-    pub fn squeeze_pt(&self) -> f64 {
-        self.styles.body.size_pt - self.cell_width_pt()
-    }
-
     // ---- docx（twips）----
 
     /// `w:pgSz`：（宽, 高）twips。
@@ -267,26 +246,9 @@ impl Spec {
         (page_w - m.left - m.right, page_h - m.top - m.bottom)
     }
 
-    /// `w:docGrid` 的 `w:linePitch`（twips）：版心高 twips ÷ 每页行数，**向下取整**。
-    ///
-    /// 必须向下取整：12756 ÷ 22 = 579.8，四舍五入成 580 会让 22 行 = 12760 > 12756，
-    /// 第 22 行被挤到下一页。
-    pub fn docx_line_pitch_twips(&self) -> i32 {
-        let (_, text_h) = self.docx_text_twips();
-        floor_to_i32(f64::from(text_h) / f64::from(self.grid.rows))
-    }
-
     /// `w:spacing w:line`（twips）：固定行距磅 × 20。
     pub fn docx_line_twips(&self) -> i32 {
         round_to_i32(pt_to_twips(self.line_pt))
-    }
-
-    /// `w:docGrid` 的 `w:charSpace`：单位 1/4096 磅，**锚定在 Normal 样式字号上**。
-    ///
-    /// 因此 `Normal` 必须设成正文 16 磅（`w:sz w:val="32"`），否则网格算错。
-    pub fn docx_char_space(&self) -> i32 {
-        let extra_pt = self.cell_width_pt() - self.styles.body.size_pt;
-        round_to_i32(extra_pt * 4096.0)
     }
 }
 
@@ -312,36 +274,24 @@ mod tests {
         let s = spec();
         assert!((s.text_width_pt() - 442.20).abs() < 0.01);
         assert!((s.text_height_pt() - 637.80).abs() < 0.01);
-        assert!((s.cell_width_pt() - 15.793).abs() < 0.001);
-        assert!((s.cell_height_pt() - 28.991).abs() < 0.001);
-        assert!((s.squeeze_pt() - 0.207).abs() < 0.001);
     }
 
     #[test]
-    fn docx_grid_params_match_spec() {
-        let s = spec();
-        assert_eq!(s.docx_line_pitch_twips(), 579);
-        assert_eq!(s.docx_line_twips(), 578);
-        assert_eq!(s.docx_char_space(), -848);
+    fn fixed_line_spacing_is_576_twips() {
+        assert_eq!(spec().docx_line_twips(), 576);
     }
 
     #[test]
-    fn every_row_fits_and_the_next_one_does_not() {
+    fn twenty_two_rows_fit_and_the_next_one_does_not() {
         let s = spec();
-        let (_, text_h) = s.docx_text_twips();
-        let rows = s.grid.rows as i32;
-        assert!(rows * s.docx_line_pitch_twips() <= text_h);
-        assert!(rows * s.docx_line_twips() <= text_h);
-        assert!((rows + 1) * s.docx_line_twips() > text_h);
-    }
+        let rows = f64::from(s.rows_per_page);
+        assert!(rows * s.line_pt <= s.text_height_pt());
+        assert!((rows + 1.0) * s.line_pt > s.text_height_pt());
 
-    #[test]
-    fn cells_exactly_fill_the_text_block() {
-        let s = spec();
-        let cols = f64::from(s.grid.cols);
-        let rows = f64::from(s.grid.rows);
-        assert!((s.cell_width_pt() * cols - s.text_width_pt()).abs() < 1e-9);
-        assert!((s.cell_height_pt() * rows - s.text_height_pt()).abs() < 1e-9);
+        let (_, text_h_twips) = s.docx_text_twips();
+        let rows_i = s.rows_per_page as i32;
+        assert!(rows_i * s.docx_line_twips() <= text_h_twips);
+        assert!((rows_i + 1) * s.docx_line_twips() > text_h_twips);
     }
 
     #[test]

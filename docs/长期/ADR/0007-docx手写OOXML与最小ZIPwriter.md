@@ -55,15 +55,14 @@ docx 只需要 store 或 deflate，不需要加密、不需要 bzip2/lzma/zstd/x
 | `w:pgSz` | `w:w="11906" w:h="16838"` |
 | `w:pgMar` | 上 2098 / 右 1474 / 下 1984 / 左 1587 twips |
 | 版心 | 8845 × 12756 twips = 156.02 × 225.01 mm |
-| `w:docGrid` | `w:type="linesAndChars" w:linePitch="579" w:charSpace="-848"` |
-| 固定行距 | `w:spacing w:line="578" w:lineRule="exact"`（28.9 磅） |
+| 固定行距 | `w:spacing w:line="576" w:lineRule="exact"`（28.8 磅） |
 | 字号 | `w:sz` 单位是半磅：16pt → `w:val="32"` |
 | 奇偶页码 | `settings.xml` 的 `w:evenAndOddHeaders`（`CT_Settings` 第 48 个子元素，顺序敏感）+ 每节两个 `w:footerReference`（`default`=奇数页、`even`=偶数页） |
 | 连续编页 | 省略 `w:pgNumType`；重新编页用 `w:pgNumType w:start="1"` |
 | 分节 | `w:sectPr` 放在该节**最后一个段落**的 `w:pPr` 里；最后一节的 `w:sectPr` 是 `w:body` 的最后一个子元素；每节 `sectPr` 必须完整（页面设置不继承，页眉页脚才继承） |
 | 页码域 | 复杂域：`begin` → `instrText(" PAGE ")` → `separate` → 缓存结果 → `end`，**必须闭合**；`w:instrText` 需要 `xml:space="preserve"` |
-| 版记（**不做**，[ADR-0014](0014-只做正文版式不做版头版记.md)） | 无专用元素，用普通段落 + `w:pBdr` 上下边框（`w:sz` 单位是 1/8 磅）；保留备查 |
+| `w:docGrid`（**不写**，[ADR-0016](0016-正文不强制每行28字采用自然字宽与固定行距.md)） | 字符网格整体不需要；每行字数由自然字宽决定 |
 
-**待实测（V-06 / V-07）**：`linePitch=579` + `charSpace=-848` 能否真让 Word 显示每页 22 行每行 28 字；Word 对负 `charSpace` 的接受度。
+**待实测**：22 磅标题在 28.8 磅固定行距（`lineRule="exact"`）里是否被裁切——决定标题段落用 `exact` 还是 `atLeast`。
 
-2026-12-21 修订：版头版记不再生成（ADR-0014），上表"版记"一行保留备查。
+2026-12-21 修订：版头版记不再生成（ADR-0014）；字符网格不再写、行距 28.9 → 28.8 磅（ADR-0016）。

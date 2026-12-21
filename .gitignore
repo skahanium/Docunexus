@@ -3,6 +3,9 @@
 target/
 *.rs.bk
 
+# 生成物（探针 docx、导出文件、样张）
+out/
+
 # 操作系统
 Thumbs.db
 Desktop.ini

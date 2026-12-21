@@ -21,4 +21,4 @@ pub use display::{Color, DisplayList, Item, Page};
 pub use document::{Block, Document, HeadingLevel, Section, SectionKind, Span};
 pub use font::{FontFamilies, FontId, FontRole};
 pub use meta::Meta;
-pub use spec::{Align, ElementStyle, ElementStyles, Grid, PageGeom, PageNumber, Spec, TwipsMargins};
+pub use spec::{Align, ElementStyle, ElementStyles, PageGeom, PageNumber, Spec, TwipsMargins};

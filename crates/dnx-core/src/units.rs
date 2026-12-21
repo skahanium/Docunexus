@@ -42,13 +42,6 @@ pub fn round_to_i32(v: f64) -> i32 {
     v.round() as i32
 }
 
-/// 向下取整到整数。
-///
-/// 网格行距必须用它而不是四舍五入：见 [`crate::spec::Spec::docx_line_pitch_twips`]。
-pub fn floor_to_i32(v: f64) -> i32 {
-    v.floor() as i32
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -61,9 +54,8 @@ mod tests {
     }
 
     #[test]
-    fn rounding_helpers() {
+    fn rounding_helper() {
         assert_eq!(round_to_i32(579.8), 580);
-        assert_eq!(floor_to_i32(579.8), 579);
         assert_eq!(round_to_i32(-847.76), -848);
     }
 }
