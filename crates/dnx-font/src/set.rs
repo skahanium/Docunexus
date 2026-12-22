@@ -14,7 +14,10 @@ use crate::font::{FontMetrics, LoadedFont};
 /// 一套可用的公文字体。
 ///
 /// 字段全 `pub`，构造用结构体字面量——与契约层一致，不给 `new()` / builder / `Default`。
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// **不派生 `Clone` / `PartialEq` / `Eq`**：六个 [`LoadedFont`] 就是六份字体字节
+/// （几十 MB），克隆与逐字节比较都是误用。
+#[derive(Debug)]
 pub struct FontSet {
     /// 小标宋：公文标题。
     pub xiao_biao_song: LoadedFont,
@@ -44,8 +47,9 @@ impl FontSet {
 
     /// 产出契约层的 `FontFamilies`，供 `dnx-docx` 写 `w:rFonts`。
     ///
-    /// 取的是 name ID 1；要不要改用 name ID 16 由调用方按已安装检测结果决定，
-    /// 见 [`crate::installed`]。
+    /// 取的是 **name ID 1**，**没有做已安装检测**。写进 docx 之前必须由调用方
+    /// （`dnx-doc` 的导出前校验）逐个角色调 [`crate::is_resolvable`]，不通过就报错——
+    /// 没验证过的名字 Word 可能找不到，然后静默替换（C-62）。
     pub fn families(&self) -> FontFamilies {
         FontFamilies {
             xiao_biao_song: self.xiao_biao_song.family_name().to_string(),
@@ -115,11 +119,16 @@ mod tests {
 
     #[test]
     fn families_carries_one_name_per_role() {
-        let families = set_with(None).families();
-        assert_eq!(families.fang_song, set_with(None).font(FontRole::FangSong).family_name());
-        assert_eq!(families.hei_ti, set_with(None).font(FontRole::HeiTi).family_name());
-        assert_eq!(families.kai_ti, set_with(None).font(FontRole::KaiTi).family_name());
-        assert_eq!(families.song_ti, set_with(None).font(FontRole::SongTi).family_name());
-        assert_eq!(families.xiao_biao_song, set_with(None).font(FontRole::XiaoBiaoSong).family_name());
+        let set = set_with(None);
+        let families = set.families();
+        for role in [
+            FontRole::XiaoBiaoSong,
+            FontRole::FangSong,
+            FontRole::HeiTi,
+            FontRole::KaiTi,
+            FontRole::SongTi,
+        ] {
+            assert_eq!(families.get(role), set.font(role).family_name(), "{role:?}");
+        }
     }
 }

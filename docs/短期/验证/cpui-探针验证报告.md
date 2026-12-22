@@ -104,6 +104,10 @@ scale=2.0（1680×2376 物理像素）下：
 
 这说明 cpui 对 CJK 用归一化 em 盒度量，不是各字体的真实度量。**垂直定位不能依赖它**，需要用实测墨迹或自行从字体文件读取。
 
+> **2026-12-22 已结（S1.2）**："自行从字体文件读取"这半边做了。`dnx-font` 用 `skrifa` 读到的 16 磅度量是 simfang → units_per_em 256、ascent 13.75、descent **−2.25**、leading 2.25，与 cpui 那套 19.403 / 3.175 完全不是一回事，**证实了本节的判定**。回归测试 `metrics_are_the_fonts_own_not_cpui_normalised` 锁着这一条。
+>
+> 顺带记一条 skrifa 的约定：`Metrics.descent` 是**负值**（基线到对齐盒底部的距离，盒底在基线之下），ascent 与 |descent| 之和等于 1 em。
+
 ### 3.7 线条
 
 版心参考线、网格线、版记分隔线的线宽与位置精确可控（`Painter::line(from, to, width, color)`）。

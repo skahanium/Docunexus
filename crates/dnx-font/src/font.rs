@@ -9,6 +9,7 @@
 //! 这正是 C-62 要防的事。两条都交给 [`crate::installed`] 判断哪条能用。
 
 use std::collections::HashSet;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use skrifa::instance::{LocationRef, Size};
@@ -18,7 +19,10 @@ use skrifa::{FontRef, MetadataProvider};
 use crate::error::FontError;
 
 /// 一个已加载的字体。
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// **不派生 `Clone` / `PartialEq` / `Eq`**：它持有整个字体文件的字节（几 MB），
+/// 克隆与逐字节比较都是误用。`Debug` 也手写——派生的话会在测试失败时把整份
+/// 字体字节打进 panic 消息。
 pub struct LoadedFont {
     /// 文件原始字节。`FontRef` 每次查询时从这里构造。
     bytes: Vec<u8>,
@@ -47,6 +51,17 @@ pub struct FontMetrics {
     pub leading_pt: f64,
 }
 
+impl fmt::Debug for LoadedFont {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoadedFont")
+            .field("path", &self.path)
+            .field("index", &self.index)
+            .field("family", &self.family)
+            .field("typographic_family", &self.typographic_family)
+            .finish_non_exhaustive()
+    }
+}
+
 impl LoadedFont {
     /// 按路径加载字体；集合文件（TTC）取第 0 个 face。
     pub fn open(path: &Path) -> Result<Self, FontError> {
@@ -58,12 +73,17 @@ impl LoadedFont {
     /// 单字体文件只能取 0；越界时错误里带上文件里实际有哪些家族名。
     pub fn open_index(path: &Path, index: u32) -> Result<Self, FontError> {
         let bytes = read_bytes(path)?;
-        let faces = faces_in(&bytes, path)?;
-        let font = FontRef::from_index(&bytes, index).map_err(|_| FontError::NoSuchFace {
-            path: path.to_path_buf(),
-            index,
-            faces,
-        })?;
+        let font = match FontRef::from_index(&bytes, index) {
+            Ok(font) => font,
+            Err(_) => {
+                // 只在失败时才枚举文件里有什么——成功路径上白解析一遍全部 face 是浪费。
+                return Err(FontError::NoSuchFace {
+                    path: path.to_path_buf(),
+                    index,
+                    faces: faces_in(&bytes, path)?,
+                });
+            }
+        };
         let family = read_name(&font, StringId::FAMILY_NAME).ok_or_else(|| {
             FontError::NoFamilyName {
                 path: path.to_path_buf(),
@@ -87,13 +107,15 @@ impl LoadedFont {
         faces_in(&bytes, path)
     }
 
-    /// name ID 1 的家族名。写进 docx 的 `w:rFonts` 用的是这一条或
-    /// [`Self::typographic_family_name`]，由 [`crate::installed`] 判定哪条能解析。
+    /// name ID 1 的家族名。写进 docx 的 `w:rFonts` 用的是这一条。
     pub fn family_name(&self) -> &str {
         &self.family
     }
 
     /// name ID 16 的排版家族名；很多字体没有这一条。
+    ///
+    /// **不用于写 docx**——写的是 name ID 1。这一条留给诊断消息：ID 1 解析不到时
+    /// 把它一起报出来，用户能看出配的文件对不对。
     pub fn typographic_family_name(&self) -> Option<&str> {
         self.typographic_family.as_deref()
     }

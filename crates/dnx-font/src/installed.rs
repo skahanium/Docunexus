@@ -51,11 +51,19 @@ pub fn resolve_face(family: &str) -> Result<String, FontError> {
         }
 
         let previous = SelectObject(hdc, HGDIOBJ::from(hfont));
+        if previous.is_invalid() {
+            // 屏幕 DC 的默认字体永远有效，所以 previous 无效就是选入失败。
+            // 不查的话 GetTextFaceW 会读到 DC 的默认字体，给出一个错的答案——
+            // 而错的方向是"把装着的字体判成未安装"，同样不能接受。
+            let _ = DeleteObject(HGDIOBJ::from(hfont));
+            ReleaseDC(None, hdc);
+            return Err(FontError::Gdi {
+                call: "SelectObject",
+            });
+        }
         let mut buffer = [0u16; LF_FACESIZE as usize];
         let copied = GetTextFaceW(hdc, Some(&mut buffer));
-        if !previous.is_invalid() {
-            SelectObject(hdc, previous);
-        }
+        SelectObject(hdc, previous);
         let _ = DeleteObject(HGDIOBJ::from(hfont));
         ReleaseDC(None, hdc);
 
@@ -74,9 +82,11 @@ pub fn resolve_face(family: &str) -> Result<String, FontError> {
 
 /// 操作系统能不能把 `family` 原样解析到一个字体。
 ///
-/// **精确字符串相等**，不做模糊比较：GDI 换了别的字体就是换了，Word 也会跟着换。
+/// **比较时忽略大小写**：Windows 的字体名大小写不敏感，要 `simsun` 而系统注册的是
+/// `SimSun` 时 GDI 会正常解析，精确比较会把装着的字体误判成未安装。
+/// 忽略大小写不会引入假阳性——真被替换时给的名字差的不只是大小写。
 pub fn is_resolvable(family: &str) -> Result<bool, FontError> {
-    Ok(resolve_face(family)? == family)
+    Ok(resolve_face(family)?.eq_ignore_ascii_case(family))
 }
 
 /// 把家族名编码进 `LOGFONTW.lfFaceName`。
@@ -113,6 +123,14 @@ mod tests {
         let actual = resolve_face(wanted).expect("GDI 永远会给某个字体");
         assert_ne!(actual, wanted, "GDI 竟然原样返回了不存在的名字");
         assert!(!is_resolvable(wanted).expect("GDI 应可用"));
+    }
+
+    #[test]
+    fn comparison_ignores_case_like_windows_does() {
+        // Windows 的字体名大小写不敏感：要 "arial"、系统给 "Arial" 也算解析成功。
+        // 精确比较会把装着的字体误判成未安装，进而错误地拒绝导出。
+        assert!(is_resolvable("Arial").expect("GDI 应可用"));
+        assert!(is_resolvable("arial").expect("GDI 应可用"));
     }
 
     #[test]
