@@ -114,6 +114,8 @@ enum Ctx {
     Table {
         /// 行列文本，`rows[0]` 是表头行。
         rows: Vec<Vec<String>>,
+        /// 表头（分隔行）定的列数。行里比它多的单元格会被解析器悄悄丢掉，所以要自己数一遍。
+        columns: usize,
     },
     /// 表头行或表体行。
     TableRow {
@@ -199,7 +201,7 @@ impl<'a> Builder<'a> {
             Tag::Heading { level, .. } => self.start_heading(level, range),
             Tag::List(start) => self.start_list(start.is_some(), span),
             Tag::Item => self.start_item(span),
-            Tag::Table(_) => self.start_table(span),
+            Tag::Table(alignments) => self.start_table(alignments.len(), span),
             Tag::TableHead | Tag::TableRow => self.start_table_row(span),
             Tag::TableCell => self.start_cell(span),
             Tag::Emphasis => self.start_inline(Style::Italic, span),
@@ -251,12 +253,23 @@ impl<'a> Builder<'a> {
                 other => unreachable!("段落结束事件对应的不是段落上下文：{other:?}"),
             },
             TagEnd::Heading(_) => match self.pop() {
-                Ctx::Heading { level, text } => self.blocks.push(Block::Heading {
-                    level,
-                    number: String::new(),
-                    text,
-                    span,
-                }),
+                Ctx::Heading { level, text } => {
+                    if text.trim().is_empty() {
+                        // 编号后只剩一个光秃秃的编号，输出层无从补救；附件节里它还会冒充
+                        // 节标题、骗过"附件节必须有 `#`"那条。
+                        return Err(unsupported(
+                            span,
+                            "空标题",
+                            "标题必须有文字；编号后只剩一个编号，附件节里它还会冒充节标题",
+                        ));
+                    }
+                    self.blocks.push(Block::Heading {
+                        level,
+                        number: String::new(),
+                        text,
+                        span,
+                    });
+                }
                 other => unreachable!("标题结束事件对应的不是标题上下文：{other:?}"),
             },
             TagEnd::List(_) => match self.pop() {
@@ -275,16 +288,28 @@ impl<'a> Builder<'a> {
                 other => unreachable!("列表项结束事件对应的不是列表项上下文：{other:?}"),
             },
             TagEnd::Table => match self.pop() {
-                Ctx::Table { rows } => self.blocks.push(Block::Table { rows, span }),
+                Ctx::Table { rows, .. } => self.blocks.push(Block::Table { rows, span }),
                 other => unreachable!("表格结束事件对应的不是表格上下文：{other:?}"),
             },
-            TagEnd::TableHead | TagEnd::TableRow => match self.pop() {
+            // 表头不用查：解析器要求表头单元格数与分隔行一致，不一致就根本不成表
+            // （作者会看到一段文字，而不是少了一列的表）。只有表体行会被悄悄截断。
+            TagEnd::TableHead => match self.pop() {
                 Ctx::TableRow { cells } => match self.stack.last_mut() {
-                    Some(Ctx::Table { rows }) => rows.push(cells),
+                    Some(Ctx::Table { rows, .. }) => rows.push(cells),
                     _ => unreachable!("表格行的外层不是表格"),
                 },
                 other => unreachable!("表格行结束事件对应的不是表格行上下文：{other:?}"),
             },
+            TagEnd::TableRow => {
+                self.check_row_width(&range)?;
+                match self.pop() {
+                    Ctx::TableRow { cells } => match self.stack.last_mut() {
+                        Some(Ctx::Table { rows, .. }) => rows.push(cells),
+                        _ => unreachable!("表格行的外层不是表格"),
+                    },
+                    other => unreachable!("表格行结束事件对应的不是表格行上下文：{other:?}"),
+                }
+            }
             TagEnd::TableCell => match self.pop() {
                 Ctx::Cell { text } => match self.stack.last_mut() {
                     Some(Ctx::TableRow { cells }) => cells.push(text),
@@ -422,11 +447,36 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn start_table(&mut self, span: Span) -> Result<(), DocError> {
+    fn start_table(&mut self, columns: usize, span: Span) -> Result<(), DocError> {
         if !self.stack.is_empty() {
             return Err(block_in_container(span));
         }
-        self.stack.push(Ctx::Table { rows: Vec::new() });
+        self.stack.push(Ctx::Table {
+            rows: Vec::new(),
+            columns,
+        });
+        Ok(())
+    }
+
+    /// 行里单元格比表头多 → 报错。
+    ///
+    /// `pulldown-cmark` 按表头列数切行，多出来的单元格它自己就丢了，事件流里看不到。
+    /// 所以回源文本数一遍未转义的 `|`，数出来比列数多就说明这一行有内容会被悄悄丢掉。
+    fn check_row_width(&self, range: &Range<usize>) -> Result<(), DocError> {
+        let Some(columns) = self.stack.iter().rev().find_map(|ctx| match ctx {
+            Ctx::Table { columns, .. } => Some(*columns),
+            _ => None,
+        }) else {
+            unreachable!("表格行的外层不是表格");
+        };
+        let cells = count_row_cells(&self.source[range.clone()]);
+        if cells > columns {
+            return Err(DocError::TooManyCells {
+                span: span_of(range),
+                cells,
+                columns,
+            });
+        }
         Ok(())
     }
 
@@ -657,6 +707,37 @@ fn push_run(runs: &mut Vec<Run>, style: &InlineStyle, text: &str) {
         italic: style.italic,
         link: style.link.clone(),
     });
+}
+
+/// 按源文本数一行的单元格个数，切分规则与 `pulldown-cmark` 一致。
+///
+/// 两条规则：**紧跟在反斜杠后面的 `|` 不算分隔**（解析器只看前一个字节是不是反斜杠，
+/// 不数反斜杠的个数——`\\|` 在它那里同样是转义）；行首与行尾的 `|` 只是行的定界、
+/// 不算分隔。其余每个 `|` 分出一个单元格，链接目标与代码段里的 `|` 也算分隔
+/// （解析器不看上下文）。
+///
+/// 解析器按表头列数切行、多出来的单元格它自己丢掉，这个函数就是用来发现"这一行会
+/// 被丢掉东西"的。`the_cell_counter_agrees_with_the_parser_on_tricky_rows` 用一批
+/// 刁钻的行把它和解析器的实际切分对了一遍。
+fn count_row_cells(row: &str) -> usize {
+    let trimmed = row.trim();
+    let bytes = trimmed.as_bytes();
+    let mut separators: Vec<usize> = Vec::new();
+    for (index, &byte) in bytes.iter().enumerate() {
+        if byte != b'|' {
+            continue;
+        }
+        if index > 0 && bytes[index - 1] == b'\\' {
+            continue;
+        }
+        separators.push(index);
+    }
+    let leading = separators.first() == Some(&0);
+    let trailing = trimmed
+        .len()
+        .checked_sub(1)
+        .is_some_and(|last| separators.last() == Some(&last));
+    separators.len() + 1 - usize::from(leading) - usize::from(trailing)
 }
 
 /// setext 标题：事件里与 ATX 标题长得一样，回源串才分得开。
@@ -1081,13 +1162,65 @@ mod tests {
     }
 
     #[test]
-    fn cells_beyond_the_header_width_are_dropped_by_the_parser() {
-        // pulldown-cmark 按表头列数切行：多出来的单元格它自己就丢了，事件流里看不到。
-        // 这是已知限制——本轮不做二次解析去拦；测试锁住现状，免得它悄悄变。
-        let blocks = body("| a | b |\n|---|---|\n| 1 | 2 | 3 |\n");
-        match &blocks[0] {
-            Block::Table { rows, .. } => assert_eq!(rows[1], vec!["1", "2"]),
-            other => panic!("{other:?}"),
+    fn a_row_with_more_cells_than_the_header_is_rejected() {
+        // 解析器会把多出来的单元格悄悄丢掉，导出后作者不会知道少了内容。
+        let source = "| a | b |\n|---|---|\n| 1 | 2 | 3 |\n";
+        match error(source) {
+            DocError::TooManyCells {
+                cells,
+                columns,
+                span,
+            } => {
+                assert_eq!((cells, columns), (3, 2), "三个单元格对两列");
+                assert_eq!(&source[span.start..span.end], "| 1 | 2 | 3 |\n");
+            }
+            other => panic!("{other}"),
+        }
+    }
+
+    #[test]
+    fn a_header_whose_width_differs_from_the_delimiter_is_not_a_table() {
+        // 表头不用查宽度：解析器要求表头与分隔行列数一致，不一致就根本不成表——
+        // 作者看到的是一段文字，不是少了一列的表。
+        let blocks = body("| a | b | c |\n|---|---|\n| 1 | 2 |\n");
+        assert!(
+            matches!(&blocks[0], Block::Paragraph { .. }),
+            "{:?}",
+            blocks[0]
+        );
+    }
+
+    #[test]
+    fn the_cell_counter_agrees_with_the_parser_on_tricky_rows() {
+        // 数单元格是为了发现"多出来的会被丢掉"，数错就会误拦正常表格。
+        // 每行配一个列数与期望相同的表头：两边对不上（补空或截断）这个用例就红。
+        let cases: &[(&str, &[&str])] = &[
+            ("| a | b |", &["a", "b"]),
+            ("a | b", &["a", "b"]),
+            ("| a | b", &["a", "b"]),
+            ("a | b |", &["a", "b"]),
+            ("|a|", &["a"]),
+            ("| a | b ||", &["a", "b", ""]),
+            ("| a |  |", &["a", ""]),
+            ("|  | a |", &["", "a"]),
+            // 紧跟反斜杠的竖线不算分隔——解析器只看前一个字节，不数反斜杠个数。
+            (r"| a \| b |", &["a | b"]),
+            (r"| a \\| b |", &["a | b"]),
+            // 链接目标里的竖线照样分单元格：解析器不看上下文。
+            ("| [x](a|b) |", &["[x](a", "b)"]),
+        ];
+        for &(row, expected) in cases {
+            assert_eq!(count_row_cells(row), expected.len(), "数错了：{row:?}");
+            let header = format!(
+                "|{}|\n|{}|\n",
+                vec![" h "; expected.len()].join("|"),
+                vec!["---"; expected.len()].join("|")
+            );
+            let blocks = body(&format!("{header}{row}\n"));
+            match &blocks[0] {
+                Block::Table { rows, .. } => assert_eq!(rows[1], *expected, "{row:?}"),
+                other => panic!("{row:?} → {other:?}"),
+            }
         }
     }
 
@@ -1139,6 +1272,21 @@ mod tests {
     fn seven_hashes_stay_literal_text() {
         let blocks = body("####### 七级\n");
         assert_eq!(paragraph_runs(&blocks, 0), vec![plain("####### 七级")]);
+    }
+
+    #[test]
+    fn the_cell_counter_handles_crlf_rows() {
+        // 行尾的 `\r\n` 不算内容：数出来的单元格数不能因为它多一个。
+        assert_eq!(count_row_cells("| a | b |\r\n"), 2);
+        assert_eq!(count_row_cells("| a \\| b |\r\n"), 1);
+    }
+
+    #[test]
+    fn an_empty_heading_is_rejected() {
+        for source in ["#\n\n正文\n", "#   \n\n正文\n", "## \n"] {
+            let (what, _) = unsupported_what(source);
+            assert_eq!(what, "空标题", "{source:?}");
+        }
     }
 
     #[test]

@@ -71,6 +71,15 @@ pub enum DocError {
         /// 怎么改。
         hint: &'static str,
     },
+    /// 表格行里的单元格比表头多——解析器会把多出来的悄悄丢掉。
+    TooManyCells {
+        /// 那一行的字节区间。
+        span: Span,
+        /// 按源文本数出来的单元格个数。
+        cells: usize,
+        /// 表头（分隔行）定的列数。
+        columns: usize,
+    },
     /// 有一节是空的。
     EmptySection {
         /// 触发空节的那个分节符；空文件时没有分节符，为 `None`。
@@ -119,6 +128,15 @@ impl fmt::Display for DocError {
             DocError::Unsupported { span, what, hint } => write!(
                 f,
                 "正文第 {}–{} 字节处出现了不支持的构造：{what}。{hint}",
+                span.start, span.end
+            ),
+            DocError::TooManyCells {
+                span,
+                cells,
+                columns,
+            } => write!(
+                f,
+                "正文第 {}–{} 字节处的表格行有 {cells} 个单元格，表头只有 {columns} 列：补齐表头，或删掉多余的单元格（多出来的会被解析器悄悄丢掉）",
                 span.start, span.end
             ),
             DocError::EmptySection { span: Some(span), index } => write!(
@@ -187,5 +205,18 @@ mod tests {
             index: 0,
         };
         assert!(err.to_string().contains("正文没有任何内容"), "{err}");
+    }
+
+    #[test]
+    fn too_many_cells_reports_both_counts() {
+        let err = DocError::TooManyCells {
+            span: Span { start: 20, end: 34 },
+            cells: 3,
+            columns: 2,
+        };
+        let text = err.to_string();
+        assert!(text.contains("3 个单元格"), "{text}");
+        assert!(text.contains("2 列"), "{text}");
+        assert!(text.contains("20–34"), "{text}");
     }
 }

@@ -69,17 +69,17 @@ impl Docx {
     /// 组装成包。
     pub fn to_package(&self) -> Package {
         let has_footers = self.footers.is_some();
-        let mut parts: Vec<(String, Vec<u8>)> = Vec::new();
-
-        parts.push(("[Content_Types].xml".to_string(), content_types(has_footers).into_bytes()));
-        parts.push(("_rels/.rels".to_string(), root_rels().into_bytes()));
-        parts.push(("word/document.xml".to_string(), self.document_xml().into_bytes()));
-        parts.push((
-            "word/_rels/document.xml.rels".to_string(),
-            document_rels(has_footers).into_bytes(),
-        ));
-        parts.push(("word/styles.xml".to_string(), self.defaults.to_xml().into_bytes()));
-        parts.push(("word/settings.xml".to_string(), settings_xml().into_bytes()));
+        let mut parts: Vec<(String, Vec<u8>)> = vec![
+            ("[Content_Types].xml".to_string(), content_types(has_footers).into_bytes()),
+            ("_rels/.rels".to_string(), root_rels().into_bytes()),
+            ("word/document.xml".to_string(), self.document_xml().into_bytes()),
+            (
+                "word/_rels/document.xml.rels".to_string(),
+                document_rels(has_footers).into_bytes(),
+            ),
+            ("word/styles.xml".to_string(), self.defaults.to_xml().into_bytes()),
+            ("word/settings.xml".to_string(), settings_xml().into_bytes()),
+        ];
 
         if let Some((odd, even)) = &self.footers {
             parts.push(("word/footer1.xml".to_string(), odd.to_xml().into_bytes()));

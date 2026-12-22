@@ -31,18 +31,14 @@ impl LineRule {
 }
 
 /// 段落属性。
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// 默认是"什么都不覆盖"：行距与对齐都交给样式默认值。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ParaProps {
     /// 行距（twips）与规则。
     pub line: Option<(i32, LineRule)>,
     /// 对齐。
     pub align: Option<Align>,
-}
-
-impl Default for ParaProps {
-    fn default() -> Self {
-        ParaProps { line: None, align: None }
-    }
 }
 
 /// run 属性。
