@@ -4,6 +4,11 @@
 //! 第一个附件节之前，无附件节则在文末。
 
 /// 正文字节偏移，用于诊断与编辑器色带。
+///
+/// 相对**整份 markdown 源串**的 UTF-8 字节偏移，半开区间 `[start, end)`。
+/// 块级跨度取该块 `Event::Start` 的 range——覆盖整个块（含 `#` 与列表标记），
+/// **也含块尾换行**（`pulldown-cmark` 的块级 range 就是这样；列表还会带上后面的空行）。
+/// 图片块的跨度取它所在的那一段。属性渲染文本没有跨度。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Span {
     /// 起始字节偏移（含）。
@@ -34,6 +39,24 @@ pub enum HeadingLevel {
     H4,
 }
 
+/// 一个行内片段（C-75）。
+///
+/// **与 `dnx-docx::body::Run` 不是同一个类型**：那一个带 docx 的 run 属性（字体、字号），
+/// 由 `dnx-docx` 从这里的片段加 `Spec` 构造。这里只承载语义——加粗、斜体、链接。
+///
+/// **片段不带 `Span`**：缺字诊断定位到所在的块（`Block` 的 `span`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Run {
+    /// 片段文本。段内软换行与硬换行保留为 `\n`，下游决定怎么落。
+    pub text: String,
+    /// 加粗（`**`）。
+    pub bold: bool,
+    /// 斜体（`*`）。
+    pub italic: bool,
+    /// 链接目标；不是链接时为 `None`。
+    pub link: Option<String>,
+}
+
 /// 块。标题是 block 的一种变体，不另维护 `headings` 列表。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Block {
@@ -43,28 +66,37 @@ pub enum Block {
         level: HeadingLevel,
         /// 自动编号前缀（"一、" "（一）" "1." "（1）" 或 "附件N"）。
         number: String,
-        /// 标题文本（不含编号）。
+        /// 标题文本（不含编号）。**纯文本**——出现行内格式即报错。
         text: String,
         /// 正文字节跨度。
         span: Span,
     },
     /// 段落。
     Paragraph {
-        /// 段落文本。
-        text: String,
+        /// 行内片段序列；相邻同格式片段在解析时已合并。
+        runs: Vec<Run>,
+        /// 正文字节跨度。
+        span: Span,
+    },
+    /// 单层列表（有序 / 无序）。
+    List {
+        /// 有序列表为 `true`。
+        ordered: bool,
+        /// 每个列表项的行内片段序列。**项内只允许行内内容**，嵌套列表与块级构造在解析时报错。
+        items: Vec<Vec<Run>>,
         /// 正文字节跨度。
         span: Span,
     },
     /// 简单表格。解析层保留；输出未实现时校验必须报错，**不得静默丢弃**。
     Table {
-        /// 行列文本。
+        /// 行列文本。`rows[0]` 是表头行；单元格纯文本；各行长度可以不同。
         rows: Vec<Vec<String>>,
         /// 正文字节跨度。
         span: Span,
     },
     /// 图片引用。解析层保留；输出未实现时校验必须报错，**不得静默丢弃**。
     Image {
-        /// 资源相对路径。
+        /// 资源相对路径，相对公文目录（C-59）。
         src: String,
         /// 正文字节跨度。
         span: Span,

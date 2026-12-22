@@ -1,0 +1,340 @@
+//! 属性：读项目级与文档级 TOML，合并成契约层的 [`Meta`]。
+//!
+//! 规格出处：`docs/长期/核心管线.md` §5.2（两个文件各自的键白名单、逐字段合并、
+//! 取值规则）；约束见 `docs/长期/需求与约束总册.md` C-14 ~ C-17、C-59、C-66。
+//!
+//! **不用 serde**：`dnx-core` 零依赖（`scripts/check-core-deps.sh` 硬校验
+//! `cargo tree -p dnx-core` 只有它自己），`Meta` 加不了 derive，所以手工走
+//! `toml::Table` / `Value` 取值。
+
+use std::path::Path;
+
+use dnx_core::Meta;
+use toml::{Table, Value};
+
+use crate::error::DocError;
+
+/// 项目级 `project.toml` 允许的键。`name` 是项目名，不进 `Meta`——契约没有这个字段。
+const PROJECT_KEYS: &[&str] = &["name", "title", "signature", "date"];
+/// 文档级 `属性.toml` 允许的键。
+const DOC_KEYS: &[&str] = &["doc-id", "title", "signature", "date"];
+
+/// 读项目级与文档级属性 TOML，合并成 [`Meta`]。
+///
+/// 两条路径都必须是显式路径：CLI 与单元测试可以直接给文件，不依赖项目布局。
+pub fn load_meta(project_toml: &Path, doc_toml: &Path) -> Result<Meta, DocError> {
+    let project_text = read(project_toml)?;
+    let doc_text = read(doc_toml)?;
+    merge(project_toml, &project_text, doc_toml, &doc_text)
+}
+
+/// 合并两份属性文本。
+///
+/// 公开 API 只负责读文件，这一段单独拆出来是为了能脱离文件系统测——错误消息里的
+/// 路径只是标签，测的时候给两个假路径就行。
+fn merge(
+    project_path: &Path,
+    project_text: &str,
+    doc_path: &Path,
+    doc_text: &str,
+) -> Result<Meta, DocError> {
+    let project = parse_table(project_path, project_text)?;
+    let doc = parse_table(doc_path, doc_text)?;
+
+    // 先查 `doc-id`：它在项目级不是"不认识的键"，而是作者把两份文件的职责搞混了。
+    if project.contains_key("doc-id") {
+        return Err(DocError::DocIdInProject {
+            path: project_path.to_path_buf(),
+        });
+    }
+    check_keys(project_path, &project, PROJECT_KEYS)?;
+    check_keys(doc_path, &doc, DOC_KEYS)?;
+
+    let doc_id = required(doc_path, &doc, "doc-id")?;
+
+    let (title, title_path) = merged("title", &doc, doc_path, &project, project_path);
+    let title = match title {
+        None => {
+            return Err(DocError::Missing {
+                path: doc_path.to_path_buf(),
+                key: "title".to_string(),
+            });
+        }
+        Some("") => {
+            return Err(DocError::Blank {
+                path: title_path.to_path_buf(),
+                key: "title".to_string(),
+            });
+        }
+        Some(text) => text.to_string(),
+    };
+
+    let (signature, _) = merged("signature", &doc, doc_path, &project, project_path);
+    let (date, _) = merged("date", &doc, doc_path, &project, project_path);
+
+    Ok(Meta {
+        doc_id,
+        title,
+        signature: optional(signature),
+        date: optional(date),
+    })
+}
+
+/// 读文件；不存在、没权限、不是 UTF-8 都算读不出来。
+fn read(path: &Path) -> Result<String, DocError> {
+    std::fs::read_to_string(path).map_err(|err| DocError::Unreadable {
+        path: path.to_path_buf(),
+        reason: err.to_string(),
+    })
+}
+
+fn parse_table(path: &Path, text: &str) -> Result<Table, DocError> {
+    text.parse::<Table>().map_err(|err| DocError::Toml {
+        path: path.to_path_buf(),
+        reason: err.to_string(),
+    })
+}
+
+/// 白名单之外的键报错；值不是字符串也报错——属性字段全是字符串。
+///
+/// 键按字典序遍历（`toml::Map` 默认是 `BTreeMap`），所以多个问题同时存在时报的
+/// 是确定的那一个，不会因为哈希顺序飘。
+fn check_keys(
+    path: &Path,
+    table: &Table,
+    allowed: &'static [&'static str],
+) -> Result<(), DocError> {
+    for (key, value) in table {
+        if !allowed.contains(&key.as_str()) {
+            return Err(DocError::UnknownKey {
+                path: path.to_path_buf(),
+                key: key.clone(),
+                allowed,
+            });
+        }
+        if value.as_str().is_none() {
+            return Err(DocError::WrongType {
+                path: path.to_path_buf(),
+                key: key.clone(),
+                found: type_name(value),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// 必填字段：缺失与空串分开报错，消息里能看出是哪一种。
+fn required(path: &Path, table: &Table, key: &str) -> Result<String, DocError> {
+    match table.get(key).and_then(Value::as_str) {
+        None => Err(DocError::Missing {
+            path: path.to_path_buf(),
+            key: key.to_string(),
+        }),
+        Some("") => Err(DocError::Blank {
+            path: path.to_path_buf(),
+            key: key.to_string(),
+        }),
+        Some(text) => Ok(text.to_string()),
+    }
+}
+
+/// 逐字段合并（C-16）：文档级**有该键**就用文档级的，没有才回落项目级。
+///
+/// 判定看键在不在，与值是不是空串无关——文档级写了空串就是空串，不会偷偷回落到
+/// 项目级。返回值带上值来自哪个文件，`title` 为空时报错要用。
+fn merged<'a>(
+    key: &str,
+    doc: &'a Table,
+    doc_path: &'a Path,
+    project: &'a Table,
+    project_path: &'a Path,
+) -> (Option<&'a str>, &'a Path) {
+    if doc.contains_key(key) {
+        (doc.get(key).and_then(Value::as_str), doc_path)
+    } else {
+        (project.get(key).and_then(Value::as_str), project_path)
+    }
+}
+
+/// 可选字段：空串视为未填（与"键缺失"等价）。
+fn optional(text: Option<&str>) -> Option<String> {
+    text.filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// 值类型的中文名，错误消息里用。
+fn type_name(value: &Value) -> &'static str {
+    match value {
+        Value::String(_) => "字符串",
+        Value::Integer(_) => "整数",
+        Value::Float(_) => "浮点数",
+        Value::Boolean(_) => "布尔值",
+        Value::Datetime(_) => "日期时间",
+        Value::Array(_) => "数组",
+        Value::Table(_) => "表",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    const PROJECT: &str = "project.toml";
+    const DOC: &str = "属性.toml";
+
+    fn merged_meta(project: &str, doc: &str) -> Result<Meta, DocError> {
+        merge(Path::new(PROJECT), project, Path::new(DOC), doc)
+    }
+
+    /// 一个只含必填字段的文档级属性，测各个分支时往里加键。
+    fn doc_with(extra: &str) -> String {
+        format!("doc-id = \"notice-001\"\ntitle = \"关于开展年度检查的通知\"\n{extra}")
+    }
+
+    #[test]
+    fn document_level_overrides_project_level() {
+        let meta = merged_meta(
+            "title = \"项目默认标题\"\nsignature = \"项目默认署名\"\n",
+            "doc-id = \"notice-001\"\ntitle = \"文档标题\"\nsignature = \"文档署名\"\n",
+        )
+        .unwrap();
+        assert_eq!(meta.doc_id, "notice-001");
+        assert_eq!(meta.title, "文档标题");
+        assert_eq!(meta.signature.as_deref(), Some("文档署名"));
+    }
+
+    #[test]
+    fn missing_document_field_falls_back_to_project() {
+        let meta = merged_meta(
+            "title = \"项目默认标题\"\nsignature = \"项目署名\"\ndate = \"2026年12月22日\"\n",
+            "doc-id = \"notice-001\"\n",
+        )
+        .unwrap();
+        assert_eq!(meta.title, "项目默认标题");
+        assert_eq!(meta.signature.as_deref(), Some("项目署名"));
+        assert_eq!(meta.date.as_deref(), Some("2026年12月22日"));
+    }
+
+    #[test]
+    fn blank_document_field_does_not_fall_back() {
+        // 文档级写了空串就是空串：不回落项目级，否则作者清空一个字段却发现没清掉。
+        let meta = merged_meta(
+            "signature = \"项目署名\"\ndate = \"2026年12月22日\"\n",
+            &doc_with("signature = \"\"\ndate = \"\"\n"),
+        )
+        .unwrap();
+        assert_eq!(meta.signature, None);
+        assert_eq!(meta.date, None);
+    }
+
+    #[test]
+    fn project_name_is_accepted_but_does_not_reach_meta() {
+        let meta = merged_meta("name = \"示例项目\"\n", &doc_with("")).unwrap();
+        assert_eq!(meta.title, "关于开展年度检查的通知");
+    }
+
+    #[test]
+    fn date_is_kept_verbatim() {
+        // 不做日期格式校验：公文日期写法不统一，格式校验只会误拦。
+        let meta = merged_meta("", &doc_with("date = \"2026.12.22\"\n")).unwrap();
+        assert_eq!(meta.date.as_deref(), Some("2026.12.22"));
+    }
+
+    #[test]
+    fn unknown_key_is_rejected() {
+        let err = merged_meta("", &doc_with("author = \"张三\"\n")).unwrap_err();
+        assert!(
+            matches!(&err, DocError::UnknownKey { key, allowed, .. } if key == "author" && *allowed == DOC_KEYS),
+            "{err}"
+        );
+        assert!(err.to_string().contains("author"), "{err}");
+    }
+
+    #[test]
+    fn unknown_key_in_project_file_is_rejected_too() {
+        // 键得加引号：TOML 的裸键只认字母、数字、`-`、`_`。
+        let err = merged_meta("\"发文机关\" = \"某某办\"\n", &doc_with("")).unwrap_err();
+        assert!(matches!(err, DocError::UnknownKey { .. }), "{err}");
+    }
+
+    #[test]
+    fn doc_id_in_project_file_is_rejected() {
+        let err = merged_meta("doc-id = \"notice-001\"\n", &doc_with("")).unwrap_err();
+        assert!(matches!(err, DocError::DocIdInProject { .. }), "{err}");
+        assert!(err.to_string().contains("doc-id"), "{err}");
+    }
+
+    #[test]
+    fn missing_title_is_rejected() {
+        let err = merged_meta("", "doc-id = \"notice-001\"\n").unwrap_err();
+        assert!(
+            matches!(&err, DocError::Missing { key, .. } if key == "title"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn missing_doc_id_is_rejected() {
+        let err = merged_meta("", "title = \"标题\"\n").unwrap_err();
+        assert!(
+            matches!(&err, DocError::Missing { key, .. } if key == "doc-id"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn blank_title_is_rejected_and_names_the_file_it_came_from() {
+        // 标题只写在项目级且是空串：报错要指向项目级文件。
+        let err = merged_meta("title = \"\"\n", "doc-id = \"notice-001\"\n").unwrap_err();
+        assert!(
+            matches!(&err, DocError::Blank { key, path, .. } if key == "title" && path == Path::new(PROJECT)),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn blank_doc_id_is_rejected() {
+        let err = merged_meta("", "doc-id = \"\"\ntitle = \"标题\"\n").unwrap_err();
+        assert!(
+            matches!(&err, DocError::Blank { key, .. } if key == "doc-id"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn non_string_value_is_rejected_with_a_readable_type() {
+        let err = merged_meta("", &doc_with("date = 2026\n")).unwrap_err();
+        assert!(
+            matches!(&err, DocError::WrongType { key, found, .. } if key == "date" && *found == "整数"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("整数"), "{err}");
+    }
+
+    #[test]
+    fn malformed_toml_is_rejected_with_the_file() {
+        let err = merged_meta("", "doc-id = \n").unwrap_err();
+        assert!(matches!(err, DocError::Toml { .. }), "{err}");
+        assert!(err.to_string().contains(DOC), "{err}");
+    }
+
+    #[test]
+    fn unreadable_file_is_rejected_with_its_path() {
+        let missing = PathBuf::from("这个文件不存在.toml");
+        let err = load_meta(&missing, &missing).unwrap_err();
+        assert!(matches!(err, DocError::Unreadable { .. }), "{err}");
+        assert!(err.to_string().contains("这个文件不存在.toml"), "{err}");
+    }
+
+    #[test]
+    fn sample_files_merge_as_documented() {
+        let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples");
+        let meta = load_meta(&samples.join("project.toml"), &samples.join("notice.toml")).unwrap();
+        assert_eq!(meta.doc_id, "notice-2026-001");
+        // 文档级覆盖标题与署名；成文日期只在项目级，回落过来。
+        assert_eq!(meta.title, "关于做好2026年度工作总结的通知");
+        assert_eq!(meta.signature.as_deref(), Some("某某市人民政府办公室"));
+        assert_eq!(meta.date.as_deref(), Some("2026年12月22日"));
+    }
+}

@@ -1,23 +1,23 @@
 //! 属性合并、markdown 解析、校验（唯一一次，C-57）、自动编号 → `Document`。
 //!
-//! 本步（S1.0）只验证依赖基线：`pulldown-cmark` 与 `toml` 的锁定版本能编译，
-//! 且计划使用的 API 真实存在。实际实现见 S1.3 / S1.4。
+//! 本步（S1.3）做前两段：[`load_meta`] 读项目级与文档级属性 TOML 并合并成契约层的
+//! `Meta`，[`parse`] 把 markdown 正文解析成 `Document`（分节、标题、段落、列表、
+//! 表格、图片）。校验与编号是 S1.4。
+//!
+//! 规格出处：`docs/长期/核心管线.md` §4.1 / §4.2 / §5.2 / §5.3；约束见
+//! `docs/长期/需求与约束总册.md` C-22 ~ C-27、C-75。
+//!
+//! **不用 serde**：`dnx-core` 零依赖（`scripts/check-core-deps.sh` 硬校验
+//! `cargo tree -p dnx-core` 只有它自己），`Meta` 加不了 derive，属性手工走
+//! `toml::Table` / `Value` 取值。
 
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
-#[cfg(test)]
-mod tests {
-    use pulldown_cmark::{Options, Parser};
+mod error;
+mod meta;
+mod parse;
 
-    #[test]
-    fn pulldown_cmark_空输入无事件且可取字节跨度() {
-        // into_offset_iter 给出 (Event, Range<usize>)，诊断与编辑器色带靠它定位
-        assert_eq!(Parser::new_ext("", Options::empty()).into_offset_iter().count(), 0);
-    }
-
-    #[test]
-    fn toml_空表可解析() {
-        let table: toml::Table = "".parse().expect("空 TOML 应可解析");
-        assert!(table.is_empty());
-    }
-}
+pub use error::DocError;
+pub use meta::load_meta;
+pub use parse::parse;
