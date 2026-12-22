@@ -1,29 +1,40 @@
-//! 字体层：按路径加载字体、读度量（advance / ascent / descent）、字形覆盖率、
-//! family name，以及系统已安装字体检测。
+//! 字体层：按路径加载字体、读 family name 与度量、字形覆盖率、已安装检测。
 //!
-//! 本步（S1.0）只验证依赖基线：`skrifa` 的锁定版本能编译，且计划使用的 API 真实存在。
-//! 实际实现见 S1.2。
+//! 契约层的 `FontRole` / `FontFamilies` / `FontId` 在 `dnx-core`，这里只负责**生产**
+//! `FontFamilies` 并判定缺字、度量、已安装，不另立一套角色类型。
+//!
+//! 三个出口供下游用：
+//! - [`FontSet::families`] → `FontFamilies` → `dnx-docx` 写 `w:rFonts`
+//! - [`FontSet::missing_chars`] → `dnx-doc` 的缺字校验（C-20）
+//! - [`is_resolvable`] → 导出前的已安装检测（C-62）
+//!
+//! **不做按 `FontId` 取值的访问器**：`FontId` 的唯一消费方 `DisplayList` 已随 ADR-0017
+//! 标暂不实现，零消费方的东西不加（开发与解耦原则 §4）。
+//!
+//! `unsafe` 只关在已安装检测那一个模块里，理由见 [`resolve_face`] 的文档。
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+#![warn(missing_docs)]
+
+mod error;
+mod font;
+mod installed;
+mod set;
+
+pub use error::FontError;
+pub use font::{FontMetrics, LoadedFont};
+pub use installed::{is_resolvable, resolve_face};
+pub use set::FontSet;
 
 #[cfg(test)]
-mod tests {
-    /// 证明 `MetadataProvider` 这条 trait 路径存在——度量、cmap、名称都经由它。
-    fn assert_metadata_provider<'a, T: skrifa::MetadataProvider<'a>>() {}
+use std::path::{Path, PathBuf};
 
-    #[test]
-    fn skrifa_空数据报错() {
-        assert!(skrifa::FontRef::new(&[]).is_err());
-    }
-
-    #[test]
-    fn skrifa_可按索引遍历字体集合() {
-        // simsun.ttc 是 TTC 集合，S1.2 需要逐个取其中的字体
-        assert_eq!(skrifa::FontRef::fonts(&[]).count(), 0);
-    }
-
-    #[test]
-    fn skrifa_度量与名称_trait_可解析() {
-        assert_metadata_provider::<skrifa::FontRef<'static>>();
-    }
+/// 测试用的系统字体路径。
+///
+/// **不做"字体不在就跳过"**：S1.2 的出口要求这些用例真的跑过，缺字体就让它失败，
+/// 而不是悄悄绿过去。
+#[cfg(test)]
+pub(crate) fn fixture(name: &str) -> PathBuf {
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
+    Path::new(&windir).join("Fonts").join(name)
 }

@@ -27,3 +27,7 @@ pulldown-cmark = { version = "=0.13.6", default-features = false }
 # toml 1.2 的 Value / Table 强依赖 serde feature，躲不开（纯 Rust，无 C 编译）。
 toml = "=1.2.3"
 miniz_oxide = "=0.9.1"
+# 只给 dnx-font 的已安装检测用：问 GDI "这个名字能不能解析到一个字体"（V-08）。
+# feature 收窄到 Gdi 一个模块；它经 Win32_Graphics → Win32 → Win32_Foundation 传递依赖，
+# 不会把整个 windows crate 的表面都编进来。代价是 dnx-font 要放开 unsafe，见 ADR-0012。
+windows = { version = "=0.62.2", features = ["Win32_Graphics_Gdi"] }

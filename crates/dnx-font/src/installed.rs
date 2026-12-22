@@ -1,0 +1,135 @@
+//! 已安装检测：问操作系统"这个名字能不能解析到一个字体"（V-08、C-62）。
+//!
+//! **为什么不用"扫目录 + 解析 family name 建缓存"**：系统字体目录实测 716 个文件、
+//! 937 MB，照那个方案做会把性能策略 §2 的冷启动 ≤1.5 秒与常驻内存 ≤200 MB 两条都破掉。
+//! GDI 解析是 O(1)，而且测的正是 C-62 要防的那个失败模式——**Word 会不会静默替换**。
+//!
+//! **全 crate 唯一的 unsafe**：`windows` crate 里 `CreateFontIndirectW` / `GetDC` /
+//! `SelectObject` / `GetTextFaceW` / `DeleteObject` 都是 `pub unsafe fn`，所以 crate 根用
+//! `#![deny(unsafe_code)]` 而不是 `forbid`——`forbid` 不能被 `allow` 覆盖。
+//! 这里只做字体名解析，不涉及任何绘制（ADR-0002 的取向）。
+
+#![allow(unsafe_code)]
+
+use windows::Win32::Graphics::Gdi::{
+    CreateFontIndirectW, DeleteObject, GetDC, GetTextFaceW, ReleaseDC, SelectObject,
+    DEFAULT_CHARSET, HGDIOBJ, LOGFONTW, LF_FACESIZE,
+};
+
+use crate::error::FontError;
+
+/// `lfFaceName` 最多能放多少个 UTF-16 码元：`LF_FACESIZE` 含结尾的 NUL。
+const FACE_NAME_LIMIT: usize = LF_FACESIZE as usize - 1;
+
+/// 问操作系统：把 `family` 当家族名请求一个字体，它实际给的是哪个字面名。
+///
+/// GDI 的字体映射器**永远会给某个字体**——名字不存在时它会悄悄换成最接近的。
+/// 所以这个函数几乎总是成功；判定"未安装"要靠 [`is_resolvable`] 比较给的名字与要的名字。
+pub fn resolve_face(family: &str) -> Result<String, FontError> {
+    let face_name = encode_face_name(family)?;
+
+    // SAFETY：这一段只碰 GDI 句柄，顺序固定——取 DC、建字体、选入、读名字、
+    // 还原、删字体、放 DC。每一步失败都提前返回并释放已持有的句柄。
+    unsafe {
+        let hdc = GetDC(None);
+        if hdc.is_invalid() {
+            return Err(FontError::Gdi { call: "GetDC" });
+        }
+
+        let logfont = LOGFONTW {
+            // 让映射器按名字匹配，不带字符集偏见。
+            lfCharSet: DEFAULT_CHARSET,
+            lfFaceName: face_name,
+            ..Default::default()
+        };
+        let hfont = CreateFontIndirectW(&logfont);
+        if hfont.is_invalid() {
+            ReleaseDC(None, hdc);
+            return Err(FontError::Gdi {
+                call: "CreateFontIndirectW",
+            });
+        }
+
+        let previous = SelectObject(hdc, HGDIOBJ::from(hfont));
+        let mut buffer = [0u16; LF_FACESIZE as usize];
+        let copied = GetTextFaceW(hdc, Some(&mut buffer));
+        if !previous.is_invalid() {
+            SelectObject(hdc, previous);
+        }
+        let _ = DeleteObject(HGDIOBJ::from(hfont));
+        ReleaseDC(None, hdc);
+
+        if copied <= 0 {
+            return Err(FontError::Gdi {
+                call: "GetTextFaceW",
+            });
+        }
+        let len = (copied as usize).min(buffer.len());
+        // 返回值可能含结尾 NUL；截断时也可能没写 NUL，两种都靠 trim 收口。
+        Ok(String::from_utf16_lossy(&buffer[..len])
+            .trim_end_matches('\0')
+            .to_string())
+    }
+}
+
+/// 操作系统能不能把 `family` 原样解析到一个字体。
+///
+/// **精确字符串相等**，不做模糊比较：GDI 换了别的字体就是换了，Word 也会跟着换。
+pub fn is_resolvable(family: &str) -> Result<bool, FontError> {
+    Ok(resolve_face(family)? == family)
+}
+
+/// 把家族名编码进 `LOGFONTW.lfFaceName`。
+///
+/// **超长必须报错，不能静默截断**：拿半个名字去问 GDI，会得到一个假的"能解析"，
+/// 而 C-62 要防的正是这种假阳性。
+fn encode_face_name(family: &str) -> Result<[u16; LF_FACESIZE as usize], FontError> {
+    let wide: Vec<u16> = family.encode_utf16().collect();
+    if wide.len() > FACE_NAME_LIMIT {
+        return Err(FontError::FaceNameTooLong {
+            family: family.to_string(),
+            limit: FACE_NAME_LIMIT,
+        });
+    }
+    let mut buffer = [0u16; LF_FACESIZE as usize];
+    buffer[..wide.len()].copy_from_slice(&wide);
+    Ok(buffer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installed_family_resolves_to_itself() {
+        assert!(is_resolvable("仿宋").expect("GDI 应可用"), "本机装了仿宋");
+        assert!(is_resolvable("黑体").expect("GDI 应可用"), "本机装了黑体");
+    }
+
+    #[test]
+    fn unknown_family_is_substituted() {
+        // GDI 永远会给某个字体，所以"给的名字 ≠ 要的名字"才是未安装的判据。
+        let wanted = "这个字体名一定不存在XYZ";
+        let actual = resolve_face(wanted).expect("GDI 永远会给某个字体");
+        assert_ne!(actual, wanted, "GDI 竟然原样返回了不存在的名字");
+        assert!(!is_resolvable(wanted).expect("GDI 应可用"));
+    }
+
+    #[test]
+    fn overlong_name_is_rejected_not_truncated() {
+        // 截断会拿到半个名字去问 GDI，得到一个假的"能解析"——C-62 要防的正是假阳性。
+        let long = "字".repeat(FACE_NAME_LIMIT + 1);
+        let err = resolve_face(&long).unwrap_err();
+        assert!(matches!(err, FontError::FaceNameTooLong { .. }), "{err}");
+    }
+
+    #[test]
+    fn name_at_the_limit_is_accepted() {
+        let exact = "字".repeat(FACE_NAME_LIMIT);
+        // 不要求它解析成功，只要求不因为长度被拒。
+        assert!(!matches!(
+            resolve_face(&exact),
+            Err(FontError::FaceNameTooLong { .. })
+        ));
+    }
+}

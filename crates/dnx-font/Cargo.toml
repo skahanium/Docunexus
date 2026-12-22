@@ -9,3 +9,6 @@ publish.workspace = true
 [dependencies]
 dnx-core.workspace = true
 skrifa.workspace = true
+# 已安装检测（V-08）：问 GDI "这个名字能不能解析到一个字体"。
+# 这是核心 crate 第一次碰窗口系统 API，代价见 docs/长期/ADR/0012-共享契约层与模块划分.md。
+windows.workspace = true
