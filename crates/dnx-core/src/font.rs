@@ -15,6 +15,31 @@ pub enum FontRole {
     SongTi,
 }
 
+impl FontRole {
+    /// 全部角色。
+    ///
+    /// 遍历处用它而不是手写数组：角色增删时这里改一处，不会漏掉某个角色的检测——
+    /// C-62 要防的正是"漏检一个角色 → Word 静默替换"。
+    pub const ALL: [FontRole; 5] = [
+        FontRole::XiaoBiaoSong,
+        FontRole::FangSong,
+        FontRole::HeiTi,
+        FontRole::KaiTi,
+        FontRole::SongTi,
+    ];
+
+    /// 角色在公文里的叫法，诊断消息用。
+    pub fn label(self) -> &'static str {
+        match self {
+            FontRole::XiaoBiaoSong => "小标宋",
+            FontRole::FangSong => "仿宋",
+            FontRole::HeiTi => "黑体",
+            FontRole::KaiTi => "楷体",
+            FontRole::SongTi => "宋体",
+        }
+    }
+}
+
 /// 角色 → family name。名字从字体文件读出（C-62），不是配置里手写的。
 ///
 /// 由 `dnx-font` 产出、`dnx-docx` 消费；`dnx-docx` 因此仍只依赖 `dnx-core`，

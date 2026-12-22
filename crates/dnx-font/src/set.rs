@@ -7,9 +7,32 @@
 //! `eastAsia` 字体，Word 自己会回退；扩展 B 字体（`simsunb.ttf`，C-21）的唯一作用是
 //! 缺字检测时判定"这个字有没有字体能出"。它只在 [`FontSet::missing_chars`] 里参与覆盖率判定。
 
+use std::path::{Path, PathBuf};
+
 use dnx_core::{FontFamilies, FontRole};
 
+use crate::error::FontError;
 use crate::font::{FontMetrics, LoadedFont};
+
+/// 字体配置：五个角色的文件路径 + 可选的扩展 B 补充源（C-18、C-21）。
+///
+/// 字段全 `pub`、结构体字面量构造——与契约层一致，不给 `new()` / builder / `Default`。
+/// 集合文件（TTC）取第 0 个 face；`faces(path)` 能列出集合里有哪些家族名。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FontConfig {
+    /// 小标宋：公文标题。
+    pub xiao_biao_song: PathBuf,
+    /// 仿宋：正文、四级标题、落款。
+    pub fang_song: PathBuf,
+    /// 黑体：一级标题。
+    pub hei_ti: PathBuf,
+    /// 楷体：二级标题。
+    pub kai_ti: PathBuf,
+    /// 宋体：页码。
+    pub song_ti: PathBuf,
+    /// CJK 扩展 B 区补充字体；只在缺字判定里参与，不产出 family name。
+    pub ext_b: Option<PathBuf>,
+}
 
 /// 一套可用的公文字体。
 ///
@@ -34,6 +57,45 @@ pub struct FontSet {
 }
 
 impl FontSet {
+    /// 按配置加载六个字体。
+    ///
+    /// **任一失败即整体失败**，但**每个坏掉的文件都带回来**——用户一次看到所有缺的
+    /// 文件，不是修一个报一个。整体失败是必须的：缺字判定要五个角色齐全才有意义，
+    /// 少一个角色就没法判断"这个字有没有字体能出"。
+    pub fn load(config: &FontConfig) -> Result<FontSet, Vec<FontError>> {
+        let mut errors = Vec::new();
+        let mut open = |path: &Path| match LoadedFont::open(path) {
+            Ok(font) => Some(font),
+            Err(err) => {
+                errors.push(err);
+                None
+            }
+        };
+        let xiao_biao_song = open(&config.xiao_biao_song);
+        let fang_song = open(&config.fang_song);
+        let hei_ti = open(&config.hei_ti);
+        let kai_ti = open(&config.kai_ti);
+        let song_ti = open(&config.song_ti);
+        let ext_b = match config.ext_b.as_deref() {
+            Some(path) => open(path),
+            None => None,
+        };
+
+        match (xiao_biao_song, fang_song, hei_ti, kai_ti, song_ti) {
+            (Some(xiao_biao_song), Some(fang_song), Some(hei_ti), Some(kai_ti), Some(song_ti)) => {
+                Ok(FontSet {
+                    xiao_biao_song,
+                    fang_song,
+                    hei_ti,
+                    kai_ti,
+                    song_ti,
+                    ext_b,
+                })
+            }
+            _ => Err(errors),
+        }
+    }
+
     /// 某个角色对应的字体。
     pub fn font(&self, role: FontRole) -> &LoadedFont {
         match role {
@@ -47,17 +109,32 @@ impl FontSet {
 
     /// 产出契约层的 `FontFamilies`，供 `dnx-docx` 写 `w:rFonts`。
     ///
-    /// 取的是 **name ID 1**，**没有做已安装检测**。写进 docx 之前必须由调用方
-    /// （`dnx-doc` 的导出前校验）逐个角色调 [`crate::is_resolvable`]，不通过就报错——
-    /// 没验证过的名字 Word 可能找不到，然后静默替换（C-62）。
+    /// 每个角色写的是**系统能原样解析的那个名字**。字体文件的 name ID 1 可能有好几条
+    /// 记录（`simfang.ttf` 同时有 `FangSong`（en）与 `仿宋`（zh-Hans）），系统注册的是
+    /// 其中一条；GDI 认得别名，但**返回的是注册名**——实测 `resolve_face("FangSong")`
+    /// 给 `仿宋`，按"给的名字 ≠ 要的名字"判定就会被误判成未安装。所以逐条问 GDI，
+    /// 取第一条"给的名字 == 要的名字"的。
+    ///
+    /// 一条都不行时退回第一条（不猜），由 `dnx-doc` 的已安装检测报未安装（C-62）——
+    /// 这里只负责挑名字，不做判定。
     pub fn families(&self) -> FontFamilies {
         FontFamilies {
-            xiao_biao_song: self.xiao_biao_song.family_name().to_string(),
-            fang_song: self.fang_song.family_name().to_string(),
-            hei_ti: self.hei_ti.family_name().to_string(),
-            kai_ti: self.kai_ti.family_name().to_string(),
-            song_ti: self.song_ti.family_name().to_string(),
+            xiao_biao_song: self.resolvable_name(FontRole::XiaoBiaoSong),
+            fang_song: self.resolvable_name(FontRole::FangSong),
+            hei_ti: self.resolvable_name(FontRole::HeiTi),
+            kai_ti: self.resolvable_name(FontRole::KaiTi),
+            song_ti: self.resolvable_name(FontRole::SongTi),
         }
+    }
+
+    /// 一个角色写进 docx 的名字：候选里第一条系统能原样解析的。
+    fn resolvable_name(&self, role: FontRole) -> String {
+        let font = self.font(role);
+        font.family_names()
+            .iter()
+            .find(|candidate| crate::is_resolvable(candidate).unwrap_or(false))
+            .cloned()
+            .unwrap_or_else(|| font.family_name().to_string())
     }
 
     /// 用某个角色排 `text` 时缺哪些字，去重后按出现顺序返回。
@@ -94,6 +171,57 @@ mod tests {
         }
     }
 
+    /// 与 [`set_with`] 同样取巧的配置，给 [`FontSet::load`] 用。
+    fn config_with(ext_b: Option<&str>) -> FontConfig {
+        FontConfig {
+            xiao_biao_song: fixture("simfang.ttf"),
+            fang_song: fixture("simfang.ttf"),
+            hei_ti: fixture("simhei.ttf"),
+            kai_ti: fixture("simkai.ttf"),
+            song_ti: fixture("simsun.ttc"),
+            ext_b: ext_b.map(fixture),
+        }
+    }
+
+    #[test]
+    fn loading_a_full_config_yields_a_usable_set() {
+        let set = FontSet::load(&config_with(Some("simsunb.ttf"))).unwrap();
+        assert!(set.ext_b.is_some(), "扩展 B 字体应加载进来");
+        assert_eq!(
+            set.font(FontRole::HeiTi).family_name(),
+            LoadedFont::open(&fixture("simhei.ttf")).unwrap().family_name()
+        );
+    }
+
+    #[test]
+    fn one_missing_font_fails_the_whole_load_and_names_the_path() {
+        let mut config = config_with(None);
+        config.hei_ti = fixture("这个字体不存在.ttf");
+        let errors = FontSet::load(&config).unwrap_err();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].to_string().contains("这个字体不存在.ttf"),
+            "{}",
+            errors[0]
+        );
+    }
+
+    #[test]
+    fn every_broken_font_is_reported_not_just_the_first() {
+        let mut config = config_with(None);
+        config.hei_ti = fixture("缺一.ttf");
+        config.kai_ti = fixture("缺二.ttf");
+        let errors = FontSet::load(&config).unwrap_err();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        let text = errors
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("缺一.ttf"), "{text}");
+        assert!(text.contains("缺二.ttf"), "{text}");
+    }
+
     #[test]
     fn ext_b_font_covers_what_the_role_font_lacks() {
         // C-21：扩展 B 区字体必须显式追加，否则 𠀀 会静默变成豆腐块。
@@ -118,17 +246,21 @@ mod tests {
     }
 
     #[test]
-    fn families_carries_one_name_per_role() {
+    fn families_carry_a_name_the_system_can_resolve() {
         let set = set_with(None);
         let families = set.families();
-        for role in [
-            FontRole::XiaoBiaoSong,
-            FontRole::FangSong,
-            FontRole::HeiTi,
-            FontRole::KaiTi,
-            FontRole::SongTi,
-        ] {
-            assert_eq!(families.get(role), set.font(role).family_name(), "{role:?}");
+        for role in FontRole::ALL {
+            let name = families.get(role);
+            assert!(
+                crate::is_resolvable(name).expect("GDI 应可用"),
+                "{role:?} 写进 docx 的名字系统解析不了：{name}"
+            );
+            // 写进去的名字必须是这个字体文件自己带的候选之一，不能是凭空来的。
+            assert!(
+                set.font(role).family_names().iter().any(|candidate| candidate == name),
+                "{role:?} 的 {name} 不在该字体的候选里：{:?}",
+                set.font(role).family_names()
+            );
         }
     }
 }

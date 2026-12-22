@@ -51,6 +51,13 @@ fn merge(
     check_keys(doc_path, &doc, DOC_KEYS)?;
 
     let doc_id = required(doc_path, &doc, "doc-id")?;
+    if let Some(reason) = doc_id_problem(&doc_id) {
+        return Err(DocError::InvalidDocId {
+            path: doc_path.to_path_buf(),
+            doc_id,
+            reason,
+        });
+    }
 
     let (title, title_path) = merged("title", &doc, doc_path, &project, project_path);
     let title = match title {
@@ -160,6 +167,27 @@ fn merged<'a>(
 fn optional(text: Option<&str>) -> Option<String> {
     text.filter(|value| !value.is_empty())
         .map(str::to_string)
+}
+
+/// `doc-id` 要当目录名用（C-59、C-66），所以形式上不能越界。
+///
+/// 只有四条规则，不发明更多：路径分隔符、`.` / `..`、绝对路径（含盘符）、控制字符。
+/// Windows 保留名（`CON`、`PRN`…）与结尾的点或空格不查——那是界面层建目录时的事。
+fn doc_id_problem(doc_id: &str) -> Option<&'static str> {
+    if doc_id.contains('/') || doc_id.contains('\\') {
+        return Some("含路径分隔符");
+    }
+    if doc_id == "." || doc_id == ".." {
+        return Some("是 `.` 或 `..`，不是可用的目录名");
+    }
+    if doc_id.chars().any(char::is_control) {
+        return Some("含控制字符");
+    }
+    let bytes = doc_id.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        return Some("是绝对路径（含盘符）");
+    }
+    None
 }
 
 /// 值类型的中文名，错误消息里用。
@@ -325,6 +353,35 @@ mod tests {
         let err = load_meta(&missing, &missing).unwrap_err();
         assert!(matches!(err, DocError::Unreadable { .. }), "{err}");
         assert!(err.to_string().contains("这个文件不存在.toml"), "{err}");
+    }
+
+    #[test]
+    fn doc_id_that_cannot_be_a_directory_name_is_rejected() {
+        // 每条都写成 TOML 文本里的值；控制字符用 TOML 的 \u 转义写进去。
+        for (toml_value, expected) in [
+            ("..", "`.` 或 `..`"),
+            (".", "`.` 或 `..`"),
+            ("a/b", "路径分隔符"),
+            ("a\\\\b", "路径分隔符"),
+            ("C:x", "绝对路径"),
+            ("\\u0007", "控制字符"),
+        ] {
+            let doc = format!("doc-id = \"{toml_value}\"\ntitle = \"标题\"\n");
+            let err = merged_meta("", &doc).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    DocError::InvalidDocId { reason, .. } if reason.contains(expected)
+                ),
+                "{toml_value:?} → {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plain_doc_id_is_accepted() {
+        let meta = merged_meta("", &doc_with("")).unwrap();
+        assert_eq!(meta.doc_id, "notice-001");
     }
 
     #[test]

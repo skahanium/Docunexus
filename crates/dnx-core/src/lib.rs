@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod caps;
 pub mod diagnostic;
 pub mod display;
 pub mod document;
@@ -16,6 +17,7 @@ pub mod meta;
 pub mod spec;
 pub mod units;
 
+pub use caps::OutputCaps;
 pub use diagnostic::{Diagnostic, Level};
 pub use display::{Color, DisplayList, Item, Page};
 pub use document::{Block, Document, HeadingLevel, Run, Section, SectionKind, Span};

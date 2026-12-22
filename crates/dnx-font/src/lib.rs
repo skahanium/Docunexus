@@ -8,6 +8,9 @@
 //! - [`FontSet::missing_chars`] → `dnx-doc` 的缺字校验（C-20）
 //! - [`is_resolvable`] → 导出前的已安装检测（C-62）
 //!
+//! [`FontSet`] 从 [`FontConfig`]（五个角色的文件路径 + 可选的扩展 B）加载：
+//! [`FontSet::load`] 任一失败即整体失败，但每个坏掉的文件都带回来。
+//!
 //! **不做按 `FontId` 取值的访问器**：`FontId` 的唯一消费方 `DisplayList` 已随 ADR-0017
 //! 标暂不实现，零消费方的东西不加（开发与解耦原则 §4）。
 //!
@@ -24,7 +27,7 @@ mod set;
 pub use error::FontError;
 pub use font::{FontMetrics, LoadedFont};
 pub use installed::{is_resolvable, resolve_face};
-pub use set::FontSet;
+pub use set::{FontConfig, FontSet};
 
 #[cfg(test)]
 use std::path::{Path, PathBuf};

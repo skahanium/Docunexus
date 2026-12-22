@@ -771,9 +771,9 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    /// 仓库里的样例正文。
+    /// 仓库里的样例正文（解析 / 校验用的完整版：含表格、图片、列表、附件节）。
     fn sample() -> String {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/notice.md");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/notice-full.md");
         std::fs::read_to_string(&path)
             .unwrap_or_else(|err| panic!("读不到样例 {}：{err}", path.display()))
     }

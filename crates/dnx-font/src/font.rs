@@ -4,9 +4,11 @@
 //! 所以 [`LoadedFont`] 只持有字节，family name 在加载时读成 `String` 存好；
 //! 覆盖与度量查询在方法内现场构造 `FontRef`——它只解析表目录，代价可忽略。
 //!
-//! **family name 两条都读**：OpenType 有 name ID 1（`FAMILY_NAME`）与 ID 16
-//! （`TYPOGRAPHIC_FAMILY_NAME`）。读错一条，docx 里写的名字 Word 找不到，就会静默替换——
-//! 这正是 C-62 要防的事。两条都交给 [`crate::installed`] 判断哪条能用。
+//! **family name 有多条**：OpenType 的 name ID 1（`FAMILY_NAME`）按语言可以有好几条
+//! 记录——实测 `simfang.ttf` 同时有 `FangSong`（en）与 `仿宋`（zh-Hans）。系统注册的
+//! 是其中一条，所以 [`LoadedFont::family_names`] 把全部候选都留着，由
+//! [`crate::FontSet::families`] 挑系统能原样解析的那一条写进 docx。name ID 16
+//! （`TYPOGRAPHIC_FAMILY_NAME`）只读来供诊断，**不作为候选**。
 
 use std::collections::HashSet;
 use std::fmt;
@@ -30,8 +32,10 @@ pub struct LoadedFont {
     path: PathBuf,
     /// 这个 face 在文件里的索引；集合文件（TTC）大于 0。
     index: u32,
-    /// name ID 1 的家族名。
+    /// name ID 1 的家族名（英文记录，没有英文就取第一条）。
     family: String,
+    /// name ID 1 的全部家族名记录，按字体文件里的顺序、去重。
+    family_names: Vec<String>,
     /// name ID 16 的排版家族名；很多字体没有这一条。
     typographic_family: Option<String>,
 }
@@ -57,6 +61,7 @@ impl fmt::Debug for LoadedFont {
             .field("path", &self.path)
             .field("index", &self.index)
             .field("family", &self.family)
+            .field("family_names", &self.family_names)
             .field("typographic_family", &self.typographic_family)
             .finish_non_exhaustive()
     }
@@ -93,6 +98,7 @@ impl LoadedFont {
             path: path.to_path_buf(),
             index,
             typographic_family: read_name(&font, StringId::TYPOGRAPHIC_FAMILY_NAME),
+            family_names: read_names(&font, StringId::FAMILY_NAME),
             family,
             bytes,
         })
@@ -107,9 +113,21 @@ impl LoadedFont {
         faces_in(&bytes, path)
     }
 
-    /// name ID 1 的家族名。写进 docx 的 `w:rFonts` 用的是这一条。
+    /// name ID 1 的家族名（英文记录，没有英文就取第一条）。
+    ///
+    /// **不一定能写进 docx**：系统注册的可能是不在这一条里的另一个语言版本
+    /// （`simfang.ttf` 的英文叫 `FangSong`，系统注册的是 `仿宋`）。要写进 docx 的名字
+    /// 用 [`LoadedFont::family_names`] 的候选交给 [`crate::FontSet::families`] 去挑。
     pub fn family_name(&self) -> &str {
         &self.family
+    }
+
+    /// name ID 1 的全部家族名记录，按字体文件里的顺序、去重。
+    ///
+    /// 候选只含 name ID 1；name ID 16 不作为候选（公文用不到"ID 1 解析不到而 ID 16
+    /// 能解析"的字体，凭空加一层回退是给没出现过的需求写代码）。
+    pub fn family_names(&self) -> &[String] {
+        &self.family_names
     }
 
     /// name ID 16 的排版家族名；很多字体没有这一条。
@@ -216,6 +234,21 @@ fn read_name(font: &FontRef<'_>, id: StringId) -> Option<String> {
         .map(|name| name.to_string())
 }
 
+/// 读某条 name ID 的全部记录，按字体文件里的顺序、去重、丢掉空串。
+///
+/// name ID 1 按语言可以有好几条（`FangSong` / `仿宋`）；系统注册的是其中一条，
+/// 所以候选要全留着，交给调用方挑系统认得的那一条。
+fn read_names(font: &FontRef<'_>, id: StringId) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for record in font.localized_strings(id) {
+        let name = record.to_string();
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,6 +276,21 @@ mod tests {
     fn family_name_comes_from_the_file() {
         let font = LoadedFont::open(&fixture("simfang.ttf")).unwrap();
         assert!(!font.family_name().is_empty());
+    }
+
+    #[test]
+    fn a_font_file_can_carry_several_family_names() {
+        // 实测 simfang.ttf 的 name ID 1 有 en 与 zh-Hans 两条：FangSong 与 仿宋。
+        // 系统注册的是其中一条，所以候选要全留着，由 FontSet::families 去挑。
+        let font = LoadedFont::open(&fixture("simfang.ttf")).unwrap();
+        assert!(font.family_names().len() > 1, "{:?}", font.family_names());
+        assert!(
+            font.family_names()
+                .iter()
+                .any(|name| name == font.family_name()),
+            "第一条候选应当就是 family_name：{:?}",
+            font.family_names()
+        );
     }
 
     #[test]

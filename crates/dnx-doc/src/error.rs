@@ -62,6 +62,15 @@ pub enum DocError {
         /// 项目级属性文件。
         path: PathBuf,
     },
+    /// `doc-id` 的形式不能当目录名用（C-59、C-66）。
+    InvalidDocId {
+        /// 出错的文件。
+        path: PathBuf,
+        /// 出问题的值。
+        doc_id: String,
+        /// 为什么不合法。
+        reason: &'static str,
+    },
     /// 正文里有不支持的构造（C-75）。
     Unsupported {
         /// 构造所在的字节区间。
@@ -123,6 +132,15 @@ impl fmt::Display for DocError {
             DocError::DocIdInProject { path } => write!(
                 f,
                 "项目属性文件 {} 里出现了 `doc-id`：公文身份只属于文档级属性（C-59）",
+                path.display()
+            ),
+            DocError::InvalidDocId {
+                path,
+                doc_id,
+                reason,
+            } => write!(
+                f,
+                "属性文件 {} 的 `doc-id` 不能当目录名用：{reason}（值：{doc_id}）",
                 path.display()
             ),
             DocError::Unsupported { span, what, hint } => write!(
