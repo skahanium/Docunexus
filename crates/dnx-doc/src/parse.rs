@@ -22,10 +22,26 @@ use crate::error::DocError;
 /// `—`、`...` 换成 `…`、`"x"` 换成 `“x”`，直接改写公文标点。
 const OPTIONS: Options = Options::ENABLE_TABLES;
 
+/// 字节序标记（BOM），UTF-8 下占三个字节。
+const BOM: char = '\u{FEFF}';
+
 /// 把 markdown 正文解析成 [`Document`]。公文标题取自 `Meta`，不在这里。
 ///
 /// 标题的 `number` 一律是空串——自动编号是 S1.4 的事。
 pub fn parse(markdown: &str) -> Result<Document, DocError> {
+    if markdown.starts_with(BOM) {
+        // BOM 不算空白：带 BOM 的 `# 标题` 会被 pulldown-cmark 当成普通段落，第一个
+        // 标题静默消失，导出后还多三个看不见的字节。悄悄剥掉又会让字节跨度与文件
+        // 对不上（编辑器色带偏三个字节），所以直接报错，让作者另存一次。
+        return Err(unsupported(
+            Span {
+                start: 0,
+                end: BOM.len_utf8(),
+            },
+            "文件开头的 BOM",
+            "另存为不带 BOM 的 UTF-8；带 BOM 时第一个标题会被吃成普通段落",
+        ));
+    }
     let mut builder = Builder::new(markdown);
     for (event, range) in Parser::new_ext(markdown, OPTIONS).into_offset_iter() {
         builder.on_event(event, range)?;
@@ -1135,5 +1151,103 @@ mod tests {
             }
             other => panic!("{other}"),
         }
+    }
+
+    #[test]
+    fn a_leading_byte_order_mark_is_rejected() {
+        // 不拦的话第一个标题会被静默吃成一个带隐形字符的段落。
+        match error("\u{FEFF}# 标题\n\n正文\n") {
+            DocError::Unsupported { span, what, .. } => {
+                assert_eq!(what, "文件开头的 BOM");
+                assert_eq!((span.start, span.end), (0, 3), "BOM 占三个字节");
+            }
+            other => panic!("{other}"),
+        }
+    }
+
+    #[test]
+    fn crlf_line_endings_parse_like_lf() {
+        // Windows 上的文件多半是 CRLF：标题文本里不能混进 `\r`，分节符也要认。
+        let doc = parse_ok("# 标题\r\n\r\n正文第一行\r\n正文第二行\r\n\r\n---\r\n\r\n# 附件\r\n\r\n附件正文\r\n");
+        assert_eq!(doc.sections.len(), 2);
+        assert!(
+            matches!(&doc.sections[0].blocks[0], Block::Heading { text, .. } if text == "标题"),
+            "{:?}",
+            doc.sections[0].blocks[0]
+        );
+        assert_eq!(
+            paragraph_runs(&doc.sections[0].blocks, 1),
+            vec![plain("正文第一行\n正文第二行")]
+        );
+        assert!(
+            matches!(&doc.sections[1].blocks[0], Block::Heading { text, .. } if text == "附件"),
+            "{:?}",
+            doc.sections[1].blocks[0]
+        );
+    }
+
+    #[test]
+    fn a_break_after_a_heading_list_or_table_still_splits_the_section() {
+        // setext 只抢"段落后面"的下划线；标题、列表、表格后面的 `---` 仍是分节符。
+        for source in [
+            "# 标题\n---\n\n# 附件\n",
+            "- 项一\n- 项二\n\n---\n\n# 附件\n",
+            "| a |\n|---|\n| 1 |\n\n---\n\n# 附件\n",
+        ] {
+            let doc = parse_ok(source);
+            assert_eq!(doc.sections.len(), 2, "{source:?}");
+            assert_eq!(doc.sections[1].kind, SectionKind::Attachment, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn nested_emphasis_and_a_link_inside_strong_land_on_one_run() {
+        let blocks = body("***粗斜*** 与 **[链接](https://example.com)**\n");
+        assert_eq!(
+            paragraph_runs(&blocks, 0),
+            vec![
+                Run {
+                    text: "粗斜".to_string(),
+                    bold: true,
+                    italic: true,
+                    link: None,
+                },
+                plain(" 与 "),
+                Run {
+                    text: "链接".to_string(),
+                    bold: true,
+                    italic: false,
+                    link: Some("https://example.com".to_string()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn table_alignment_markers_are_dropped() {
+        let blocks = body("| a | b |\n|:---|---:|\n| 1 | 2 |\n");
+        match &blocks[0] {
+            Block::Table { rows, .. } => {
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0], vec!["a", "b"]);
+                assert_eq!(rows[1], vec!["1", "2"]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_attachment_title_may_come_after_other_blocks() {
+        // C-25 说的是"分节符之后的 `#`"，没要求它是该节的第一个块。
+        let doc = parse_ok("正文\n\n---\n\n说明性文字\n\n# 附件标题\n\n附件正文\n");
+        assert_eq!(doc.sections.len(), 2);
+        assert!(
+            matches!(
+                &doc.sections[1].blocks[1],
+                Block::Heading { level: HeadingLevel::H1, text, .. } if text == "附件标题"
+            ),
+            "{:?}",
+            doc.sections[1].blocks[1]
+        );
     }
 }
