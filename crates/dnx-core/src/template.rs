@@ -127,4 +127,6 @@ pub struct TemplatePageNumber {
     pub inset_chars: Option<f64>,
     /// 格式，`{n}` 替换为页码数字；必须恰好含一个 `{n}`。
     pub format: Option<String>,
+    /// 分节时页码是否从 1 重新编页（C-32）。
+    pub restart_per_section: Option<bool>,
 }

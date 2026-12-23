@@ -9,12 +9,14 @@
 //! `Value` 取值。
 //!
 //! **校验分两层**：结构层（TOML 语法、白名单、类型、对齐字面量）在解析时查；值层
-//! （上下限、两条关系校验、页码格式、字体已安装）在 [`validate_template`] 查。
+//! （上下限、三条关系校验、页码格式、字体已安装）在 [`validate_template`] 查。
 //! [`parse_template`] 与 [`load_template`] 把两层一起跑，所以**一次报全**；
 //! [`save_template`] 复用值层校验，**不通过不写盘**（C-73）。
 //!
 //! [ADR-0018]: ../../../docs/长期/ADR/0018-导出模板全局库只影响docx.md
 
+use std::fs::File;
+use std::io::Write as _;
 use std::path::Path;
 
 use dnx_core::{
@@ -65,7 +67,14 @@ const STYLE_KEYS: &[&str] = &["size_pt", "align"];
 /// `[styles.body]` 允许的键——多一个首行缩进。
 const BODY_STYLE_KEYS: &[&str] = &["size_pt", "align", "indent_chars"];
 /// `[page_number]` 允许的键。
-const PAGE_NUMBER_KEYS: &[&str] = &["size_pt", "odd_align", "even_align", "inset_chars", "format"];
+const PAGE_NUMBER_KEYS: &[&str] = &[
+    "size_pt",
+    "odd_align",
+    "even_align",
+    "inset_chars",
+    "format",
+    "restart_per_section",
+];
 
 /// 页边距与页脚距的区间（毫米，闭区间）。
 const MM_RANGE: (f64, f64) = (0.0, 100.0);
@@ -114,7 +123,7 @@ pub fn load_template(path: &Path) -> Result<Template, Vec<TemplateError>> {
     parse_template(&text, path)
 }
 
-/// 值层校验：上下限、两条关系校验、页码格式、字体已安装。
+/// 值层校验：上下限、三条关系校验、页码格式、字体已安装。
 ///
 /// 保存前与导出前都调它。结构层问题（白名单、类型、对齐字面量）进不了 `Template`，
 /// 所以不在这里重复。
@@ -311,6 +320,9 @@ pub fn to_spec(template: &Template, fonts: &FontSet) -> (Spec, FontFamilies) {
         if let Some(value) = &page_number.format {
             spec.page_number.format = value.clone();
         }
+        if let Some(value) = page_number.restart_per_section {
+            spec.page_number.restart_per_section = value;
+        }
     }
 
     let fallback = fonts.families();
@@ -486,6 +498,9 @@ fn read_page_number(
             "even_align" => page_number.even_align = align(path, &label, value, errors),
             "inset_chars" => page_number.inset_chars = number(path, &label, value, errors),
             "format" => page_number.format = string(path, &label, value, errors),
+            "restart_per_section" => {
+                page_number.restart_per_section = boolean(path, &label, value, errors)
+            }
             _ => errors.push(TemplateError::UnknownKey {
                 path: path.to_path_buf(),
                 section: "[page_number]",
@@ -529,6 +544,21 @@ fn number(path: &Path, key: &str, value: &Value, errors: &mut Vec<TemplateError>
                 key: key.to_string(),
                 expected: "数值",
                 found: type_name(other),
+            });
+            None
+        }
+    }
+}
+
+fn boolean(path: &Path, key: &str, value: &Value, errors: &mut Vec<TemplateError>) -> Option<bool> {
+    match value.as_bool() {
+        Some(flag) => Some(flag),
+        None => {
+            errors.push(TemplateError::WrongType {
+                path: path.to_path_buf(),
+                key: key.to_string(),
+                expected: "布尔值",
+                found: type_name(value),
             });
             None
         }
@@ -708,6 +738,11 @@ fn render(template: &Template) -> String {
         push_align(&mut body, "even_align", page_number.even_align);
         push_number(&mut body, "inset_chars", page_number.inset_chars);
         push_string(&mut body, "format", &page_number.format);
+        push_bool(
+            &mut body,
+            "restart_per_section",
+            page_number.restart_per_section,
+        );
         push_section(&mut out, "[page_number]", &body);
     }
 
@@ -723,6 +758,12 @@ fn push_section(out: &mut String, name: &str, body: &str) {
 }
 
 fn push_number(out: &mut String, key: &str, value: Option<f64>) {
+    if let Some(value) = value {
+        out.push_str(&format!("{key} = {value}\n"));
+    }
+}
+
+fn push_bool(out: &mut String, key: &str, value: Option<bool>) {
     if let Some(value) = value {
         out.push_str(&format!("{key} = {value}\n"));
     }
@@ -770,7 +811,7 @@ fn toml_string(text: &str) -> String {
     out
 }
 
-/// 原子写：先写同目录的临时文件，再 rename（口径同 C-58）。失败清理临时文件。
+/// 原子写：先写同目录的临时文件，fsync 落盘后再 rename（口径同 C-15 / C-58）。失败清理临时文件。
 fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
     let Some(name) = path.file_name() else {
         return Err(std::io::Error::new(
@@ -779,9 +820,18 @@ fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
         ));
     };
     let mut name = name.to_os_string();
-    name.push(".tmp");
+    name.push(format!(".{}.tmp", std::process::id()));
     let temporary = path.with_file_name(name);
-    std::fs::write(&temporary, text)?;
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = File::create(&temporary)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(err);
+    }
     if let Err(err) = std::fs::rename(&temporary, path) {
         let _ = std::fs::remove_file(&temporary);
         return Err(err);
@@ -1314,9 +1364,13 @@ indent_chars = 3
 
 [page_number]
 format = "第 {n} 页"
+restart_per_section = true
 "#,
         )
         .unwrap_or_else(|errors| panic!("应能解析：{:?}", messages(&errors)));
+
+        let (spec, _) = to_spec(&template, &fonts());
+        assert!(spec.page_number.restart_per_section, "模板应开启分节重编页");
 
         save_template(&path, &template).unwrap_or_else(|errors| {
             panic!("应能保存：{:?}", messages(&errors));
@@ -1325,6 +1379,23 @@ format = "第 {n} 页"
             panic!("应能读回：{:?}", messages(&errors));
         });
         assert_eq!(reloaded, template, "写出的 TOML 应读回同一个模板");
+    }
+
+    #[test]
+    fn restart_per_section_rejects_non_boolean() {
+        let errors = parse(
+            r#"
+[page_number]
+restart_per_section = "yes"
+"#,
+        )
+        .unwrap_err();
+        assert!(
+            messages(&errors)
+                .iter()
+                .any(|m| m.contains("restart_per_section") && m.contains("布尔值")),
+            "{errors:?}"
+        );
     }
 
     #[test]

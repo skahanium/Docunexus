@@ -16,7 +16,6 @@ publish = false
 dnx-core = { path = "crates/dnx-core" }
 dnx-font = { path = "crates/dnx-font" }
 dnx-doc = { path = "crates/dnx-doc" }
-dnx-layout = { path = "crates/dnx-layout" }
 dnx-docx = { path = "crates/dnx-docx" }
 
 # 第三方依赖：全部精确锁版本（C-68）。依据见 docs/短期/施工/阶段1-版式可验证.md S1.0-B。

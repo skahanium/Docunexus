@@ -538,6 +538,13 @@ impl<'a> Builder<'a> {
             Some(Ctx::Cell { .. }) => {
                 return Err(unsupported(span, "表格单元格里的图片", "单元格只放纯文本"));
             }
+            Some(Ctx::Image) => {
+                return Err(unsupported(
+                    span,
+                    "图片说明里的嵌套图片",
+                    "图片必须独占一段，不能嵌套在另一张图片的说明文字里",
+                ));
+            }
             _ => unreachable!("图片出现在没有行内宿主的上下文里"),
         }
         self.stack.push(Ctx::Image);
@@ -1397,5 +1404,11 @@ mod tests {
             "{:?}",
             doc.sections[1].blocks[1]
         );
+    }
+
+    #[test]
+    fn nested_image_inside_image_alt_is_rejected_without_panic() {
+        let err = parse("![![内层](资源/b.png)](资源/a.png)\n").unwrap_err();
+        assert!(err.to_string().contains("嵌套图片"), "{err}");
     }
 }

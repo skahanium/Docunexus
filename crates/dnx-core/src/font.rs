@@ -1,4 +1,4 @@
-//! 字体角色、字体名契约与字体 ID。
+//! 字体角色与字体名契约。
 
 /// 公文用到的五种字体角色，对应 `docs/长期/公文版式规范.md` §5。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -72,7 +72,3 @@ impl FontFamilies {
         }
     }
 }
-
-/// `dnx-font` 的 `FontSet` 索引；`DisplayList` 用它引用字体。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct FontId(pub u16);

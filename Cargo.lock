@@ -74,14 +74,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dnx-layout"
-version = "0.1.0"
-dependencies = [
- "dnx-core",
- "dnx-font",
-]
-
-[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

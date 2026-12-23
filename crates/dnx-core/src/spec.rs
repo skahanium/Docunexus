@@ -87,9 +87,8 @@ pub struct ElementStyles {
 
 /// 页码规则（C-32、C-33）。
 ///
-/// **不含纵向位置**：页码行顶 = 下边距 − 页脚距 − 页脚行高，由 `dnx-layout` 按
-/// [`PageGeom::footer_mm`] 与页码字体的行高算出来，与 docx 的页脚几何一致。
-/// 存一份数值会在改页脚距或换页码字体时漂移。
+/// **不含纵向位置**：页码行顶 = 下边距 − 页脚距 − 页脚行高，由 [`PageGeom::footer_mm`]
+/// 与页码字体的行高派生（见公文版式规范 §7）。存一份数值会在改页脚距或换页码字体时漂移。
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageNumber {
     /// 奇数页对齐（居右）。
@@ -100,6 +99,8 @@ pub struct PageNumber {
     pub inset_chars: f64,
     /// 格式模板，`{n}` 替换为页码数字。形如 `— 1 —`（待核实，V-04）。
     pub format: String,
+    /// 分节时页码是否从 1 重新编页；默认 `false`（连续编页，C-32）。
+    pub restart_per_section: bool,
 }
 
 /// docx 的 `w:pgMar` 四边（twips）。
@@ -200,6 +201,7 @@ impl Spec {
                 even_align: Align::Left,
                 inset_chars: 1.0,
                 format: "— {n} —".to_string(),
+                restart_per_section: false,
             },
         }
     }

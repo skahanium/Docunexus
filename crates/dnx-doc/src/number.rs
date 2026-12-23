@@ -39,7 +39,6 @@ fn number_section(section: &mut Section, attachment: usize) {
             title_pending = false;
             continue;
         }
-        title_pending = false;
 
         let index = level_index(*level);
         // 往下跳级：当前层级从 1 起，不接着更早的计数（跳级本身在校验期是 error）。
@@ -176,6 +175,13 @@ mod tests {
         // C-25 说的是"分节符之后的 `#`"，不要求它是该节的第一个块。
         let numbers = numbers("正文\n\n---\n\n说明性文字\n\n# 附件标题\n");
         assert_eq!(numbers[1], vec!["附件1"]);
+    }
+
+    #[test]
+    fn attachment_first_h1_is_still_numbered_attachment_even_after_stray_h2() {
+        // 即使附件节开头误写了 `##`（校验期会报跳级），首个 `#` 仍应按节标题编为"附件1"。
+        let numbers = numbers("正文\n\n---\n\n## 误写二级\n\n# 附件标题\n");
+        assert_eq!(numbers[1], vec!["（一）", "附件1"]);
     }
 
     #[test]

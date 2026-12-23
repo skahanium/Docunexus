@@ -11,7 +11,8 @@
 use std::path::{Component, Path};
 
 use dnx_core::{
-    Block, Diagnostic, Document, FontRole, HeadingLevel, Level, Meta, OutputCaps, Run, Span, Spec,
+    Block, Diagnostic, Document, FontRole, HeadingLevel, Level, Meta, OutputCaps, Run, SectionKind,
+    Span, Spec,
 };
 use dnx_font::{FontConfig, FontSet, is_resolvable};
 
@@ -32,23 +33,27 @@ pub fn load_fonts(config: &FontConfig) -> Result<FontSet, Vec<Diagnostic>> {
 
 /// 校验（唯一一次，C-57）。
 ///
-/// `fonts` 传 `None` 表示字体没加载成功（失败已由 [`load_fonts`] 报过），此时跳过
-/// **缺字**与**已安装检测**这两项依赖字体的检查，其余项照常报全。
+/// `spec` 是当前生效的版式参数（内置默认或选中的导出模板转换结果），用来确定页码格式等
+/// 渲染文本。`fonts` 传 `None` 表示字体没加载成功（失败已由 [`load_fonts`] 报过），此时跳过
+/// **缺字**与**已安装检测**这两项依赖字体的检查，其余项照常报全；若模板覆盖了字体，调用方应先
+/// 通过 `FontSet::with_family_overrides(&families)` 拿到有效字体集再传入，使模板字体同样
+/// 走 C-20 缺字校验。
 ///
 /// `doc_dir` 是公文目录：图片 `src` 相对它解析（C-59）。`caps` 声明输出后端支持哪些
 /// 块——`dnx-doc` 不知道 `dnx-docx` 支持什么，由调用方告诉它。
 ///
-/// 诊断按 span 起点升序、属性类（`span: None`）排最后、同一 span 内 Error 先于
+/// 诊断按 span 起点升序、属性与页码类（`span: None`）排最后、同一 span 内 Error 先于
 /// Warning；同一块的同类诊断合并成一条（缺字把字符列在一条消息里）。
 pub fn validate(
     document: &Document,
     meta: &Meta,
+    spec: &Spec,
     fonts: Option<&FontSet>,
     doc_dir: &Path,
     caps: OutputCaps,
 ) -> Vec<Diagnostic> {
     let mut out = Vec::new();
-    let roles = Roles::standard();
+    let roles = Roles::from_spec(spec);
 
     // 编号字符串也参与缺字检查（引擎生成的字也要能显示）。克隆一份跑真实的编号逻辑，
     // 不在这里另写一份计数规则——两处各写一份，迟早对不上。
@@ -58,6 +63,7 @@ pub fn validate(
     for (section, numbered_section) in document.sections.iter().zip(&numbered.sections) {
         let mut previous: Option<HeadingLevel> = None;
         let mut first_heading = true;
+        let mut attachment_title_pending = section.kind == SectionKind::Attachment;
 
         for (block, numbered_block) in section.blocks.iter().zip(&numbered_section.blocks) {
             match block {
@@ -78,12 +84,41 @@ pub fn validate(
                         ));
                     }
 
+                    let is_attachment_title =
+                        attachment_title_pending && *level == HeadingLevel::H1;
+                    if is_attachment_title {
+                        attachment_title_pending = false;
+                    }
+
                     if let Some(fonts) = fonts {
-                        let role = roles.heading[level_index(*level)];
-                        let label = heading_label(*level);
-                        check_missing(fonts, role, text, Some(*span), label, &mut out);
-                        if let Block::Heading { number, .. } = numbered_block {
-                            check_missing(fonts, role, number, Some(*span), "编号", &mut out);
+                        if is_attachment_title {
+                            // 附件节标题按两段输出（公文版式规范 §9）：
+                            // 首段 `附件N` 用 heading1（黑体），次段标题文字用 title（小标宋）。
+                            check_missing(
+                                fonts,
+                                roles.title,
+                                text,
+                                Some(*span),
+                                "附件标题",
+                                &mut out,
+                            );
+                            if let Block::Heading { number, .. } = numbered_block {
+                                check_missing(
+                                    fonts,
+                                    roles.heading[0],
+                                    number,
+                                    Some(*span),
+                                    "编号",
+                                    &mut out,
+                                );
+                            }
+                        } else {
+                            let role = roles.heading[level_index(*level)];
+                            let label = heading_label(*level);
+                            check_missing(fonts, role, text, Some(*span), label, &mut out);
+                            if let Block::Heading { number, .. } = numbered_block {
+                                check_missing(fonts, role, number, Some(*span), "编号", &mut out);
+                            }
                         }
                     }
                 }
@@ -99,9 +134,25 @@ pub fn validate(
                         );
                     }
                 }
-                Block::List { items, span, .. } => {
+                Block::List {
+                    ordered,
+                    items,
+                    span,
+                } => {
                     if let Some(fonts) = fonts {
-                        let text: String = items.iter().map(|item| runs_text(item)).collect();
+                        let mut text = String::new();
+                        if *ordered {
+                            for i in 1..=items.len() {
+                                text.push_str(&format!("{i}. "));
+                            }
+                        } else if !items.is_empty() {
+                            // 无序列表段首渲染 "● "（U+25CF，GB2312 A1F1；实测仿宋/楷体/黑体均无 U+2022），
+                            // 同样纳入缺字校验。
+                            text.push_str("● ");
+                        }
+                        for item in items {
+                            text.push_str(&runs_text(item));
+                        }
                         check_missing(fonts, roles.body, &text, Some(*span), "列表", &mut out);
                     }
                 }
@@ -135,7 +186,7 @@ pub fn validate(
     }
 
     if let Some(fonts) = fonts {
-        // 属性渲染文本没有 markdown 跨度，诊断的 span 是 `None`，消息带字段名。
+        // 属性与页码渲染文本没有 markdown 跨度，诊断的 span 是 `None`，消息带字段名。
         check_missing(fonts, roles.title, &meta.title, None, "标题", &mut out);
         if let Some(signature) = &meta.signature {
             check_missing(fonts, roles.signature, signature, None, "署名", &mut out);
@@ -143,6 +194,15 @@ pub fn validate(
         if let Some(date) = &meta.date {
             check_missing(fonts, roles.date, date, None, "成文日期", &mut out);
         }
+        let page_num_sample = spec.page_number.format.replace("{n}", "0123456789");
+        check_missing(
+            fonts,
+            roles.page_number,
+            &page_num_sample,
+            None,
+            "页码",
+            &mut out,
+        );
 
         // 已安装检测：写进 docx 的名字 Word 找不到就会静默替换（C-62）。查的名字必须是
         // `families()` 挑出来的那一条——它才是真正会写进 `w:rFonts` 的。
@@ -196,21 +256,19 @@ pub fn validate(
     out
 }
 
-/// 各要素用哪个字体角色。
-///
-/// 取自 `Spec::standard()`：要素用哪个角色是版式规范定的，导出模板只能改 family name，
-/// 改不了角色——所以这里不必让调用方传 `Spec`。
+/// 各要素用哪个字体角色，从生效的 `Spec` 取。
 struct Roles {
     title: FontRole,
     body: FontRole,
     heading: [FontRole; 4],
     signature: FontRole,
     date: FontRole,
+    page_number: FontRole,
 }
 
 impl Roles {
-    fn standard() -> Self {
-        let styles = Spec::standard().styles;
+    fn from_spec(spec: &Spec) -> Self {
+        let styles = &spec.styles;
         Roles {
             title: styles.title.font,
             body: styles.body.font,
@@ -222,6 +280,7 @@ impl Roles {
             ],
             signature: styles.signature.font,
             date: styles.date.font,
+            page_number: styles.page_number.font,
         }
     }
 }
@@ -343,6 +402,12 @@ fn take_prefix(text: &str, mut predicate: impl FnMut(char) -> bool) -> &str {
 
 /// 缺字：必须走 `FontSet::missing_chars`——它把扩展 B 字体算进去了，直接调
 /// `LoadedFont` 会漏（C-21）。
+///
+/// 校验前先做两件事：
+/// 1. XML 1.0 非法控制字符（除 `\t`、`\n`、`\r` 外的 `< 0x20`）直接报错，防止流入 docx
+///    导致 Word 报文件损坏；
+/// 2. 过滤掉 `\n`、`\r`、`\t` 这类排版控制符——`parse` 把段内软/硬换行保留为 `\n`（对应
+///    OOXML `<w:br/>`），字体 cmap 本身不含它们，不得误判成缺字。
 fn check_missing(
     fonts: &FontSet,
     role: FontRole,
@@ -351,7 +416,26 @@ fn check_missing(
     label: &str,
     out: &mut Vec<Diagnostic>,
 ) {
-    let missing = fonts.missing_chars(role, text);
+    let illegal: Vec<String> = text
+        .chars()
+        .filter(|&ch| is_illegal_xml_control(ch))
+        .map(|ch| format!("U+{:04X}", ch as u32))
+        .collect();
+    if !illegal.is_empty() {
+        out.push(error(
+            span,
+            format!(
+                "{label}：包含 XML 1.0 非法控制字符 {}，写入 docx 会导致文件损坏",
+                illegal.join("、")
+            ),
+        ));
+    }
+
+    let visible: String = text
+        .chars()
+        .filter(|&ch| !matches!(ch, '\n' | '\r' | '\t') && !is_illegal_xml_control(ch))
+        .collect();
+    let missing = fonts.missing_chars(role, &visible);
     if missing.is_empty() {
         return;
     }
@@ -364,6 +448,12 @@ fn check_missing(
         span,
         format!("{label}：{}字体缺字 {chars}", role.label()),
     ));
+}
+
+/// XML 1.0 禁止出现在文档里的控制字符（0x00..=0x1F 中除 TAB/LF/CR 之外的全部）。
+fn is_illegal_xml_control(ch: char) -> bool {
+    let code = ch as u32;
+    code < 0x20 && !matches!(ch, '\t' | '\n' | '\r')
 }
 
 /// 资源文件：`src` 相对公文目录解析；绝对路径、含 `..`、空串一律报错（信任边界）。
@@ -454,11 +544,12 @@ mod tests {
         parse(markdown).unwrap_or_else(|err| panic!("{markdown:?} 应能解析：{err}"))
     }
 
-    /// 不带字体、不带资源的最小校验：文档 + 属性 + 阶段 1 能力。
+    /// 不带字体、不带资源的最小校验：文档 + 属性 + 默认版式 + 阶段 1 能力。
     fn check(markdown: &str) -> Vec<Diagnostic> {
         validate(
             &document(markdown),
             &meta(),
+            &Spec::standard(),
             None,
             Path::new("不存在的目录"),
             STAGE_1,
@@ -533,6 +624,7 @@ mod tests {
         let diagnostics = validate(
             &document,
             &meta(),
+            &Spec::standard(),
             Some(&fonts(None)),
             Path::new("不存在的目录"),
             STAGE_1,
@@ -548,6 +640,7 @@ mod tests {
         let diagnostics = validate(
             &document,
             &meta(),
+            &Spec::standard(),
             Some(&fonts(Some("simsunb.ttf"))),
             Path::new("不存在的目录"),
             STAGE_1,
@@ -562,6 +655,7 @@ mod tests {
         let diagnostics = validate(
             &document("正文\n"),
             &attribute,
+            &Spec::standard(),
             Some(&fonts(None)),
             Path::new("不存在的目录"),
             STAGE_1,
@@ -581,6 +675,7 @@ mod tests {
         let diagnostics = validate(
             &document("# 甲\n\n## 乙\n"),
             &meta(),
+            &Spec::standard(),
             Some(&fonts),
             Path::new("不存在的目录"),
             STAGE_1,
@@ -606,6 +701,7 @@ mod tests {
         let diagnostics = validate(
             &document("正文\n"),
             &attribute,
+            &Spec::standard(),
             None,
             Path::new("不存在的目录"),
             STAGE_1,
@@ -623,6 +719,7 @@ mod tests {
         let diagnostics = validate(
             &document("正文\n"),
             &attribute,
+            &Spec::standard(),
             None,
             Path::new("不存在的目录"),
             STAGE_1,
@@ -636,6 +733,7 @@ mod tests {
         let diagnostics = validate(
             &document("![图](资源/图1.png)\n"),
             &meta(),
+            &Spec::standard(),
             None,
             Path::new("不存在的目录"),
             FULL,
@@ -651,6 +749,7 @@ mod tests {
             let diagnostics = validate(
                 &document(&markdown),
                 &meta(),
+                &Spec::standard(),
                 None,
                 Path::new("不存在的目录"),
                 FULL,
@@ -668,6 +767,7 @@ mod tests {
         let blocked = validate(
             &document(markdown),
             &meta(),
+            &Spec::standard(),
             None,
             Path::new("不存在的目录"),
             STAGE_1,
@@ -682,6 +782,7 @@ mod tests {
         let allowed = validate(
             &document(markdown),
             &meta(),
+            &Spec::standard(),
             None,
             Path::new("不存在的目录"),
             FULL,
@@ -697,6 +798,7 @@ mod tests {
         let diagnostics = validate(
             &document(markdown),
             &meta(),
+            &Spec::standard(),
             None,
             Path::new("不存在的目录"),
             FULL,
@@ -712,6 +814,7 @@ mod tests {
         let diagnostics = validate(
             &document(markdown),
             &attribute,
+            &Spec::standard(),
             None,
             Path::new("不存在的目录"),
             FULL,
@@ -738,6 +841,7 @@ mod tests {
         let diagnostics = validate(
             &document("各地区、各部门要认真贯彻执行。\n"),
             &meta(),
+            &Spec::standard(),
             Some(&fonts(None)),
             Path::new("不存在的目录"),
             STAGE_1,
@@ -766,6 +870,7 @@ mod tests {
         let diagnostics = validate(
             &document(&markdown),
             &meta(),
+            &Spec::standard(),
             Some(&fonts(None)),
             Path::new("不存在的目录"),
             STAGE_1,
@@ -784,6 +889,7 @@ mod tests {
         let blocked = validate(
             &document,
             &meta(),
+            &Spec::standard(),
             Some(&fonts(None)),
             &samples,
             STAGE_1,
@@ -792,7 +898,97 @@ mod tests {
         assert!(messages(&blocked)[0].contains("表格尚未支持"));
         assert!(messages(&blocked)[1].contains("图片尚未支持"));
 
-        let allowed = validate(&document, &meta(), Some(&fonts(None)), &samples, FULL);
+        let allowed = validate(
+            &document,
+            &meta(),
+            &Spec::standard(),
+            Some(&fonts(None)),
+            &samples,
+            FULL,
+        );
         assert!(allowed.is_empty(), "{allowed:?}");
+    }
+
+    #[test]
+    fn multiline_paragraph_breaks_are_not_reported_as_missing_glyphs() {
+        // parse 会把软换行与硬换行保留为 Run.text 里的 `\n`；字体 cmap 不含 `\n`，不得误报缺字。
+        let markdown = "第一行软换行\n第二行硬换行  \n第三行结束。\n\n- 列表第一行\n  列表第二行\n";
+        let diagnostics = validate(
+            &document(markdown),
+            &meta(),
+            &Spec::standard(),
+            Some(&fonts(None)),
+            Path::new("."),
+            STAGE_1,
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+
+    #[test]
+    fn illegal_xml_control_characters_are_rejected() {
+        let mut meta = meta();
+        meta.title = "关于工作\x07的通知".to_string();
+        let diagnostics = validate(
+            &document("正常正文。"),
+            &meta,
+            &Spec::standard(),
+            Some(&fonts(None)),
+            Path::new("."),
+            STAGE_1,
+        );
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert!(
+            diagnostics[0].message.contains("U+0007"),
+            "{}",
+            diagnostics[0].message
+        );
+    }
+
+    #[test]
+    fn page_number_format_is_checked_against_song_ti() {
+        let mut spec = Spec::standard();
+        spec.page_number.format = "𠀀 {n} —".to_string();
+        let diagnostics = validate(
+            &document("正常正文。\n"),
+            &meta(),
+            &spec,
+            Some(&fonts(None)),
+            Path::new("."),
+            STAGE_1,
+        );
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].span, None);
+        assert!(
+            diagnostics[0].message.starts_with("页码：宋体字体缺字 𠀀"),
+            "{}",
+            diagnostics[0].message
+        );
+    }
+
+    #[test]
+    fn template_font_override_still_enforces_missing_glyph_check() {
+        // C-20 闭环：模板把正文仿宋换成 Arial（本机已安装但不含汉字），经 with_family_overrides
+        // 读取系统字体字节后，正文缺字校验必须拦下。
+        let base_fonts = fonts(None);
+        let template = crate::parse_template("[fonts]\nfang_song = \"Arial\"\n", Path::new("t.toml"))
+            .expect("Arial 已安装，模板应合法");
+        let (spec, families) = crate::to_spec(&template, &base_fonts);
+        let effective = base_fonts
+            .with_family_overrides(&families)
+            .expect("应能读出 Arial 的系统字形数据");
+        let diagnostics = validate(
+            &document("正文汉字。\n"),
+            &meta(),
+            &spec,
+            Some(&effective),
+            Path::new("."),
+            STAGE_1,
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.message.starts_with("正文：仿宋字体缺字")),
+            "{diagnostics:?}"
+        );
     }
 }
