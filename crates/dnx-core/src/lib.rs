@@ -15,6 +15,7 @@ pub mod document;
 pub mod font;
 pub mod meta;
 pub mod spec;
+pub mod template;
 pub mod units;
 
 pub use caps::OutputCaps;
@@ -24,3 +25,6 @@ pub use document::{Block, Document, HeadingLevel, Run, Section, SectionKind, Spa
 pub use font::{FontFamilies, FontId, FontRole};
 pub use meta::Meta;
 pub use spec::{Align, ElementStyle, ElementStyles, PageGeom, PageNumber, Spec, TwipsMargins};
+pub use template::{
+    Template, TemplateFonts, TemplatePage, TemplatePageNumber, TemplateStyle, TemplateStyles,
+};

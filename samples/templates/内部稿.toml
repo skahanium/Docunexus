@@ -1,0 +1,18 @@
+# 内部稿：行距与页边距略放宽，供 S1.11 的 `template-check` 与"按模板导出"验收用。
+#
+# 缺字段一律走内置默认值（公文版式规范 §11.1）；这里**不写 [fonts]**——字体用字体配置
+# 从字体文件读出的 family name，模板不需要也不应该重复写一遍。
+# 键名与取值范围见 docs/长期/公文版式规范.md §11.1 / §11.3。
+
+[page]
+margin_top_mm = 40
+margin_bottom_mm = 38
+margin_left_mm = 28
+margin_right_mm = 26
+footer_mm = 24
+line_pt = 30
+
+[styles.body]
+size_pt = 16
+align = "justify"
+indent_chars = 2

@@ -190,8 +190,8 @@ fn doc_id_problem(doc_id: &str) -> Option<&'static str> {
     None
 }
 
-/// 值类型的中文名，错误消息里用。
-fn type_name(value: &Value) -> &'static str {
+/// 值类型的中文名，错误消息里用（`template.rs` 也用这一份，不各写一遍）。
+pub(crate) fn type_name(value: &Value) -> &'static str {
     match value {
         Value::String(_) => "字符串",
         Value::Integer(_) => "整数",
