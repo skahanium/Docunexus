@@ -81,6 +81,9 @@ impl FontSet {
             None => None,
         };
 
+        if !errors.is_empty() {
+            return Err(errors);
+        }
         match (xiao_biao_song, fang_song, hei_ti, kai_ti, song_ti) {
             (Some(xiao_biao_song), Some(fang_song), Some(hei_ti), Some(kai_ti), Some(song_ti)) => {
                 Ok(FontSet {
@@ -92,7 +95,7 @@ impl FontSet {
                     ext_b,
                 })
             }
-            _ => Err(errors),
+            _ => unreachable!("上面已确保 errors 为空，五个必选字体不可能缺"),
         }
     }
 
@@ -151,6 +154,49 @@ impl FontSet {
     /// 某个角色在某个字号下的行度量。
     pub fn metrics(&self, role: FontRole, size_pt: f64) -> FontMetrics {
         self.font(role).metrics(size_pt)
+    }
+
+    /// 按目标 `families` 构造一份用于校验的有效 `FontSet`（C-20 闭环）。
+    ///
+    /// 模板覆盖了某些角色的 family name 时，仅对发生变动的角色通过 GDI `GetFontData`
+    /// 读取已安装字体的原始 sfnt 字节流并替换对应 [`LoadedFont`]；未覆盖角色零拷贝复用
+    /// （底层字节 `Arc<[u8]>` 共享），`ext_b` 保持不变。任一覆盖角色加载失败时收集全部错误返回。
+    pub fn with_family_overrides(&self, families: &FontFamilies) -> Result<Self, Vec<FontError>> {
+        let base = self.families();
+        let mut errors = Vec::new();
+        let mut pick = |role: FontRole| -> Option<LoadedFont> {
+            let wanted = families.get(role);
+            if wanted.eq_ignore_ascii_case(base.get(role)) {
+                return Some(self.font(role).clone());
+            }
+            match crate::load_installed_font_bytes(wanted).and_then(|bytes| {
+                LoadedFont::from_bytes_for_family(format!("system:{wanted}"), bytes, wanted)
+            }) {
+                Ok(font) => Some(font),
+                Err(err) => {
+                    errors.push(err);
+                    None
+                }
+            }
+        };
+
+        let xiao_biao_song = pick(FontRole::XiaoBiaoSong);
+        let fang_song = pick(FontRole::FangSong);
+        let hei_ti = pick(FontRole::HeiTi);
+        let kai_ti = pick(FontRole::KaiTi);
+        let song_ti = pick(FontRole::SongTi);
+
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        Ok(FontSet {
+            xiao_biao_song: xiao_biao_song.expect("errors 为空时必有值"),
+            fang_song: fang_song.expect("errors 为空时必有值"),
+            hei_ti: hei_ti.expect("errors 为空时必有值"),
+            kai_ti: kai_ti.expect("errors 为空时必有值"),
+            song_ti: song_ti.expect("errors 为空时必有值"),
+            ext_b: self.ext_b.clone(),
+        })
     }
 }
 
@@ -223,6 +269,19 @@ mod tests {
     }
 
     #[test]
+    fn missing_ext_b_font_fails_the_whole_load() {
+        // C-19 / C-21：即使五个主角色齐全，配置了损坏/缺失的扩展 B 也不得静默丢掉错误。
+        let config = config_with(Some("不存在的扩展B.ttf"));
+        let errors = FontSet::load(&config).unwrap_err();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].to_string().contains("不存在的扩展B.ttf"),
+            "{}",
+            errors[0]
+        );
+    }
+
+    #[test]
     fn ext_b_font_covers_what_the_role_font_lacks() {
         // C-21：扩展 B 区字体必须显式追加，否则 𠀀 会静默变成豆腐块。
         let text = "𠀀𠀁";
@@ -262,5 +321,22 @@ mod tests {
                 set.font(role).family_names()
             );
         }
+    }
+
+    #[test]
+    fn family_overrides_load_system_glyphs_for_changed_roles() {
+        let base = set_with(None);
+        assert!(base.missing_chars(FontRole::FangSong, "通知").is_empty());
+
+        let mut families = base.families();
+        families.fang_song = "Arial".to_string();
+        let overridden = base.with_family_overrides(&families).unwrap();
+        // Arial 不覆盖中文：证明缺字检查确实走的是模板覆盖后的真实字形表，而非旧的仿宋文件。
+        assert_eq!(
+            overridden.missing_chars(FontRole::FangSong, "通知"),
+            vec!['通', '知']
+        );
+        // 未覆盖角色保持可用
+        assert!(overridden.missing_chars(FontRole::HeiTi, "通知").is_empty());
     }
 }

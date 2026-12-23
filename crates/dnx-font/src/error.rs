@@ -54,6 +54,11 @@ pub enum FontError {
         /// `LF_FACESIZE`，单位是 UTF-16 码元。
         limit: usize,
     },
+    /// 家族名在本机未安装（GDI 解析被静默替换为别的字体）。
+    NotInstalled {
+        /// 请求的家族名。
+        family: String,
+    },
     /// GDI 调用失败。
     Gdi {
         /// 失败的调用名。
@@ -89,6 +94,9 @@ impl fmt::Display for FontError {
                     f,
                     "字体名「{family}」超过 {limit} 个字符的上限，无法问操作系统"
                 )
+            }
+            FontError::NotInstalled { family } => {
+                write!(f, "字体「{family}」在本机未安装，无法读取字形表")
             }
             FontError::Gdi { call } => write!(f, "GDI 调用失败：{call}"),
         }

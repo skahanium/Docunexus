@@ -1,18 +1,16 @@
 //! 字体层：按路径加载字体、读 family name 与度量、字形覆盖率、已安装检测。
 //!
-//! 契约层的 `FontRole` / `FontFamilies` / `FontId` 在 `dnx-core`，这里只负责**生产**
+//! 契约层的 `FontRole` / `FontFamilies` 在 `dnx-core`，这里只负责**生产**
 //! `FontFamilies` 并判定缺字、度量、已安装，不另立一套角色类型。
 //!
-//! 三个出口供下游用：
+//! 四个出口供下游用：
 //! - [`FontSet::families`] → `FontFamilies` → `dnx-docx` 写 `w:rFonts`
 //! - [`FontSet::missing_chars`] → `dnx-doc` 的缺字校验（C-20）
+//! - [`FontSet::with_family_overrides`] → 模板覆盖字体后经 GDI `GetFontData` 替换字形数据源（C-20 闭环）
 //! - [`is_resolvable`] → 导出前的已安装检测（C-62）
 //!
 //! [`FontSet`] 从 [`FontConfig`]（五个角色的文件路径 + 可选的扩展 B）加载：
 //! [`FontSet::load`] 任一失败即整体失败，但每个坏掉的文件都带回来。
-//!
-//! **不做按 `FontId` 取值的访问器**：`FontId` 的唯一消费方 `DisplayList` 已随 ADR-0017
-//! 标暂不实现，零消费方的东西不加（开发与解耦原则 §4）。
 //!
 //! `unsafe` 只关在已安装检测那一个模块里，理由见 [`resolve_face`] 的文档。
 
@@ -26,7 +24,7 @@ mod set;
 
 pub use error::FontError;
 pub use font::{FontMetrics, LoadedFont};
-pub use installed::{is_resolvable, resolve_face};
+pub use installed::{is_resolvable, load_installed_font_bytes, resolve_face};
 pub use set::{FontConfig, FontSet};
 
 #[cfg(test)]
