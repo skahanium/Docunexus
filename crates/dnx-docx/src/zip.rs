@@ -6,7 +6,7 @@
 //! reader 供两处使用：测试里读回自己写出的包，以及 `--inspect` 检视外部 docx。
 
 use miniz_oxide::deflate::compress_to_vec;
-use miniz_oxide::inflate::decompress_to_vec;
+use miniz_oxide::inflate::{decompress_to_vec_with_limit, TINFLStatus};
 
 /// 本地文件头签名。
 const LOCAL_HEADER_SIG: u32 = 0x0403_4b50;
@@ -82,15 +82,22 @@ pub fn crc32(data: &[u8]) -> u32 {
 }
 
 /// 把一组条目写成一个 ZIP 字节流。
+///
+/// 仅支持非 ZIP64 范围（条目数 ≤ `u16::MAX`、条目名 ≤ `u16::MAX` 字节、包体 ≤ `u32::MAX` 字节）；
+/// 超限时 panic，不靠 `as` 静默截断。
 pub fn write_zip(entries: &[ZipEntry<'_>]) -> Vec<u8> {
+    let count = u16::try_from(entries.len()).expect("ZIP 条目数超过 u16::MAX（不支持 ZIP64）");
     let mut out = Vec::new();
     let mut central = Vec::new();
 
     for entry in entries {
-        let offset = out.len() as u32;
+        let offset = u32::try_from(out.len()).expect("ZIP 偏移超过 u32::MAX（不支持 ZIP64）");
         let packed = compress_to_vec(entry.data, DEFLATE_LEVEL);
+        let packed_len = u32::try_from(packed.len()).expect("ZIP 压缩尺寸超过 u32::MAX");
+        let unpacked_len = u32::try_from(entry.data.len()).expect("ZIP 原始尺寸超过 u32::MAX");
         let crc = crc32(entry.data);
         let name = entry.name.as_bytes();
+        let name_len = u16::try_from(name.len()).expect("ZIP 条目名超过 u16::MAX 字节");
 
         // 本地文件头
         push_u32(&mut out, LOCAL_HEADER_SIG);
@@ -100,9 +107,9 @@ pub fn write_zip(entries: &[ZipEntry<'_>]) -> Vec<u8> {
         push_u16(&mut out, FIXED_TIME);
         push_u16(&mut out, FIXED_DATE);
         push_u32(&mut out, crc);
-        push_u32(&mut out, packed.len() as u32);
-        push_u32(&mut out, entry.data.len() as u32);
-        push_u16(&mut out, name.len() as u16);
+        push_u32(&mut out, packed_len);
+        push_u32(&mut out, unpacked_len);
+        push_u16(&mut out, name_len);
         push_u16(&mut out, 0); // extra field
         out.extend_from_slice(name);
         out.extend_from_slice(&packed);
@@ -116,9 +123,9 @@ pub fn write_zip(entries: &[ZipEntry<'_>]) -> Vec<u8> {
         push_u16(&mut central, FIXED_TIME);
         push_u16(&mut central, FIXED_DATE);
         push_u32(&mut central, crc);
-        push_u32(&mut central, packed.len() as u32);
-        push_u32(&mut central, entry.data.len() as u32);
-        push_u16(&mut central, name.len() as u16);
+        push_u32(&mut central, packed_len);
+        push_u32(&mut central, unpacked_len);
+        push_u16(&mut central, name_len);
         push_u16(&mut central, 0); // extra field
         push_u16(&mut central, 0); // comment
         push_u16(&mut central, 0); // disk number
@@ -128,9 +135,8 @@ pub fn write_zip(entries: &[ZipEntry<'_>]) -> Vec<u8> {
         central.extend_from_slice(name);
     }
 
-    let central_offset = out.len() as u32;
-    let central_size = central.len() as u32;
-    let count = entries.len() as u16;
+    let central_offset = u32::try_from(out.len()).expect("ZIP 中央目录偏移超过 u32::MAX");
+    let central_size = u32::try_from(central.len()).expect("ZIP 中央目录大小超过 u32::MAX");
     out.extend_from_slice(&central);
 
     // 中央目录结束记录
@@ -191,10 +197,21 @@ pub fn read_zip(bytes: &[u8]) -> Result<Vec<ReadEntry>, ZipError> {
 
         let packed = read_slice(bytes, &mut lp, packed_size)?;
         let data = match method {
-            METHOD_DEFLATE => decompress_to_vec(packed).map_err(|_| ZipError::Inflate)?,
+            METHOD_DEFLATE => {
+                decompress_to_vec_with_limit(packed, MAX_UNCOMPRESSED as usize).map_err(|err| {
+                    if err.status == TINFLStatus::HasMoreOutput {
+                        ZipError::TooLarge { name: name.clone() }
+                    } else {
+                        ZipError::Inflate
+                    }
+                })?
+            }
             0 => packed.to_vec(),
             other => return Err(ZipError::UnsupportedMethod(other)),
         };
+        if data.len() != unpacked_size as usize {
+            return Err(ZipError::Malformed("解压后长度与中央目录声明不符"));
+        }
         if crc32(&data) != crc {
             return Err(ZipError::CrcMismatch { name });
         }
@@ -204,10 +221,13 @@ pub fn read_zip(bytes: &[u8]) -> Result<Vec<ReadEntry>, ZipError> {
 }
 
 fn find_eocd(bytes: &[u8]) -> Option<usize> {
-    // EOCD 至少 22 字节，注释长度通常为 0；向前扫描足够远即可
+    // EOCD 至少 22 字节，注释长度通常为 0；不足 22 字节绝不可能含有效 EOCD。
+    if bytes.len() < 22 {
+        return None;
+    }
     let eocd_sig = EOCD_SIG.to_le_bytes();
     let min = bytes.len().saturating_sub(22 + 0xFFFF);
-    (min..=bytes.len().saturating_sub(22))
+    (min..=bytes.len() - 22)
         .rev()
         .find(|&i| bytes[i..i + 4] == eocd_sig)
 }
@@ -303,5 +323,27 @@ mod tests {
         let mid = bytes.len() / 3;
         bytes[mid] ^= 0xFF;
         assert!(read_zip(&bytes).is_err());
+    }
+
+    #[test]
+    fn tiny_inputs_return_no_eocd_instead_of_panicking() {
+        for input in [&b""[..], &b"PK"[..], &b"1234"[..], &[0u8; 21][..]] {
+            assert_eq!(read_zip(input), Err(ZipError::NoEocd));
+        }
+    }
+
+    #[test]
+    fn mismatched_unpacked_size_is_rejected() {
+        let entries = [ZipEntry { name: "a.xml", data: b"hello world" }];
+        let mut bytes = write_zip(&entries);
+        let eocd = find_eocd(&bytes).unwrap();
+        let mut p = eocd + 16;
+        let cd_offset = read_u32(&bytes, &mut p).unwrap() as usize;
+        // 中央目录第 24..28 字节是 unpacked_size；把它篡改小（不改变压缩流本身）。
+        bytes[cd_offset + 24..cd_offset + 28].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(
+            read_zip(&bytes),
+            Err(ZipError::Malformed("解压后长度与中央目录声明不符"))
+        );
     }
 }

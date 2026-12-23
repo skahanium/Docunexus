@@ -422,6 +422,19 @@ rtlGutter, docGrid, printerSettings, sectPrChange
 </w:p>
 ```
 
+## 11.5 正文列表、行内格式、换行与超链接（C-75，S1.8 落点）
+
+- **单层列表**：不引入 `word/numbering.xml`（最小依赖与最小包结构）。按正文段落（三号仿宋、固定行距、`firstLineChars="200"`）输出，无序列表首 run 前加 `"● "`（U+25CF 实心圆点，属 GB2312；实测 `simfang`/`simkai`/`simhei` 均无 U+2022），有序列表首 run 前加 `"{i}. "`。
+- **行内加粗 / 斜体**：在 `w:rPr` 内严格按 `CT_RPr` 顺序：`w:rFonts` → `w:b` → `w:bCs` → `w:i` → `w:iCs` → `w:sz` → `w:szCs`。
+- **段内换行**：`Run.text` 按 `\n` 切分，中间插 `<w:br/>`（同一 `<w:r>` 内交替 `<w:t>` 与 `<w:br/>`）。
+- **外部超链接**：在 `word/_rels/document.xml.rels` 追加：
+  ```xml
+  <Relationship Id="rIdN" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://..." TargetMode="External"/>
+  ```
+  正文段落内用 `<w:hyperlink r:id="rIdN"><w:r>...</w:r></w:hyperlink>`，内部 `<w:r>` 沿用正文样式，不加蓝字下划线。
+- **附件节标题（两段）**：首段 `附件N` 用 `styles.heading1`（三号黑体左对齐），次段标题文字用 `styles.title`（二号小标宋居中）。
+- **落款与正文间距**：正文最后一个块之后插两个空正文段落（占 2 × 行距），再输出署名段落与成文日期段落（三号仿宋右对齐、无首行缩进）。
+
 ## 12. 打包
 
 每个页脚需要在 `word/_rels/document.xml.rels` 里有条目：

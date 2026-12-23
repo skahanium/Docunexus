@@ -11,6 +11,8 @@ use crate::xml::{text_element, DECL, W_NS};
 /// 页脚与版心边缘的空距方向。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FooterIndent {
+    /// 不缩进（页码居中对齐时使用，避免 `inset_chars` 把居中页码推偏）。
+    None,
     /// 右侧缩进（奇数页居右时"空一字"）。
     Right(u32),
     /// 左侧缩进（偶数页居左时"空一字"）。
@@ -46,6 +48,7 @@ impl Footer {
         // pPr 顺序：ind → jc
         body.push_str("<w:pPr>");
         match self.indent {
+            FooterIndent::None => {}
             FooterIndent::Right(chars) => {
                 body.push_str(&format!(r#"<w:ind w:rightChars="{chars}"/>"#))
             }
@@ -146,5 +149,13 @@ mod tests {
     #[test]
     fn footer_is_well_formed() {
         assert!(check_well_formed(&footer(Align::Right, FooterIndent::Right(100)).to_xml()).is_ok());
+    }
+
+    #[test]
+    fn centered_footer_omits_indent() {
+        let xml = footer(Align::Center, FooterIndent::None).to_xml();
+        assert!(!xml.contains("<w:ind"), "{xml}");
+        assert!(xml.contains(r#"<w:jc w:val="center"/>"#), "{xml}");
+        assert!(check_well_formed(&xml).is_ok());
     }
 }

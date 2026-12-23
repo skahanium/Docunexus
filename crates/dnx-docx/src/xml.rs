@@ -15,10 +15,16 @@ pub const PKG_REL_NS: &str = "http://schemas.openxmlformats.org/package/2006/rel
 /// 内容类型命名空间。
 pub const CT_NS: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
 
-/// 转义文本节点内容。
+/// 转义文本节点内容；XML 1.0 非法控制字符（除 `\t`/`\n`/`\r` 外的 `< 0x20`）绝不应到达
+/// 输出层（已在 `dnx-doc` 校验拦截），若仍出现按内部不变量违例处理，不静默产出损坏的 XML。
 pub fn escape_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
+        assert!(
+            !is_illegal_xml_control(ch),
+            "XML 1.0 非法控制字符 U+{:04X} 不得进入输出层（应已在 dnx-doc 校验期拦截）",
+            ch as u32
+        );
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -29,10 +35,15 @@ pub fn escape_text(s: &str) -> String {
     out
 }
 
-/// 转义属性值。
+/// 转义属性值；同样禁止 XML 1.0 非法控制字符进入输出层。
 pub fn escape_attr(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
+        assert!(
+            !is_illegal_xml_control(ch),
+            "XML 1.0 非法控制字符 U+{:04X} 不得进入输出层（应已在 dnx-doc 校验期拦截）",
+            ch as u32
+        );
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -43,6 +54,12 @@ pub fn escape_attr(s: &str) -> String {
         }
     }
     out
+}
+
+/// XML 1.0 禁止出现的控制字符（0x00..=0x1F 中除 TAB/LF/CR 之外的全部）。
+fn is_illegal_xml_control(ch: char) -> bool {
+    let code = ch as u32;
+    code < 0x20 && !matches!(ch, '\t' | '\n' | '\r')
 }
 
 /// 文本元素。内容有前后空白时加 `xml:space="preserve"`，否则空白会被 Word 吃掉。

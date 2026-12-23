@@ -109,6 +109,33 @@ try {
             $entry['charsLine'] = $page.CharactersLine
             $entry['oddEvenHeaders'] = $page.OddAndEvenPagesHeaderFooter
 
+            # 逐节页面设置与页脚（为 S1.9 多节附件文档验收准备）
+            $sectionList = @()
+            for ($si = 1; $si -le $doc.Sections.Count; $si++) {
+                $sec = $doc.Sections.Item($si)
+                $sp = $sec.PageSetup
+                $sPrimary = $sec.Footers.Item($wdHeaderFooterPrimary)
+                $secInfo = [ordered]@{
+                    index = $si
+                    marginTopPt = [math]::Round($sp.TopMargin, 2)
+                    marginBottomPt = [math]::Round($sp.BottomMargin, 2)
+                    marginLeftPt = [math]::Round($sp.LeftMargin, 2)
+                    marginRightPt = [math]::Round($sp.RightMargin, 2)
+                    footerDistancePt = [math]::Round($sp.FooterDistance, 2)
+                    restartPageNumbering = $sPrimary.PageNumbers.RestartNumberingAtSection
+                    startingNumber = $sPrimary.PageNumbers.StartingNumber
+                    primaryFooterPageFields =
+                        @($sPrimary.Range.Fields | Where-Object { $_.Type -eq $wdFieldPage }).Count
+                }
+                if ($sp.OddAndEvenPagesHeaderFooter) {
+                    $sEven = $sec.Footers.Item($wdHeaderFooterEvenPages)
+                    $secInfo['evenFooterPageFields'] =
+                        @($sEven.Range.Fields | Where-Object { $_.Type -eq $wdFieldPage }).Count
+                }
+                $sectionList += [pscustomobject]$secInfo
+            }
+            $entry['sectionDetails'] = $sectionList
+
             # 页脚域：只读域类型与数量、对齐与缩进，不读正文
             # WdParagraphAlignment：0 = 左，1 = 居中，2 = 右，3 = 两端对齐
             $primary = $section.Footers.Item($wdHeaderFooterPrimary)
@@ -228,7 +255,10 @@ foreach ($r in $results) {
 }
 
 if ($Json -ne '') {
-    $results | ConvertTo-Json -Depth 4 | Set-Content -Path $Json -Encoding UTF8
+    $jsonText = $results | ConvertTo-Json -Depth 5
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $resolvedJson = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Json)
+    [System.IO.File]::WriteAllText($resolvedJson, $jsonText, $utf8NoBom)
     Write-Host ''
     Write-Host "JSON: $Json"
 }
