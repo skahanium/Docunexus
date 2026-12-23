@@ -4,5 +4,5 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-cpui = "0.4.2"
-cpui-render = "0.4.2"
+cpui = "=0.4.2"
+cpui-render = "=0.4.2"

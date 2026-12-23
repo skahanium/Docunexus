@@ -10,10 +10,11 @@
 use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use cpui::{
-    App, Color, Context, Font, FontKind, FontSet, FontSpec, FontStack, Frame, Offscreen, Options,
-    Painter, Rect, Sizing, Theme, Ui,
+    App, Color, Context, Font, FontKind, FontSet, FontSpec, FontStack, Frame, Key, Offscreen,
+    Options, Painter, Rect, Shortcut, Sizing, Theme, Ui,
 };
 use cpui_render::{FontSystem, Metrics, Snapshot};
 
@@ -762,21 +763,303 @@ impl App for WindowProbe {
     }
 }
 
+/// 生成 30 页（约 20,000 中文字符）的公文样本，供真实 TextInput 生存门禁探针使用。
+fn build_30_page_sample() -> String {
+    let para = "各地区、各部门要认真贯彻执行本通知要求，结合本单位工作实际抓好贯彻落实，确保各项任务按期高质量完成，及时总结典型经验与存在的问题并形成书面材料按要求报送。";
+    let mut out = String::with_capacity(65_000);
+    for section in 1..=30 {
+        out.push_str(&format!("# 第{section}部分工作安排\n\n"));
+        for p in 1..=9 {
+            out.push_str(&format!("（{p}）{para}\n\n"));
+        }
+    }
+    out
+}
+
+/// 真实 `TextInput` 门禁探针（离屏自动门禁 + 窗口人工交互门禁共用状态）。
+struct TextInputGateApp {
+    text: String,
+    highlights: Vec<(std::ops::Range<usize>, Color)>,
+    pending_select: Option<std::ops::Range<usize>>,
+    pending_replace: Option<(std::ops::Range<usize>, String)>,
+    shortcut_hits: Vec<&'static str>,
+    last_caret: Option<usize>,
+    last_caret_y: Option<f32>,
+    status: String,
+}
+
+impl TextInputGateApp {
+    fn new(text: String) -> Self {
+        let len = text.len();
+        let mut highlights = Vec::new();
+        if len >= 24 {
+            highlights.push((0..24.min(len), Color::hex(0xFDECEA)));
+        }
+        if len >= 180 {
+            let s = text.floor_char_boundary(120);
+            let e = text.floor_char_boundary(180);
+            if s < e {
+                highlights.push((s..e, Color::hex(0xFFF4D6)));
+            }
+        }
+        Self {
+            text,
+            highlights,
+            pending_select: None,
+            pending_replace: None,
+            shortcut_hits: Vec::new(),
+            last_caret: None,
+            last_caret_y: None,
+            status: "就绪：请测 IME、Ctrl+B、Ctrl+1、Ctrl+Z、跳转末尾".to_string(),
+        }
+    }
+}
+
+impl App for TextInputGateApp {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.column().w_fill().h_fill().p(12).gap(8).children(|ui| {
+            ui.row().gap(8).children(|ui| {
+                if ui.button("跳到末尾(select_text)").clicked() {
+                    let end = self.text.len();
+                    let start = self.text.floor_char_boundary(end.saturating_sub(30));
+                    self.pending_select = Some(start..end);
+                    self.status = "已请求 select_text 跳至末尾".to_string();
+                }
+                if ui.button("加粗选区(replace_text)").clicked() {
+                    if let Some(pos) = self.last_caret {
+                        let at = self.text.floor_char_boundary(pos.min(self.text.len()));
+                        self.pending_replace = Some((at..at, "**重点**".to_string()));
+                        self.status = "已通过 replace_text 插入，按 Ctrl+Z 测撤销".to_string();
+                    }
+                }
+                ui.text(self.status.as_str()).muted();
+            });
+
+            let text_len = self.text.len();
+            let mut input = ui
+                .textarea(&mut self.text)
+                .autofocus()
+                .w_fill()
+                .h_fill();
+            for (range, color) in &self.highlights {
+                if range.end <= text_len {
+                    input = input.highlight(range.clone(), *color);
+                }
+            }
+            let resp = input.response();
+
+            if let Some(range) = self.pending_select.take() {
+                ui.select_text(&resp, range);
+            }
+            if let Some((range, replacement)) = self.pending_replace.take() {
+                ui.replace_text(&resp, range, &replacement);
+            }
+
+            // 测试 TextInput 聚焦时的快捷键拦截（R-06）
+            if ui.shortcut_pressed(Shortcut::command('b')) {
+                self.shortcut_hits.push("ctrl-b");
+                if let Some(sel) = ui.text_selection(&resp) {
+                    let r = sel.range();
+                    let wrapped = format!("**{}**", &self.text[r.clone()]);
+                    ui.replace_text(&resp, r.clone(), &wrapped);
+                    self.status = "Ctrl+B 触发 replace_text".to_string();
+                }
+            }
+            if ui.shortcut_pressed(Shortcut::command('1')) {
+                self.shortcut_hits.push("ctrl-1");
+                if let Some(sel) = ui.text_selection(&resp) {
+                    let r = sel.range();
+                    ui.replace_text(&resp, r.start..r.start, "# ");
+                    self.status = "Ctrl+1 触发 replace_text".to_string();
+                }
+            }
+            if ui.shortcut_pressed(Shortcut::command('f')) {
+                self.shortcut_hits.push("ctrl-f");
+                self.status = "Ctrl+F 触发查找条".to_string();
+            }
+            if ui.shortcut_pressed(Shortcut::command('s')) {
+                self.shortcut_hits.push("ctrl-s");
+                self.status = "Ctrl+S 触发外部保存（不重写 buffer）".to_string();
+            }
+
+            if let Some(sel) = ui.text_selection(&resp) {
+                self.last_caret = Some(sel.caret);
+                self.last_caret_y = Some(sel.caret_rect.y);
+            }
+        });
+    }
+}
+
+/// 离屏自动化门禁：实测真实 TextInput 的 highlight、select_text、replace_text+Undo、
+/// 快捷键拦截与 30 页（~2 万汉字）CPU 帧耗时。
+fn run_text_input_gate(fonts: &Fonts) -> Result<(), Box<dyn Error>> {
+    println!("=== 阶段 4 前置门禁：cpui 0.4.2 真实 TextInput 生存探针 ===");
+    let mut target = Offscreen::with_fonts(960.0, 640.0, 1.0, &fonts.set)
+        .map_err(|e| e.to_string())?;
+    let mut ctx = Context::new(Theme::light());
+
+    // 1. 短文档功能门禁：highlight / select_text / replace_text + Undo / 快捷键拦截 / 外部保存不丢撤销
+    let short_init = "第一段测试文字。\n\n第二段需要加粗与替换的内容。\n".to_string();
+    let mut app = TextInputGateApp::new(short_init.clone());
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut app);
+    }
+    let hash_initial = ink_hash(target.snapshot(), (0, 0, 960, 640));
+
+    // (a) highlight 渲染确实改变像素（不是空操作）
+    let mut app_no_hl = TextInputGateApp::new(short_init.clone());
+    app_no_hl.highlights.clear();
+    let mut target2 = Offscreen::with_fonts(960.0, 640.0, 1.0, &fonts.set)
+        .map_err(|e| e.to_string())?;
+    let mut ctx2 = Context::new(Theme::light());
+    for _ in 0..3 {
+        ctx2.frame(&mut target2, &mut app_no_hl);
+    }
+    let hash_no_hl = ink_hash(target2.snapshot(), (0, 0, 960, 640));
+    let gate_highlight = hash_initial != hash_no_hl;
+    println!(
+        "  [1] Element::highlight 背景色带：{} (有高亮 {:016x} vs 无高亮 {:016x})",
+        if gate_highlight { "PASS" } else { "FAIL" },
+        hash_initial,
+        hash_no_hl
+    );
+
+    // (b) 聚焦状态下快捷键拦截（Ctrl+B / Ctrl+1 / Ctrl+F / Ctrl+S）与 replace_text + Undo
+    let target_word = "加粗";
+    let start = app.text.find(target_word).unwrap();
+    let end = start + target_word.len();
+    app.pending_select = Some(start..end);
+    ctx.frame(&mut target, &mut app);
+
+    // 模拟按 Ctrl+B：由 shortcut_pressed 触发 ui.replace_text
+    ctx.input.shortcuts.push(Shortcut::command('b'));
+    ctx.frame(&mut target, &mut app);
+    let after_ctrl_b = app.text.clone();
+    let ctrl_b_ok = after_ctrl_b.contains("**加粗**") && app.shortcut_hits.contains(&"ctrl-b");
+
+    // 模拟按 Ctrl+S（外部写盘，不重写 buffer）再按 Ctrl+Z（Undo）
+    ctx.input.shortcuts.push(Shortcut::command('s'));
+    ctx.frame(&mut target, &mut app);
+    let ctrl_s_ok = app.shortcut_hits.contains(&"ctrl-s");
+
+    ctx.input.keys.push(Key::Undo);
+    ctx.frame(&mut target, &mut app);
+    let undo_after_replace_ok = app.text == short_init;
+
+    // 再按 Ctrl+Y（Redo）确认重做也能恢复
+    ctx.input.keys.push(Key::Redo);
+    ctx.frame(&mut target, &mut app);
+    let redo_ok = app.text == after_ctrl_b;
+
+    // 模拟 Ctrl+F / Ctrl+1
+    ctx.input.shortcuts.push(Shortcut::command('f'));
+    ctx.frame(&mut target, &mut app);
+    let ctrl_f_ok = app.shortcut_hits.contains(&"ctrl-f");
+
+    println!(
+        "  [2] 快捷键拦截（Ctrl+B/Ctrl+S/Ctrl+F）：{}",
+        if ctrl_b_ok && ctrl_s_ok && ctrl_f_ok { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "  [3] replace_text + 外部保存后 Undo/Redo（C-49 / R-06）：{} (undo={}, redo={})",
+        if undo_after_replace_ok && redo_ok { "PASS" } else { "FAIL" },
+        undo_after_replace_ok,
+        redo_ok
+    );
+
+    // (c) 反证：外部直接改写 String（不走 replace_text）是否确实会清撤销栈（验证 ADR-0009 警示）
+    let before_direct = app.text.clone();
+    app.text.push_str("直接改写");
+    ctx.frame(&mut target, &mut app);
+    ctx.input.keys.push(Key::Undo);
+    ctx.frame(&mut target, &mut app);
+    let direct_mutation_wipes_undo = app.text != before_direct;
+    println!(
+        "      (核实 ADR-0009 警示：直接改写 String 触发 History::sync 清空撤销栈 = {direct_mutation_wipes_undo})"
+    );
+
+    // 2. 30 页（约 2 万中文字符）大文档门禁：select_text 跳转滚动 + CPU 帧耗时
+    let long_doc = build_30_page_sample();
+    let char_count = long_doc.chars().count();
+    let mut long_app = TextInputGateApp::new(long_doc);
+    let mut long_ctx = Context::new(Theme::light());
+
+    let t0 = Instant::now();
+    for _ in 0..3 {
+        long_ctx.frame(&mut target, &mut long_app);
+    }
+    let init_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let hash_top = ink_hash(target.snapshot(), (0, 0, 960, 640));
+
+    // select_text 跳转到文末
+    let end = long_app.text.len();
+    let jump_start = long_app.text.floor_char_boundary(end - 30);
+    long_app.pending_select = Some(jump_start..end);
+    let t_jump = Instant::now();
+    long_ctx.frame(&mut target, &mut long_app);
+    let jump_ms = t_jump.elapsed().as_secs_f64() * 1000.0;
+    let hash_bottom = ink_hash(target.snapshot(), (0, 0, 960, 640));
+    let gate_select_scroll = hash_top != hash_bottom
+        && long_app.last_caret == Some(end)
+        && long_app.last_caret_y.is_some_and(|y| y > 0.0 && y < 640.0);
+    println!(
+        "  [4] 30 页大文档（{char_count} 汉字）select_text 跳转滚入视野：{} (caret_y={:?}, 耗时 {jump_ms:.1} ms)",
+        if gate_select_scroll { "PASS" } else { "FAIL" },
+        long_app.last_caret_y
+    );
+
+    // 连续模拟 20 次中文按键打字，测每帧耗时
+    let mut frame_ms = Vec::new();
+    for i in 0..20 {
+        let ch = if i % 2 == 0 { "公" } else { "文" };
+        long_ctx.input.text.push_str(ch);
+        let ts = Instant::now();
+        long_ctx.frame(&mut target, &mut long_app);
+        frame_ms.push(ts.elapsed().as_secs_f64() * 1000.0);
+    }
+    frame_ms.sort_by(|a, b| a.total_cmp(b));
+    let avg_ms = frame_ms.iter().sum::<f64>() / frame_ms.len() as f64;
+    let p95_ms = frame_ms[(frame_ms.len() * 95 / 100).min(frame_ms.len() - 1)];
+    let max_ms = *frame_ms.last().unwrap();
+    println!(
+        "  [5] 30 页大文档连续输入 CPU 帧耗时（目标 ≤30 ms）：首载3帧 {init_ms:.1} ms，平均 {avg_ms:.1} ms，P95 {p95_ms:.1} ms，最大 {max_ms:.1} ms → {}",
+        if p95_ms <= 30.0 {
+            "PASS"
+        } else if p95_ms <= 60.0 {
+            "WARN（超过30ms目标，未达60ms红线）"
+        } else {
+            "FAIL（超60ms红线）"
+        }
+    );
+
+    if !(gate_highlight && ctrl_b_ok && ctrl_s_ok && ctrl_f_ok && undo_after_replace_ok && redo_ok && gate_select_scroll) {
+        return Err("真实 TextInput 门禁存在失败项".into());
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().collect();
     let fonts = build_fonts();
     let system = FontSystem::new(&fonts.set).map_err(|e| e.to_string())?;
 
-    if args.get(1).map(String::as_str) == Some("window") {
-        let pages = vec![
-            sample_page(&fonts, &system),
-            measure_page(&fonts, &system),
-            fonts_page(&fonts, &system),
-        ];
-        let options = Options::new("cpui-probe").fonts(fonts.set.clone());
-        let app = WindowProbe { pages, note: String::new() };
-        return Ok(cpui::run(options, app)?);
+    match args.get(1).map(String::as_str) {
+        Some("window") => {
+            let pages = vec![
+                sample_page(&fonts, &system),
+                measure_page(&fonts, &system),
+                fonts_page(&fonts, &system),
+            ];
+            let options = Options::new("cpui-probe").fonts(fonts.set.clone());
+            let app = WindowProbe { pages, note: String::new() };
+            Ok(cpui::run(options, app)?)
+        }
+        Some("--gate-text-input") => run_text_input_gate(&fonts),
+        Some("--gate-text-input-window") => {
+            let options = Options::new("cpui TextInput 生存探针").fonts(fonts.set.clone());
+            let app = TextInputGateApp::new(build_30_page_sample());
+            Ok(cpui::run(options, app)?)
+        }
+        _ => run_probe(&fonts, &system),
     }
-
-    run_probe(&fonts, &system)
 }

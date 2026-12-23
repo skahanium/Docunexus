@@ -3,7 +3,7 @@
 > 类型：短期
 > 状态：生效
 > 创建：2026-12-21
-> 最后更新：2026-12-21
+> 最后更新：2026-12-23
 > **服务阶段**：界面框架选型（**未结束**）
 > 关联：[ADR-0010](../../长期/ADR/0010-界面框架选cpui.md)、[需求与约束总册.md](../../长期/需求与约束总册.md) O-01 O-02
 
@@ -154,11 +154,25 @@ BMP 内的生僻字（龘、齉）能正常回退，超 BMP 的不行。
 - PNG 编码用 `cpui_render::png::encode(width, height, rgba)`
 - **画布第一帧尺寸为 0**，需要跑多帧才稳定
 
-### 3.12 未验证
+### 3.12 真实 TextInput 生存门禁与 O-01 供应链实测（2026-12-23 新增）
+
+为解决"原探针仅测预览与画布 IME、未测真实 `TextInput`"的缺口，`spikes/cpui-probe` 新增 `--gate-text-input`（离屏自动化门禁）与 `--gate-text-input-window`（窗口人工 IME 复测），同时将 `Cargo.toml` 锁死为 `=0.4.2`。
+
+| 门禁项 | 实测结果（release） | 判定 |
+|---|---|---|
+| `Element::highlight` 背景色带（C-45） | 有/无高亮墨迹哈希不同（`dfaff82422831914` vs `efc5f0f6a5a4e049`） | **PASS** |
+| 聚焦态快捷键拦截（`Ctrl+B`/`Ctrl+S`/`Ctrl+F`） | `ui.shortcut_pressed` 全部触发，不与编辑键冲突 | **PASS** |
+| `ui.replace_text` + 外部保存后 `Ctrl+Z`/`Ctrl+Y`（C-49 / R-06） | 撤销回到初值、重做恢复；并反证直接改写 `String` 确会触发 `History::sync` 清空撤销栈 | **PASS** |
+| 30 页（22,521 汉字）`ui.select_text` 跳至文末（C-46） | 耗时 **0.4 ms**，光标自动滚入视野（`caret_y = 602.5`） | **PASS** |
+| 30 页大文档连续中文输入 CPU 帧耗时与峰值内存 | 首载 3 帧 **4.4 ms**，平均 **0.6 ms**，P95 **1.1 ms**（目标 ≤30 ms）；峰值工作集 **8.41 MB**（目标 ≤200 MB） | **PASS** |
+| O-01 Windows 激活依赖与 `build.rs` 审计 | 87 个激活包，零网络库、零 C/C++ 工具链；8 个 `build.rs` 仅测 `rustc --version` 或输出 `cargo:rustc-cfg` | **PASS** |
+| O-01 `cargo vendor` 离线 release 构建 | 隔离目录 `cargo vendor` + `cargo build --offline --release` 一次通过 | **PASS** |
+
+### 3.13 未验证与人工复测
 
 | 项 | 状态 |
 |---|---|
-| IME（中文输入法上屏） | **已实测通过（2026-12-21）**：窗口模式下中文输入法可上屏，候选框位置正常；升级 cpui 后须重测 |
+| IME（中文输入法上屏） | **已实测通过（2026-12-21）**：画布窗口模式下中文输入法可上屏，候选框位置正常；阶段 4 联调时用 `--gate-text-input-window` 在真实 `TextInput` 窗口复测一次；升级 cpui 后须重测 |
 | 离屏与屏幕渲染一致性 | 未实测。架构上同一 `Renderer`，应一致 |
 
 ## 4. 样张
