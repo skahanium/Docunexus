@@ -27,9 +27,11 @@ const FILLER: &[char] = &[
     '庚', '辛', '壬', '癸', '子', '丑', '寅', '卯', '辰', '巳', '午', '未', '申', '酉', '戌', '亥',
 ];
 
-/// 探针阶段硬编码字体名：`dnx-font` 要到 S1.2 才有。
-const BODY_FONT: &str = "仿宋";
-const TITLE_FONT: &str = "小标宋";
+/// 探针硬编码 GB/T 严格套的**注册显示名**（2026-12-24 实测：写注册显示名 Word 原样显示；
+/// 写 name ID 1 的英文记录——如 `FangSong_GB2312`——Word 打开后显示的是另一个名字）。
+/// 角色 → 字体文件的映射由字体配置决定，S1.11 统一后这里不再写死。
+const BODY_FONT: &str = "仿宋_GB2312";
+const TITLE_FONT: &str = "方正小标宋简体";
 const PAGE_FONT: &str = "宋体";
 
 /// 一个变体。

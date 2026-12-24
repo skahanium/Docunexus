@@ -642,7 +642,7 @@ fn check_fonts(fonts: Option<&TemplateFonts>, errors: &mut Vec<TemplateError>) {
         let Some(family) = family else {
             continue;
         };
-        match dnx_font::is_resolvable(family) {
+        match dnx_font::is_installed(family) {
             Ok(true) => {}
             Ok(false) => errors.push(TemplateError::FontNotInstalled {
                 key,
@@ -1271,12 +1271,14 @@ fang_song = "仿宋"
     }
 
     #[test]
-    fn a_failed_font_check_is_reported_as_such() {
-        // 超长名字让 GDI 问不了——这是"检测本身失败"，不是"未安装"。
+    fn an_overlong_name_is_not_installed_rather_than_a_failed_check() {
+        // 判据是注册显示名（Word 字体表口径）：超长名字不会被"截断后去问 GDI"撞上假阳性，
+        // 它只是不在注册显示名里——按未安装报，不按"检测本身失败"报。
         let family = "超长字体名".repeat(10);
         let errors = parse(&format!("[fonts]\nfang_song = \"{family}\"\n")).unwrap_err();
         let text = messages(&errors).join("\n");
-        assert!(text.contains("检测本身失败"), "{text}");
+        assert!(text.contains("没有安装"), "{text}");
+        assert!(!text.contains("检测本身失败"), "{text}");
     }
 
     #[test]

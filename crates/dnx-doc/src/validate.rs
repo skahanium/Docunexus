@@ -14,7 +14,7 @@ use dnx_core::{
     Block, Diagnostic, Document, FontRole, HeadingLevel, Level, Meta, OutputCaps, Run, SectionKind,
     Span, Spec,
 };
-use dnx_font::{FontConfig, FontSet, is_resolvable};
+use dnx_font::{FontConfig, FontSet, is_installed};
 
 use crate::number::{level_index, number};
 
@@ -205,11 +205,13 @@ pub fn validate(
         );
 
         // 已安装检测：写进 docx 的名字 Word 找不到就会静默替换（C-62）。查的名字必须是
-        // `families()` 挑出来的那一条——它才是真正会写进 `w:rFonts` 的。
+        // `families()` 挑出来的那一条——它才是真正会写进 `w:rFonts` 的；判据是**注册显示名**
+        // （Word 字体表口径），不是 GDI 映射器——后者认 name ID 1 的任意语言记录，会放过
+        // Word 不认的名字（D-02 实测）。
         let families = fonts.families();
         for role in FontRole::ALL {
             let family = families.get(role);
-            match is_resolvable(family) {
+            match is_installed(family) {
                 Ok(true) => {}
                 Ok(false) => out.push(error(
                     None,

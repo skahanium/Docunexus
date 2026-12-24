@@ -112,30 +112,36 @@ impl FontSet {
 
     /// 产出契约层的 `FontFamilies`，供 `dnx-docx` 写 `w:rFonts`。
     ///
-    /// 每个角色写的是**系统能原样解析的那个名字**。字体文件的 name ID 1 可能有好几条
-    /// 记录（`simfang.ttf` 同时有 `FangSong`（en）与 `仿宋`（zh-Hans）），系统注册的是
-    /// 其中一条；GDI 认得别名，但**返回的是注册名**——实测 `resolve_face("FangSong")`
-    /// 给 `仿宋`，按"给的名字 ≠ 要的名字"判定就会被误判成未安装。所以逐条问 GDI，
-    /// 取第一条"给的名字 == 要的名字"的。
+    /// 每个角色写的是**系统注册显示名**（Word 字体表口径）。字体文件的 name ID 1 可能有好几条
+    /// 记录（`仿宋_GB2312.ttf` 同时有 `FangSong_GB2312` 与 `仿宋_GB2312`），GDI 的字体映射器
+    /// 对两条都原样返回，但 **Word 只认注册显示名**——写英文那条，Word 打开后显示的是另一个
+    /// 名字（D-02 实测）。所以逐条比对注册显示名，取第一条命中的。
     ///
-    /// 一条都不行时退回第一条（不猜），由 `dnx-doc` 的已安装检测报未安装（C-62）——
-    /// 这里只负责挑名字，不做判定。
+    /// 一条都不命中时退回第一条（不猜），由 `dnx-doc` 的已安装检测报未安装（C-62）——
+    /// 这里只负责挑名字，不做判定。枚举失败时同样退回第一条：宁可让 C-62 报未安装，
+    /// 也不写一个 Word 认不出的名字。
     pub fn families(&self) -> FontFamilies {
+        // 枚举一次、五个角色共用：枚举要过一遍系统全部字体，逐角色重做是白花时间。
+        let registered = crate::registered_names().unwrap_or_default();
         FontFamilies {
-            xiao_biao_song: self.resolvable_name(FontRole::XiaoBiaoSong),
-            fang_song: self.resolvable_name(FontRole::FangSong),
-            hei_ti: self.resolvable_name(FontRole::HeiTi),
-            kai_ti: self.resolvable_name(FontRole::KaiTi),
-            song_ti: self.resolvable_name(FontRole::SongTi),
+            xiao_biao_song: self.registered_name(FontRole::XiaoBiaoSong, &registered),
+            fang_song: self.registered_name(FontRole::FangSong, &registered),
+            hei_ti: self.registered_name(FontRole::HeiTi, &registered),
+            kai_ti: self.registered_name(FontRole::KaiTi, &registered),
+            song_ti: self.registered_name(FontRole::SongTi, &registered),
         }
     }
 
-    /// 一个角色写进 docx 的名字：候选里第一条系统能原样解析的。
-    fn resolvable_name(&self, role: FontRole) -> String {
+    /// 一个角色写进 docx 的名字：候选里第一条在注册显示名里的。
+    fn registered_name(&self, role: FontRole, registered: &[String]) -> String {
         let font = self.font(role);
         font.family_names()
             .iter()
-            .find(|candidate| crate::is_resolvable(candidate).unwrap_or(false))
+            .find(|candidate| {
+                registered
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(candidate))
+            })
             .cloned()
             .unwrap_or_else(|| font.family_name().to_string())
     }
@@ -305,14 +311,14 @@ mod tests {
     }
 
     #[test]
-    fn families_carry_a_name_the_system_can_resolve() {
+    fn families_carry_a_registered_name() {
         let set = set_with(None);
         let families = set.families();
         for role in FontRole::ALL {
             let name = families.get(role);
             assert!(
-                crate::is_resolvable(name).expect("GDI 应可用"),
-                "{role:?} 写进 docx 的名字系统解析不了：{name}"
+                crate::is_installed(name).expect("GDI 枚举应可用"),
+                "{role:?} 写进 docx 的名字不在注册显示名里（Word 认不出）：{name}"
             );
             // 写进去的名字必须是这个字体文件自己带的候选之一，不能是凭空来的。
             assert!(

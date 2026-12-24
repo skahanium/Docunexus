@@ -4,15 +4,15 @@
 //! `FontFamilies` 并判定缺字、度量、已安装，不另立一套角色类型。
 //!
 //! 四个出口供下游用：
-//! - [`FontSet::families`] → `FontFamilies` → `dnx-docx` 写 `w:rFonts`
+//! - [`FontSet::families`] → `FontFamilies` → `dnx-docx` 写 `w:rFonts`（写的是**注册显示名**）
 //! - [`FontSet::missing_chars`] → `dnx-doc` 的缺字校验（C-20）
 //! - [`FontSet::with_family_overrides`] → 模板覆盖字体后经 GDI `GetFontData` 替换字形数据源（C-20 闭环）
-//! - [`is_resolvable`] → 导出前的已安装检测（C-62）
+//! - [`is_installed`] → 导出前的已安装检测（C-62），判据是注册显示名（Word 字体表口径）
 //!
 //! [`FontSet`] 从 [`FontConfig`]（五个角色的文件路径 + 可选的扩展 B）加载：
 //! [`FontSet::load`] 任一失败即整体失败，但每个坏掉的文件都带回来。
 //!
-//! `unsafe` 只关在已安装检测那一个模块里，理由见 [`resolve_face`] 的文档。
+//! `unsafe` 只关在已安装检测那一个模块里，理由见该模块的文档。
 
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
@@ -24,7 +24,7 @@ mod set;
 
 pub use error::FontError;
 pub use font::{FontMetrics, LoadedFont};
-pub use installed::{is_resolvable, load_installed_font_bytes, resolve_face};
+pub use installed::{is_installed, load_installed_font_bytes, registered_names};
 pub use set::{FontConfig, FontSet};
 
 #[cfg(test)]
