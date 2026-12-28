@@ -17,6 +17,7 @@ dnx-core = { path = "crates/dnx-core" }
 dnx-font = { path = "crates/dnx-font" }
 dnx-doc = { path = "crates/dnx-doc" }
 dnx-docx = { path = "crates/dnx-docx" }
+dnx-vcs = { path = "crates/dnx-vcs" }
 
 # 第三方依赖：全部精确锁版本（C-68）。依据见 docs/短期/施工/阶段1-版式可验证.md S1.0-B。
 # skrifa 0.49+ 删除了 FontRef，API 整体换新；0.48.0 是最后一个签名已核对的版本。
@@ -30,3 +31,13 @@ miniz_oxide = "=0.9.1"
 # feature 收窄到 Gdi 一个模块；它经 Win32_Graphics → Win32 → Win32_Foundation 传递依赖，
 # 不会把整个 windows crate 的表面都编进来。代价是 dnx-font 要放开 unsafe，见 ADR-0012。
 windows = { version = "=0.62.2", features = ["Win32_Graphics_Gdi"] }
+
+# dnx-vcs 用。对象 ID 是 BLAKE3（C-60）。默认特性下 x86_64 会编译手写汇编（需要 C 编译器，
+# 没有时才回落纯 Rust 并告警）；开 pure 强制走纯 Rust 实现，任何机器上构建结果一致，
+# 不需要 C 工具链。它仍带着纯 Rust 的构建依赖 cc，构建脚本会探测 C 编译器，找不到只告警。
+# pure 是上游注明"仅供测试、可能随补丁版变动"的特性：升级 blake3 时必须复核它的语义。
+blake3 = { version = "=1.8.9", default-features = false, features = ["std", "pure"] }
+# dnx-vcs 用：正文行级 diff（版本管理设计 §6.1 要求用现成的纯 Rust 行 diff 库）。
+# 只开 text（文本 diff）与 std；bstr / unicode / serde / inline 等用不到，零依赖。
+# 3.x 要求的最低 Rust 版本是 1.85，与本仓库一致。
+similar = { version = "=3.3.0", default-features = false, features = ["std", "text"] }

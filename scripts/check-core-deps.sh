@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # 核心层依赖隔离检查（C-02、C-50、C-56、C-68）。
 #
-# 四条硬约束：
+# 五条硬约束：
 #   1. 核心 crate 的依赖树里不得出现 cpui / cpui-render（C-50）
 #   2. 核心 crate 的依赖树里不得出现常见网络库 / TLS 库（C-02）
 #   3. dnx-core 必须零外部依赖（契约层是纯数据）
 #   4. [workspace.dependencies] 中的外部依赖必须用 `=` 精确锁版本（C-68）
+#   5. dnx-vcs 必须零内部依赖（版本库独立于契约层与文档管线，见总架构 §2）
 #
 # 用法：bash scripts/check-core-deps.sh
 set -euo pipefail
 
-tree=$(cargo tree -e normal -p dnx-core -p dnx-font -p dnx-doc -p dnx-docx)
+tree=$(cargo tree -e normal -p dnx-core -p dnx-font -p dnx-doc -p dnx-docx -p dnx-vcs)
 
 if grep -iE '\b(cpui|cpui-render)\b' <<<"$tree"; then
   echo "失败：核心 crate 依赖树出现 cpui（C-50）" >&2
@@ -26,6 +27,14 @@ core_lines=$(cargo tree -e normal -p dnx-core | wc -l)
 if [ "$core_lines" -ne 1 ]; then
   echo "失败：dnx-core 应零依赖，实际依赖树：" >&2
   cargo tree -e normal -p dnx-core >&2
+  exit 1
+fi
+
+# dnx-vcs 不依赖任何内部 crate：版本库是可单独替换的模块，不随契约层或文档管线一起变。
+vcs_tree=$(cargo tree -e normal -p dnx-vcs)
+if grep -E '\bdnx-(core|font|doc|docx|cli|app)\b' <<<"$vcs_tree"; then
+  echo "失败：dnx-vcs 不得依赖内部 crate，实际依赖树：" >&2
+  cargo tree -e normal -p dnx-vcs >&2
   exit 1
 fi
 
@@ -84,4 +93,4 @@ awk '
   END { exit bad }
 ' "$manifest" || exit 1
 
-echo "OK：核心依赖树无 cpui 与网络库；dnx-core 零依赖；workspace 依赖均已精确锁版本"
+echo "OK：核心依赖树无 cpui 与网络库；dnx-core 零依赖；dnx-vcs 零内部依赖；workspace 依赖均已精确锁版本"
