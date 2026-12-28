@@ -1,0 +1,4 @@
+# 文档级属性（C-66）：多页样例用。允许的键只有 doc-id / title / signature / date。
+# title / signature / date 故意不写：回落 project.toml，逐字段合并（核心管线 §5.2）。
+
+doc-id = "notice-multipage"
