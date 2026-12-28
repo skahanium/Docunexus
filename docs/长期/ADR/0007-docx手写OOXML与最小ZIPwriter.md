@@ -3,7 +3,7 @@
 > 类型：长期
 > 状态：已采纳
 > 创建：2026-12-21
-> 最后更新：2026-12-21
+> 最后更新：2026-12-25
 > 关联：[需求与约束总册.md](../需求与约束总册.md) C-41、[ADR-0005](0005-docx走语义路径由Word排版.md)
 
 ## 背景
@@ -58,6 +58,7 @@ docx 只需要 store 或 deflate，不需要加密、不需要 bzip2/lzma/zstd/x
 | 固定行距 | `w:spacing w:line="576" w:lineRule="exact"`（28.8 磅） |
 | 字号 | `w:sz` 单位是半磅：16pt → `w:val="32"` |
 | 奇偶页码 | `settings.xml` 的 `w:evenAndOddHeaders`（`CT_Settings` 第 48 个子元素，顺序敏感）+ 每节两个 `w:footerReference`（`default`=奇数页、`even`=偶数页） |
+| 排版引擎版本 | `settings.xml` 的 `<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>`（`CT_Settings` 第 81 个子元素，排在 `w:evenAndOddHeaders` 之后，顺序安全）。**不写时 Word 以"兼容性模式"打开**——标题栏可见的降级信号，且版式基线建立在"缺省即 Word 2007 行为"这种隐式前提上（2026-12-25 定，见文末修订） |
 | 连续编页 | 省略 `w:pgNumType`；重新编页用 `w:pgNumType w:start="1"` |
 | 分节 | `w:sectPr` 放在该节**最后一个段落**的 `w:pPr` 里；最后一节的 `w:sectPr` 是 `w:body` 的最后一个子元素；每节 `sectPr` 必须完整（页面设置不继承，页眉页脚才继承） |
 | 页码域 | 复杂域：`begin` → `instrText(" PAGE ")` → `separate` → 缓存结果 → `end`，**必须闭合**；`w:instrText` 需要 `xml:space="preserve"` |
@@ -69,7 +70,7 @@ docx 只需要 store 或 deflate，不需要加密、不需要 bzip2/lzma/zstd/x
 |---|---|
 | 每页行数 | 固定行距 576 + 现行页边距 → **22 行/页**（66 段不折行 → 3 页）；不设固定行距时 30 行/页 |
 | 每行字数 | **27 字**（26、27 不折行，28、29 折行） |
-| 22 磅标题 | `exact` 与 `atLeast` 段间步进同为 28.8 磅 → **不裁切**，标题与正文统一用 `exact` |
+| 22 磅标题 | ~~`exact` 与 `atLeast` 段间步进同为 28.8 磅 → **不裁切**，标题与正文统一用 `exact`~~ **2026-12-24 真实字体复测推翻**：S1.1 测的是回退字体；方正小标宋简体 22 磅自然行高 32.9 磅 > 28.8 磅，`exact` 会裁切，标题段改用 `atLeast`（[公文版式规范.md](../公文版式规范.md) §6）。**2026-12-25 目视复核：未观察到字形裁切**（墨迹 19.9–20.7 磅 < 28.8 磅行框），"会裁切"是行高推断、缺字形证据；`atLeast` 现行决策未改动，处置待裁决（短期文档《阶段 1 S1.1 探针报告》§9.5、[技术债务.md](../技术债务.md) D-21） |
 | `docDefaults` | **必须同时写 `rPrDefault` 与 `pPrDefault`**。只写 `rPrDefault` 时 Word 套用内置 Normal 默认（段后 8 磅、行距 1.08），实测把 22 行/页压到 17 行/页。`pPrDefault` 写 `<w:spacing w:after="0" w:line="240" w:lineRule="auto"/>` |
 | 结构部件 | `[Content_Types].xml` 与两个 `.rels` 的**元素之间不得有任何字符**。用原始字符串 `r#"…"#` 拼多行 XML 会把 `\` 与换行原样写进去，Word 报"文件可能已经损坏"。良构性检查抓不到——多余文本仍是良构 XML |
 | 奇偶页码 | 奇数页右对齐 + 右缩进、偶数页左对齐 + 左缩进，各含 1 个 PAGE 域 |
@@ -81,3 +82,7 @@ docx 只需要 store 或 deflate，不需要加密、不需要 bzip2/lzma/zstd/x
 2026-12-21 修订：版头版记不再生成（ADR-0014）；字符网格不再写、行距 28.9 → 28.8 磅（ADR-0016）。
 2026-12-21 修订：S1.1 实测结果并入（见上表）；`docDefaults` 补 `pPrDefault`；结构部件禁止元素间字符。
 2026-12-21 修订：页脚距定为 24 毫米（用户口径）、页眉距取 15 毫米占位、装订线 0，三者从 `Spec` 的 `PageGeom` 取，`PageSetup::from_spec` 不再写死数值。
+2026-12-24 修订：真实字体复测推翻 S1.1“22 磅标题不裁切”的结论——方正小标宋简体 22 磅自然行高 32.9 磅 > 28.8 磅，`exact` 会裁切；标题段与附件节标题改用 `atLeast`，正文与 16 磅要素仍用 `exact`（原表格保留为历史记录）。
+2026-12-25 复核（D-21，不改决策）：用 Word 16.0 只读打开 `v5`（`exact 576`）/ `v6`（`atLeast 576`）做整窗像素测量，**未观察到字形裁切**——两者字形墨迹高度逐行相同（19.9–20.7 磅），远小于 28.8 磅行框；32.9 磅自然行高只说明**行距被压紧**。上一条"`exact` 会裁切"因此是**行高推断、缺字形证据**；`atLeast` 的现行决策未改动，表述修正与是否改回 `exact` 待裁决（短期文档《阶段 1 S1.1 探针报告》§9.5、[技术债务.md](../技术债务.md) D-21）。
+2026-12-24 增补（D-19）：`zip` crate 的精简特性评估——`zip = { default-features = false, features = ["deflate"] }` 可去掉 `aes-crypto` / `bzip2` / `zstd` / `xz` 等默认特性，但仍会引入 deflate 后端与传递依赖，需纳入 C-68 精确锁版本与供应链审计；而 docx 只需要 store 与 deflate，当前手写最小 ZIP 已覆盖这两种情形（CRC32、边界检查、解压大小限流已补齐）。结论：**维持手写最小 ZIP，不重新引入 `zip` crate**；原“默认特性开着远超需求”的论证保留，其局限由本段补全。
+2026-12-25 修订（S1.11）：**`settings.xml` 增写 `w:compat` 的 `compatibilityMode=15`**（`CT_Settings` 第 81 个子元素，排在 `w:evenAndOddHeaders` 之后）。此前只写 `evenAndOddHeaders` 一个元素，Word 打开时标题栏显示"兼容性模式"——版式基线（22 行/页等）实际建立在"缺省即 Word 2007 行为"的隐式前提上；显式声明排版引擎版本换来确定性，也让 Word 不再显示降级信号。**导出写盘复用 `dnx-doc::write_atomically`**（同目录临时文件 + `fsync` + `rename`，失败清理临时文件，C-58）：`dnx-docx` 仍只产出字节，不碰文件系统，写盘由调用方负责。
