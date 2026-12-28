@@ -8,4 +8,6 @@ publish.workspace = true
 
 [dependencies]
 dnx-core.workspace = true
+dnx-doc.workspace = true
 dnx-docx.workspace = true
+dnx-font.workspace = true

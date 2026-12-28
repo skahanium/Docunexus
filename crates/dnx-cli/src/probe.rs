@@ -9,15 +9,18 @@
 //! | v5 标题 22 磅 | exact 576 | 3 段 22 磅小标宋 | 是否被裁切 |
 //! | v6 标题 22 磅 | atLeast 576 | 同上 | 不裁切的代价 |
 //! | v7 无固定行距 | auto | 同 v1 | 对照：行数变成多少 |
+//!
+//! **字体名不再写死**（2026-12-25 起）：角色 → 注册显示名由 `FontSet::families()` 从
+//! 字体配置给出，与导出走同一条路。
 
 use std::fs;
 use std::io;
 use std::path::Path;
 
-use dnx_core::{Align, Spec};
+use dnx_core::{Align, FontFamilies, FontRole, SectionKind, Spec};
 use dnx_docx::body::{LineRule, ParaProps, Paragraph, RunProps};
 use dnx_docx::footer::{Footer, FooterIndent};
-use dnx_docx::package::Docx;
+use dnx_docx::package::{Docx, DocxSection};
 use dnx_docx::page::PageSetup;
 use dnx_docx::styles::DocDefaults;
 
@@ -27,13 +30,6 @@ const FILLER: &[char] = &[
     '庚', '辛', '壬', '癸', '子', '丑', '寅', '卯', '辰', '巳', '午', '未', '申', '酉', '戌', '亥',
 ];
 
-/// 探针硬编码 GB/T 严格套的**注册显示名**（2026-12-24 实测：写注册显示名 Word 原样显示；
-/// 写 name ID 1 的英文记录——如 `FangSong_GB2312`——Word 打开后显示的是另一个名字）。
-/// 角色 → 字体文件的映射由字体配置决定，S1.11 统一后这里不再写死。
-const BODY_FONT: &str = "仿宋_GB2312";
-const TITLE_FONT: &str = "方正小标宋简体";
-const PAGE_FONT: &str = "宋体";
-
 /// 一个变体。
 struct Variant {
     /// 输出文件名（不含目录）。
@@ -42,19 +38,19 @@ struct Variant {
     line: (i32, LineRule),
     /// 段落对齐。
     align: Align,
-    /// 每段的（文本, 字号半磅, 字体）。
-    paragraphs: Vec<(String, i32, &'static str)>,
+    /// 每段的（文本, 字号半磅, 字体角色）。
+    paragraphs: Vec<(String, i32, FontRole)>,
 }
 
-/// 写出全部变体。
-pub fn write_all(dir: &Path) -> io::Result<()> {
+/// 写出全部变体。`families` 是写进 docx 的五个注册显示名。
+pub fn write_all(dir: &Path, families: &FontFamilies) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let spec = Spec::standard();
     println!("写入目录：{}", dir.display());
     println!("{:<22} {:<14} {:<8} 说明", "文件", "行距", "段落数");
 
     for variant in variants(&spec) {
-        let docx = build(&spec, &variant);
+        let docx = build(&spec, &variant, families);
         let path = dir.join(format!("{}.docx", variant.name));
         fs::write(&path, docx.to_package().to_zip())?;
         println!(
@@ -86,9 +82,9 @@ fn variants(spec: &Spec) -> Vec<Variant> {
     let title_size = (spec.styles.title.size_pt * 2.0) as i32;
     let baseline_line = spec.docx_line_twips();
 
-    let body_lines = |count: usize, len: usize| -> Vec<(String, i32, &'static str)> {
+    let body_lines = |count: usize, len: usize| -> Vec<(String, i32, FontRole)> {
         (1..=count)
-            .map(|i| (line_text(i, len), body_size, BODY_FONT))
+            .map(|i| (line_text(i, len), body_size, FontRole::FangSong))
             .collect()
     };
 
@@ -116,7 +112,7 @@ fn variants(spec: &Spec) -> Vec<Variant> {
             line: (baseline_line, LineRule::Exact),
             align: Align::Justify,
             paragraphs: (1..=22)
-                .map(|i| (line_text(i, 26 + (i - 1) % 4), body_size, BODY_FONT))
+                .map(|i| (line_text(i, 26 + (i - 1) % 4), body_size, FontRole::FangSong))
                 .collect(),
         },
         Variant {
@@ -124,7 +120,13 @@ fn variants(spec: &Spec) -> Vec<Variant> {
             line: (baseline_line, LineRule::Exact),
             align: Align::Center,
             paragraphs: (1..=3)
-                .map(|i| (line_text(i, 10), title_size, TITLE_FONT))
+                .map(|i| {
+                    (
+                        line_text(i, 10),
+                        title_size,
+                        FontRole::XiaoBiaoSong,
+                    )
+                })
                 .collect(),
         },
         Variant {
@@ -132,7 +134,13 @@ fn variants(spec: &Spec) -> Vec<Variant> {
             line: (baseline_line, LineRule::AtLeast),
             align: Align::Center,
             paragraphs: (1..=3)
-                .map(|i| (line_text(i, 10), title_size, TITLE_FONT))
+                .map(|i| {
+                    (
+                        line_text(i, 10),
+                        title_size,
+                        FontRole::XiaoBiaoSong,
+                    )
+                })
                 .collect(),
         },
         Variant {
@@ -144,15 +152,19 @@ fn variants(spec: &Spec) -> Vec<Variant> {
     ]
 }
 
-fn build(spec: &Spec, variant: &Variant) -> Docx {
+fn build(spec: &Spec, variant: &Variant, families: &FontFamilies) -> Docx {
     let paragraphs = variant
         .paragraphs
         .iter()
-        .map(|(text, size_half_pt, font)| {
+        .map(|(text, size_half_pt, role)| {
             Paragraph::simple(
                 text,
-                RunProps { font: (*font).to_string(), size_half_pt: *size_half_pt, bold: false },
-                ParaProps { line: Some(variant.line), align: Some(variant.align) },
+                RunProps::new(families.get(*role), *size_half_pt),
+                ParaProps {
+                    line: Some(variant.line),
+                    first_line_chars: None,
+                    align: Some(variant.align),
+                },
             )
         })
         .collect();
@@ -163,7 +175,7 @@ fn build(spec: &Spec, variant: &Variant) -> Docx {
     let make_footer = |align: Align, indent: FooterIndent| Footer {
         align,
         indent,
-        font: PAGE_FONT.to_string(),
+        font: families.song_ti.clone(),
         size_half_pt: (spec.styles.page_number.size_pt * 2.0) as i32,
         format: page_number.format.clone(),
     };
@@ -171,14 +183,19 @@ fn build(spec: &Spec, variant: &Variant) -> Docx {
     Docx {
         page: PageSetup::from_spec(spec),
         defaults: DocDefaults {
-            font: BODY_FONT.to_string(),
+            font: families.fang_song.clone(),
             size_half_pt: (spec.styles.body.size_pt * 2.0) as i32,
         },
-        paragraphs,
+        sections: vec![DocxSection {
+            paragraphs,
+            kind: SectionKind::Body,
+            restart_page_numbering: false,
+        }],
         footers: Some((
             make_footer(page_number.odd_align, FooterIndent::Right(inset)),
             make_footer(page_number.even_align, FooterIndent::Left(inset)),
         )),
+        links: Vec::new(),
     }
 }
 
@@ -200,6 +217,17 @@ fn fullwidth_digit(digit: usize) -> char {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 假字体名：探针只验证"名字从 `FontFamilies` 来"，不依赖本机装了哪套字体。
+    fn families() -> FontFamilies {
+        FontFamilies {
+            xiao_biao_song: "小标宋假名".to_string(),
+            fang_song: "仿宋假名".to_string(),
+            hei_ti: "黑体假名".to_string(),
+            kai_ti: "楷体假名".to_string(),
+            song_ti: "宋体假名".to_string(),
+        }
+    }
 
     #[test]
     fn line_text_has_requested_length_and_leading_number() {
@@ -225,7 +253,11 @@ mod tests {
         let spec = Spec::standard();
         let variants = variants(&spec);
         let capacity = &variants[3];
-        let lengths: Vec<usize> = capacity.paragraphs.iter().map(|(t, _, _)| t.chars().count()).collect();
+        let lengths: Vec<usize> = capacity
+            .paragraphs
+            .iter()
+            .map(|(t, _, _)| t.chars().count())
+            .collect();
         assert_eq!(lengths[0], 26);
         assert_eq!(lengths[1], 27);
         assert_eq!(lengths[2], 28);
@@ -240,11 +272,31 @@ mod tests {
     }
 
     #[test]
+    fn font_names_come_from_the_families_argument() {
+        let spec = Spec::standard();
+        let package = build(&spec, &variants(&spec)[0], &families()).to_package();
+        let document = String::from_utf8(package.part("word/document.xml").unwrap().to_vec()).unwrap();
+        let styles = String::from_utf8(package.part("word/styles.xml").unwrap().to_vec()).unwrap();
+        let odd = String::from_utf8(package.part("word/footer1.xml").unwrap().to_vec()).unwrap();
+        assert!(document.contains(r#"w:eastAsia="仿宋假名""#), "正文用仿宋角色");
+        assert!(styles.contains(r#"w:eastAsia="仿宋假名""#), "docDefaults 用正文字体");
+        assert!(odd.contains(r#"w:eastAsia="宋体假名""#), "页码用宋体角色");
+    }
+
+    #[test]
+    fn the_title_variants_use_the_xiao_biao_song_role() {
+        let spec = Spec::standard();
+        let package = build(&spec, &variants(&spec)[4], &families()).to_package();
+        let document = String::from_utf8(package.part("word/document.xml").unwrap().to_vec()).unwrap();
+        assert!(document.contains(r#"w:eastAsia="小标宋假名""#));
+    }
+
+    #[test]
     fn footer_inset_comes_from_spec() {
         // 页码"空一字"来自 Spec 的 inset_chars，不在探针里写死
         let spec = Spec::standard();
         assert_eq!(spec.page_number.inset_chars, 1.0);
-        let package = build(&spec, &variants(&spec)[0]).to_package();
+        let package = build(&spec, &variants(&spec)[0], &families()).to_package();
         let odd = String::from_utf8(package.part("word/footer1.xml").unwrap().to_vec()).unwrap();
         let even = String::from_utf8(package.part("word/footer2.xml").unwrap().to_vec()).unwrap();
         assert!(odd.contains(r#"<w:ind w:rightChars="100"/>"#));

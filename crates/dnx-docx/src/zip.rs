@@ -68,6 +68,25 @@ pub enum ZipError {
     },
 }
 
+impl std::fmt::Display for ZipError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ZipError::NoEocd => write!(f, "找不到 ZIP 中央目录结束记录（不是 ZIP，或被截断）"),
+            ZipError::Malformed(what) => write!(f, "ZIP 结构损坏：{what}"),
+            ZipError::UnsupportedMethod(method) => {
+                write!(f, "不支持的压缩方式 {method}（只支持 store 与 deflate）")
+            }
+            ZipError::Inflate => write!(f, "deflate 解压失败"),
+            ZipError::CrcMismatch { name } => write!(f, "条目 {name} 的 CRC32 不匹配（内容损坏）"),
+            ZipError::TooLarge { name } => {
+                write!(f, "条目 {name} 解压后超过 {} MiB 上限", MAX_UNCOMPRESSED / (1024 * 1024))
+            }
+        }
+    }
+}
+
+impl std::error::Error for ZipError {}
+
 /// CRC32（IEEE 802.3，多项式 `0xEDB88320`）。
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;

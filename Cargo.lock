@@ -39,7 +39,9 @@ name = "dnx-cli"
 version = "0.1.0"
 dependencies = [
  "dnx-core",
+ "dnx-doc",
  "dnx-docx",
+ "dnx-font",
 ]
 
 [[package]]

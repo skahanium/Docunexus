@@ -13,9 +13,10 @@ use crate::xml::{text_element, DECL, W_NS};
 pub enum FooterIndent {
     /// 不缩进（页码居中对齐时使用，避免 `inset_chars` 把居中页码推偏）。
     None,
-    /// 右侧缩进（奇数页居右时"空一字"）。
+    /// 右侧缩进（奇数页居右时"空一字"）。单位是 **1/100 字符**（`w:rightChars`），
+    /// 由语义层从 `PageNumber::inset_chars`（字符数）换算。
     Right(u32),
-    /// 左侧缩进（偶数页居左时"空一字"）。
+    /// 左侧缩进（偶数页居左时"空一字"）。单位同上（`w:leftChars`）。
     Left(u32),
 }
 
@@ -37,11 +38,7 @@ pub struct Footer {
 impl Footer {
     /// `word/footerN.xml` 的完整内容。
     pub fn to_xml(&self) -> String {
-        let props = RunProps {
-            font: self.font.clone(),
-            size_half_pt: self.size_half_pt,
-            bold: false,
-        };
+        let props = RunProps::new(self.font.clone(), self.size_half_pt);
         let rpr = rpr_xml(&props);
 
         let mut body = String::new();
