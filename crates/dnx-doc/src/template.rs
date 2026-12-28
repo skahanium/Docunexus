@@ -15,8 +15,6 @@
 //!
 //! [ADR-0018]: ../../../docs/长期/ADR/0018-导出模板全局库只影响docx.md
 
-use std::fs::File;
-use std::io::Write as _;
 use std::path::Path;
 
 use dnx_core::{
@@ -26,6 +24,7 @@ use dnx_core::{
 use dnx_font::FontSet;
 use toml::{Table, Value};
 
+use crate::atomic::write_atomically;
 use crate::meta::type_name;
 use crate::template_error::TemplateError;
 
@@ -348,7 +347,7 @@ pub fn save_template(path: &Path, template: &Template) -> Result<(), Vec<Templat
     if !errors.is_empty() {
         return Err(errors);
     }
-    write_atomically(path, &render(template)).map_err(|err| {
+    write_atomically(path, render(template).as_bytes()).map_err(|err| {
         vec![TemplateError::Save {
             path: path.to_path_buf(),
             reason: err.to_string(),
@@ -811,34 +810,6 @@ fn toml_string(text: &str) -> String {
     out
 }
 
-/// 原子写：先写同目录的临时文件，fsync 落盘后再 rename（口径同 C-15 / C-58）。失败清理临时文件。
-fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
-    let Some(name) = path.file_name() else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "路径里没有文件名",
-        ));
-    };
-    let mut name = name.to_os_string();
-    name.push(format!(".{}.tmp", std::process::id()));
-    let temporary = path.with_file_name(name);
-    let write_result = (|| -> std::io::Result<()> {
-        let mut file = File::create(&temporary)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_result {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(err);
-    }
-    if let Err(err) = std::fs::rename(&temporary, path) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(err);
-    }
-    Ok(())
-}
-
 /// 内置默认模板的名字被磁盘文件占用（纯代码内置，不允许同名文件）。
 fn reserved_name(path: &Path) -> Option<TemplateError> {
     let stem = path.file_stem()?;
@@ -853,27 +824,15 @@ fn reserved_name(path: &Path) -> Option<TemplateError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dnx_font::FontConfig;
+    use crate::test_fonts::fixtures;
     use std::path::PathBuf;
 
     const PATH: &str = "模板.toml";
 
-    /// 测试用的系统字体路径。**不做"字体不在就跳过"**——缺字体就让测试失败。
-    fn fixture(name: &str) -> PathBuf {
-        let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
-        Path::new(&windir).join("Fonts").join(name)
-    }
-
-    /// 角色位复用现有字体（本机没装小标宋），够测转换逻辑。
+    /// 角色位复用现有字体（本机不一定装小标宋），够测转换逻辑。
     fn fonts() -> FontSet {
-        let config = FontConfig {
-            xiao_biao_song: fixture("simfang.ttf"),
-            fang_song: fixture("simfang.ttf"),
-            hei_ti: fixture("simhei.ttf"),
-            kai_ti: fixture("simkai.ttf"),
-            song_ti: fixture("simsun.ttc"),
-            ext_b: None,
-        };
+        let mut config = fixtures().config.clone();
+        config.ext_b = None;
         FontSet::load(&config).unwrap_or_else(|errors| panic!("字体应能加载：{errors:?}"))
     }
 
@@ -893,7 +852,8 @@ mod tests {
 
     #[test]
     fn a_full_template_converts_to_the_expected_spec() {
-        let template = parse(
+        let family = fixtures().cjk_name.clone();
+        let template = parse(&format!(
             r#"
 [page]
 margin_top_mm = 30
@@ -904,11 +864,11 @@ footer_mm = 20
 line_pt = 26.5
 
 [fonts]
-xiao_biao_song = "仿宋"
-fang_song = "仿宋"
-hei_ti = "黑体"
-kai_ti = "楷体"
-song_ti = "宋体"
+xiao_biao_song = "{family}"
+fang_song = "{family}"
+hei_ti = "{family}"
+kai_ti = "{family}"
+song_ti = "{family}"
 
 [styles.title]
 size_pt = 20
@@ -928,9 +888,9 @@ size_pt = 13
 odd_align = "center"
 even_align = "right"
 inset_chars = 2
-format = "第 {n} 页"
+format = "第 {{n}} 页"
 "#,
-        )
+        ))
         .unwrap_or_else(|errors| panic!("应能解析：{:?}", messages(&errors)));
 
         let (spec, families) = to_spec(&template, &fonts());
@@ -950,8 +910,8 @@ format = "第 {n} 页"
         assert_eq!(spec.page_number.even_align, Align::Right);
         assert_eq!(spec.page_number.inset_chars, 2.0);
         assert_eq!(spec.page_number.format, "第 {n} 页");
-        assert_eq!(families.fang_song, "仿宋");
-        assert_eq!(families.song_ti, "宋体");
+        assert_eq!(families.fang_song, family);
+        assert_eq!(families.song_ti, family);
         // 白名单之外的字段保持 standard 值。
         assert_eq!(spec.page.width_mm, 210.0);
         assert_eq!(spec.page.header_mm, 15.0);
@@ -975,15 +935,11 @@ format = "第 {n} 页"
 
     #[test]
     fn fonts_fall_back_per_role() {
-        let template = parse(
-            r#"
-[fonts]
-fang_song = "仿宋"
-"#,
-        )
-        .unwrap_or_else(|errors| panic!("应能解析：{:?}", messages(&errors)));
+        let family = fixtures().cjk_name.clone();
+        let template = parse(&format!("[fonts]\nfang_song = \"{family}\"\n"))
+            .unwrap_or_else(|errors| panic!("应能解析：{:?}", messages(&errors)));
         let (spec, families) = to_spec(&template, &fonts());
-        assert_eq!(families.fang_song, "仿宋", "给了的角色用模板的");
+        assert_eq!(families.fang_song, family, "给了的角色用模板的");
         assert_eq!(
             families.hei_ti,
             fonts().families().hei_ti,
@@ -1261,13 +1217,9 @@ fang_song = "这个字体一定不存在XYZ"
         let text = messages(&errors).join("\n");
         assert!(text.contains("没有安装"), "{text}");
 
-        parse(
-            r#"
-[fonts]
-fang_song = "仿宋"
-"#,
-        )
-        .unwrap_or_else(|errors| panic!("本机装了仿宋：{:?}", messages(&errors)));
+        let family = fixtures().cjk_name.clone();
+        parse(&format!("[fonts]\nfang_song = \"{family}\"\n"))
+            .unwrap_or_else(|errors| panic!("本机装了 {family}：{:?}", messages(&errors)));
     }
 
     #[test]
@@ -1350,14 +1302,15 @@ bold = true
         let path = dir.join("往返.toml");
         let _ = std::fs::remove_file(&path);
 
-        let template = parse(
+        let family = fixtures().cjk_name.clone();
+        let template = parse(&format!(
             r#"
 [page]
 margin_top_mm = 30
 line_pt = 26.5
 
 [fonts]
-fang_song = "仿宋"
+fang_song = "{family}"
 
 [styles.body]
 size_pt = 15
@@ -1365,10 +1318,10 @@ align = "justify"
 indent_chars = 3
 
 [page_number]
-format = "第 {n} 页"
+format = "第 {{n}} 页"
 restart_per_section = true
 "#,
-        )
+        ))
         .unwrap_or_else(|errors| panic!("应能解析：{:?}", messages(&errors)));
 
         let (spec, _) = to_spec(&template, &fonts());

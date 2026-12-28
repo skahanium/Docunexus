@@ -278,11 +278,11 @@ fn read_names(font: &FontRef<'_>, id: StringId) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixture;
+    use crate::test_fonts::catalog;
 
     #[test]
     fn missing_file_is_reported_with_its_path() {
-        let path = fixture("这个字体不存在.ttf");
+        let path = crate::fixture("这个字体不存在.ttf");
         let err = LoadedFont::open(&path).unwrap_err();
         assert!(matches!(err, FontError::NotFound { .. }), "{err}");
         assert!(err.to_string().contains("这个字体不存在.ttf"));
@@ -300,15 +300,15 @@ mod tests {
 
     #[test]
     fn family_name_comes_from_the_file() {
-        let font = LoadedFont::open(&fixture("simfang.ttf")).unwrap();
+        let font = &catalog().ttf.font;
         assert!(!font.family_name().is_empty());
     }
 
     #[test]
     fn a_font_file_can_carry_several_family_names() {
-        // 实测 simfang.ttf 的 name ID 1 有 en 与 zh-Hans 两条：FangSong 与 仿宋。
+        // 系统字体里存在 name ID 1 有多条语言记录的文件（如 simfang.ttf 的 FangSong / 仿宋）。
         // 系统注册的是其中一条，所以候选要全留着，由 FontSet::families 去挑。
-        let font = LoadedFont::open(&fixture("simfang.ttf")).unwrap();
+        let font = &catalog().multi_name.font;
         assert!(font.family_names().len() > 1, "{:?}", font.family_names());
         assert!(
             font.family_names()
@@ -321,36 +321,37 @@ mod tests {
 
     #[test]
     fn single_font_file_has_exactly_one_face() {
-        let faces = LoadedFont::faces(&fixture("simfang.ttf")).unwrap();
-        assert_eq!(faces.len(), 1, "simfang.ttf 不是集合文件：{faces:?}");
+        let faces = LoadedFont::faces(&catalog().ttf.path).unwrap();
+        assert_eq!(faces.len(), 1, "应找到一个单 face 字体文件：{faces:?}");
     }
 
     #[test]
     fn collection_file_lists_every_face() {
-        // simsun.ttc 是 TrueType Collection：FontRef::new 吃不下，必须走 from_index。
-        let faces = LoadedFont::faces(&fixture("simsun.ttc")).unwrap();
-        assert!(faces.len() > 1, "simsun.ttc 应有多个 face：{faces:?}");
-        let first = LoadedFont::open_index(&fixture("simsun.ttc"), 0).unwrap();
+        // TrueType Collection：FontRef::new 吃不下，必须走 from_index。
+        let path = &catalog().ttc.path;
+        let faces = LoadedFont::faces(path).unwrap();
+        assert!(faces.len() > 1, "应找到含多个 face 的集合文件：{faces:?}");
+        let first = LoadedFont::open_index(path, 0).unwrap();
         assert_eq!(first.family_name(), faces[0]);
     }
 
     #[test]
     fn face_index_beyond_the_collection_lists_what_exists() {
-        let path = fixture("simsun.ttc");
-        let err = LoadedFont::open_index(&path, 99).unwrap_err();
+        let path = &catalog().ttc.path;
+        let err = LoadedFont::open_index(path, 99).unwrap_err();
         assert!(matches!(err, FontError::NoSuchFace { .. }), "{err}");
         assert!(err.to_string().contains("第 99 个"), "{err}");
     }
 
     #[test]
-    fn ext_b_character_is_missing_from_fang_song_alone() {
-        let font = LoadedFont::open(&fixture("simfang.ttf")).unwrap();
+    fn ext_b_character_is_missing_from_cjk_font_alone() {
+        let font = &catalog().cjk.font;
         assert_eq!(font.missing_chars("𠀀𠀀𠀁"), vec!['𠀀', '𠀁']);
     }
 
     #[test]
     fn common_characters_are_covered() {
-        let font = LoadedFont::open(&fixture("simfang.ttf")).unwrap();
+        let font = &catalog().cjk.font;
         assert!(font.missing_chars("各地区、各部门要认真贯彻执行。").is_empty());
     }
 
@@ -362,28 +363,31 @@ mod tests {
         //
         // 实测（16 磅）：simfang.ttf → units_per_em 256、ascent 13.75、descent −2.25、
         // leading 2.25。**descent 是负值**——skrifa 的约定是"基线到对齐盒底部的距离"，
-        // 盒底在基线之下，所以带负号；ascent 与 |descent| 之和等于 1 em。
-        for name in ["simfang.ttf", "simhei.ttf", "simkai.ttf"] {
-            let m = LoadedFont::open(&fixture(name)).unwrap().metrics(16.0);
+        // 盒底在基线之下，所以带负号。动态挑来的字体 ascender + |descender| 不必刚好
+        // 等于 1 em（例如很多字体大于 1 em），这里只断言字体自身度量的基本不变量。
+        let catalog = catalog();
+        for (label, font) in [
+            ("ttf", &catalog.ttf.font),
+            ("cjk", &catalog.cjk.font),
+            ("ttc", &catalog.ttc.font),
+        ] {
+            let m = font.metrics(16.0);
             let normalised =
                 (m.ascent_pt - 19.403).abs() < 0.01 && (m.descent_pt - 3.175).abs() < 0.01;
-            assert!(!normalised, "{name} 读到了 cpui 那套归一化度量：{m:?}");
-            assert!(m.units_per_em > 0, "{name}：{m:?}");
-            assert!(m.ascent_pt > 0.0, "{name}：{m:?}");
-            assert!(m.descent_pt != 0.0, "{name}：{m:?}");
-            assert!(
-                (m.ascent_pt + m.descent_pt.abs() - 16.0).abs() < 0.01,
-                "{name} 的 ascent 与 |descent| 之和应是 1 em：{m:?}"
-            );
+            assert!(!normalised, "{label} 读到了 cpui 那套归一化度量：{m:?}");
+            assert!(m.units_per_em > 0, "{label}：{m:?}");
+            assert!(m.ascent_pt > 0.0, "{label}：{m:?}");
+            assert!(m.descent_pt < 0.0, "{label}：{m:?}");
+            assert!(m.ascent_pt + m.descent_pt > 0.0, "{label}：{m:?}");
         }
     }
 
     #[test]
     fn advance_width_scales_with_size() {
-        let font = LoadedFont::open(&fixture("simfang.ttf")).unwrap();
-        let at_16 = font.advance_pt('各', 16.0).expect("仿宋应有「各」");
-        let at_32 = font.advance_pt('各', 32.0).expect("仿宋应有「各」");
+        let font = &catalog().cjk.font;
+        let at_16 = font.advance_pt('各', 16.0).expect("CJK 字体应有「各」");
+        let at_32 = font.advance_pt('各', 32.0).expect("CJK 字体应有「各」");
         assert!((at_32 - at_16 * 2.0).abs() < 0.01, "{at_16} → {at_32}");
-        assert!(font.advance_pt('𠀀', 16.0).is_none(), "仿宋没有 𠀀");
+        assert!(font.advance_pt('𠀀', 16.0).is_none(), "CJK 字体没有 𠀀");
     }
 }

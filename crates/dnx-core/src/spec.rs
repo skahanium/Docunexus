@@ -47,6 +47,32 @@ pub enum Align {
     Justify,
 }
 
+/// 行距规则（`w:lineRule`）。
+///
+/// 规则与行距**值**分开：值统一取 [`Spec::line_pt`]，规则按要素给。
+/// `Spec::standard()` 里只有标题用 [`LineRule::AtLeast`]（二号小标宋自然行高 32.9 磅
+/// > 28.8 磅），其余要素用 [`LineRule::Exact`]——依据见公文版式规范 §6。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineRule {
+    /// 单倍行距（由字形决定）。
+    Auto,
+    /// 固定值：行框恰好是给定高度。
+    Exact,
+    /// 最小值：至少给定高度，字形更高则撑开。
+    AtLeast,
+}
+
+impl LineRule {
+    /// `w:lineRule` 的属性值。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LineRule::Auto => "auto",
+            LineRule::Exact => "exact",
+            LineRule::AtLeast => "atLeast",
+        }
+    }
+}
+
 /// 单个公文要素的样式。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ElementStyle {
@@ -60,6 +86,8 @@ pub struct ElementStyle {
     pub align: Align,
     /// 首行缩进，单位是字符数。
     pub first_line_indent_chars: f64,
+    /// 行距规则。行距值不在这里，统一取 [`Spec::line_pt`]。
+    pub line_rule: LineRule,
 }
 
 /// 九个公文要素各一份样式。
@@ -140,6 +168,7 @@ impl Spec {
             bold: false,
             align,
             first_line_indent_chars: indent,
+            line_rule: LineRule::Exact,
         };
         Spec {
             page: PageGeom {
@@ -162,6 +191,7 @@ impl Spec {
                     bold: false,
                     align: Align::Center,
                     first_line_indent_chars: 0.0,
+                    line_rule: LineRule::AtLeast,
                 },
                 body: fang_song(Align::Justify, 2.0),
                 heading1: ElementStyle {
@@ -170,6 +200,7 @@ impl Spec {
                     bold: false,
                     align: Align::Left,
                     first_line_indent_chars: 0.0,
+                    line_rule: LineRule::Exact,
                 },
                 heading2: ElementStyle {
                     font: FontRole::KaiTi,
@@ -177,6 +208,7 @@ impl Spec {
                     bold: false,
                     align: Align::Left,
                     first_line_indent_chars: 0.0,
+                    line_rule: LineRule::Exact,
                 },
                 heading3: ElementStyle {
                     font: FontRole::FangSong,
@@ -184,6 +216,7 @@ impl Spec {
                     bold: true,
                     align: Align::Left,
                     first_line_indent_chars: 0.0,
+                    line_rule: LineRule::Exact,
                 },
                 heading4: fang_song(Align::Left, 0.0),
                 signature: fang_song(Align::Right, 0.0),
@@ -194,6 +227,7 @@ impl Spec {
                     bold: false,
                     align: Align::Right,
                     first_line_indent_chars: 0.0,
+                    line_rule: LineRule::Exact,
                 },
             },
             page_number: PageNumber {
@@ -382,5 +416,28 @@ mod tests {
         let s = spec();
         assert_eq!(s.page_number.odd_align, Align::Right);
         assert_eq!(s.page_number.even_align, Align::Left);
+    }
+
+    #[test]
+    fn only_the_title_uses_at_least_line_rule() {
+        // 公文版式规范 §6：22 磅小标宋（标题、附件节标题）用 atLeast，其余用 exact。
+        // 规则放契约层而不是写死在 dnx-docx，D-21 口径裁决后只改这里。
+        let s = spec();
+        assert_eq!(s.styles.title.line_rule, LineRule::AtLeast);
+        for style in [
+            s.styles.body,
+            s.styles.heading1,
+            s.styles.heading2,
+            s.styles.heading3,
+            s.styles.heading4,
+            s.styles.signature,
+            s.styles.date,
+            s.styles.page_number,
+        ] {
+            assert_eq!(style.line_rule, LineRule::Exact);
+        }
+        assert_eq!(LineRule::AtLeast.as_str(), "atLeast");
+        assert_eq!(LineRule::Exact.as_str(), "exact");
+        assert_eq!(LineRule::Auto.as_str(), "auto");
     }
 }

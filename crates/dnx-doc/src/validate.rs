@@ -507,21 +507,21 @@ fn fixture(name: &str) -> std::path::PathBuf {
 mod tests {
     use super::*;
     use crate::parse::parse;
+    use crate::test_fonts::fixtures;
 
-    /// 角色位复用现有字体（本机没装小标宋），够测校验逻辑。
-    fn config(ext_b: Option<&str>) -> FontConfig {
-        FontConfig {
-            xiao_biao_song: fixture("simfang.ttf"),
-            fang_song: fixture("simfang.ttf"),
-            hei_ti: fixture("simhei.ttf"),
-            kai_ti: fixture("simkai.ttf"),
-            song_ti: fixture("simsun.ttc"),
-            ext_b: ext_b.map(fixture),
-        }
+    /// 默认字体夹具（从系统字体动态挑选，不硬编码中文名与文件名）。
+    fn config(with_ext_b: bool) -> FontConfig {
+        let mut config = fixtures().config.clone();
+        config.ext_b = if with_ext_b {
+            Some(fixtures().ext_b_path.clone())
+        } else {
+            None
+        };
+        config
     }
 
-    fn fonts(ext_b: Option<&str>) -> FontSet {
-        load_fonts(&config(ext_b)).unwrap_or_else(|errors| panic!("字体应能加载：{errors:?}"))
+    fn fonts(with_ext_b: bool) -> FontSet {
+        load_fonts(&config(with_ext_b)).unwrap_or_else(|errors| panic!("字体应能加载：{errors:?}"))
     }
 
     fn meta() -> Meta {
@@ -627,7 +627,7 @@ mod tests {
             &document,
             &meta(),
             &Spec::standard(),
-            Some(&fonts(None)),
+            Some(&fonts(false)),
             Path::new("不存在的目录"),
             STAGE_1,
         );
@@ -643,7 +643,7 @@ mod tests {
             &document,
             &meta(),
             &Spec::standard(),
-            Some(&fonts(Some("simsunb.ttf"))),
+            Some(&fonts(true)),
             Path::new("不存在的目录"),
             STAGE_1,
         );
@@ -658,7 +658,7 @@ mod tests {
             &document("正文\n"),
             &attribute,
             &Spec::standard(),
-            Some(&fonts(None)),
+            Some(&fonts(false)),
             Path::new("不存在的目录"),
             STAGE_1,
         );
@@ -669,10 +669,10 @@ mod tests {
 
     #[test]
     fn the_generated_number_is_checked_for_missing_characters_too() {
-        // 用一个没有汉字的符号字体当二级标题的角色：标题文字与引擎生成的编号
+        // 用一个没有汉字的字体当二级标题的角色：标题文字与引擎生成的编号
         // 「（一）」都缺字，两条诊断都要有。
-        let mut odd = config(None);
-        odd.kai_ti = fixture("wingding.ttf");
+        let mut odd = config(false);
+        odd.kai_ti = fixtures().non_cjk_path.clone();
         let fonts = load_fonts(&odd).unwrap_or_else(|errors| panic!("字体应能加载：{errors:?}"));
         let diagnostics = validate(
             &document("# 甲\n\n## 乙\n"),
@@ -844,7 +844,7 @@ mod tests {
             &document("各地区、各部门要认真贯彻执行。\n"),
             &meta(),
             &Spec::standard(),
-            Some(&fonts(None)),
+            Some(&fonts(false)),
             Path::new("不存在的目录"),
             STAGE_1,
         );
@@ -853,7 +853,7 @@ mod tests {
 
     #[test]
     fn loading_fonts_reports_every_broken_file() {
-        let mut broken = config(None);
+        let mut broken = config(false);
         broken.hei_ti = fixture("缺一.ttf");
         broken.kai_ti = fixture("缺二.ttf");
         let diagnostics = load_fonts(&broken).unwrap_err();
@@ -873,7 +873,7 @@ mod tests {
             &document(&markdown),
             &meta(),
             &Spec::standard(),
-            Some(&fonts(None)),
+            Some(&fonts(false)),
             Path::new("不存在的目录"),
             STAGE_1,
         );
@@ -892,7 +892,7 @@ mod tests {
             &document,
             &meta(),
             &Spec::standard(),
-            Some(&fonts(None)),
+            Some(&fonts(false)),
             &samples,
             STAGE_1,
         );
@@ -904,7 +904,7 @@ mod tests {
             &document,
             &meta(),
             &Spec::standard(),
-            Some(&fonts(None)),
+            Some(&fonts(false)),
             &samples,
             FULL,
         );
@@ -919,7 +919,7 @@ mod tests {
             &document(markdown),
             &meta(),
             &Spec::standard(),
-            Some(&fonts(None)),
+            Some(&fonts(false)),
             Path::new("."),
             STAGE_1,
         );
@@ -934,7 +934,7 @@ mod tests {
             &document("正常正文。"),
             &meta,
             &Spec::standard(),
-            Some(&fonts(None)),
+            Some(&fonts(false)),
             Path::new("."),
             STAGE_1,
         );
@@ -954,7 +954,7 @@ mod tests {
             &document("正常正文。\n"),
             &meta(),
             &spec,
-            Some(&fonts(None)),
+            Some(&fonts(false)),
             Path::new("."),
             STAGE_1,
         );
@@ -969,15 +969,19 @@ mod tests {
 
     #[test]
     fn template_font_override_still_enforces_missing_glyph_check() {
-        // C-20 闭环：模板把正文仿宋换成 Arial（本机已安装但不含汉字），经 with_family_overrides
+        // C-20 闭环：模板把正文仿宋换成不含汉字的已安装字体，经 with_family_overrides
         // 读取系统字体字节后，正文缺字校验必须拦下。
-        let base_fonts = fonts(None);
-        let template = crate::parse_template("[fonts]\nfang_song = \"Arial\"\n", Path::new("t.toml"))
-            .expect("Arial 已安装，模板应合法");
+        let base_fonts = fonts(false);
+        let non_cjk = fixtures().non_cjk_name.clone();
+        let template = crate::parse_template(
+            &format!("[fonts]\nfang_song = \"{non_cjk}\"\n"),
+            Path::new("t.toml"),
+        )
+        .expect("覆盖字体已安装，模板应合法");
         let (spec, families) = crate::to_spec(&template, &base_fonts);
         let effective = base_fonts
             .with_family_overrides(&families)
-            .expect("应能读出 Arial 的系统字形数据");
+            .expect("应能读出覆盖字体的系统字形数据");
         let diagnostics = validate(
             &document("正文汉字。\n"),
             &meta(),

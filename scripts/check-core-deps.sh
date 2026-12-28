@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# 核心层依赖隔离检查（C-02、C-50、C-56）。
+# 核心层依赖隔离检查（C-02、C-50、C-56、C-68）。
 #
-# 三条硬约束：
+# 四条硬约束：
 #   1. 核心 crate 的依赖树里不得出现 cpui / cpui-render（C-50）
 #   2. 核心 crate 的依赖树里不得出现常见网络库 / TLS 库（C-02）
 #   3. dnx-core 必须零外部依赖（契约层是纯数据）
+#   4. [workspace.dependencies] 中的外部依赖必须用 `=` 精确锁版本（C-68）
 #
 # 用法：bash scripts/check-core-deps.sh
 set -euo pipefail
@@ -28,4 +29,59 @@ if [ "$core_lines" -ne 1 ]; then
   exit 1
 fi
 
-echo "OK：核心依赖树无 cpui 与网络库；dnx-core 零依赖"
+# C-68：[workspace.dependencies] 的每个外部依赖都必须写 `=版本`。
+# 内部 crate 用 `path = ...`（无 version）时跳过；写了 version 的才检查。
+manifest="Cargo.toml"
+if [ ! -f "$manifest" ]; then
+  echo "失败：找不到 $manifest，无法检查 C-68 精确版本锁" >&2
+  exit 1
+fi
+
+awk '
+  /^[[:space:]]*\[/ {
+    in_deps = ($0 ~ /^[[:space:]]*\[workspace\.dependencies\][[:space:]]*$/)
+    next
+  }
+  !in_deps || /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+  {
+    line = $0
+    key = line
+    sub(/[[:space:]]*=.*/, "", key)
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
+
+    # 内部 crate：带 path = "..."
+    if (line ~ /path[[:space:]]*=/) { next }
+
+    # 普通字符串写法：name = "=x.y.z"
+    if (line ~ /=[[:space:]]*"[^"]*"/) {
+      match(line, /=[[:space:]]*"[^"]*"/)
+      value = substr(line, RSTART, RLENGTH)
+      sub(/^=[[:space:]]*"/, "", value)
+      sub(/"$/, "", value)
+      if (value !~ /^=/) {
+        printf "失败：%s 的依赖 %s 未精确锁版本（应为 =版本，实际 \"%s\"）（C-68）\n", FILENAME, key, value > "/dev/stderr"
+        bad = 1
+      }
+      next
+    }
+
+    # inline table 写法：name = { version = "=x.y.z", ... }
+    if (line ~ /version[[:space:]]*=/) {
+      match(line, /version[[:space:]]*=[[:space:]]*"[^"]*"/)
+      value = substr(line, RSTART, RLENGTH)
+      sub(/^version[[:space:]]*=[[:space:]]*"/, "", value)
+      sub(/"$/, "", value)
+      if (value !~ /^=/) {
+        printf "失败：%s 的依赖 %s 未精确锁版本（应为 =版本，实际 \"%s\"）（C-68）\n", FILENAME, key, value > "/dev/stderr"
+        bad = 1
+      }
+      next
+    }
+
+    printf "失败：%s 的依赖 %s 无法解析版本，请手工确认（C-68）\n", FILENAME, key > "/dev/stderr"
+    bad = 1
+  }
+  END { exit bad }
+' "$manifest" || exit 1
+
+echo "OK：核心依赖树无 cpui 与网络库；dnx-core 零依赖；workspace 依赖均已精确锁版本"

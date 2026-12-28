@@ -223,11 +223,17 @@ fn encode_face_name(family: &str) -> Result<[u16; LF_FACESIZE as usize], FontErr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_fonts::catalog;
 
     #[test]
     fn system_fonts_are_registered_under_their_display_names() {
-        // Windows 自带的中文字体，注册显示名就是中文名。
-        for family in ["仿宋", "黑体", "宋体"] {
+        // 从注册显示名里动态取已安装名字（不硬编码中文名，非中文 Windows 也能跑通）。
+        let catalog = catalog();
+        for family in [
+            catalog.ttf.registered_name(),
+            catalog.cjk.registered_name(),
+            catalog.ttc.registered_name(),
+        ] {
             assert!(
                 is_installed(family).expect("GDI 枚举应可用"),
                 "本机应已注册 {family}"
@@ -245,18 +251,21 @@ mod tests {
 
     #[test]
     fn comparison_ignores_case_like_windows_does() {
-        // Windows 的字体名大小写不敏感：要 "arial"、系统注册的是 "Arial" 也算已安装。
+        // Windows 的字体名大小写不敏感：同一个已注册名字换个大小写也算已安装。
         // 精确比较会把装着的字体误判成未安装，进而错误地拒绝导出。
-        assert!(is_installed("Arial").expect("GDI 枚举应可用"));
-        assert!(is_installed("arial").expect("GDI 枚举应可用"));
+        let family = catalog().ttf.registered_name();
+        assert!(is_installed(family).expect("GDI 枚举应可用"));
+        assert!(is_installed(&family.to_lowercase()).expect("GDI 枚举应可用"));
+        assert!(is_installed(&family.to_uppercase()).expect("GDI 枚举应可用"));
     }
 
     #[test]
     fn enumeration_lists_the_fonts_it_claims_to() {
         let names = registered_names().expect("GDI 枚举应可用");
+        let family = catalog().cjk.registered_name();
         assert!(
-            names.iter().any(|name| name == "宋体"),
-            "枚举结果里没有宋体（共 {} 条）",
+            names.iter().any(|name| name.eq_ignore_ascii_case(family)),
+            "枚举结果里没有 {family}（共 {} 条）",
             names.len()
         );
     }
@@ -281,7 +290,13 @@ mod tests {
 
     #[test]
     fn installed_font_bytes_parse_for_ttf_and_ttc_faces() {
-        for family in ["仿宋", "宋体", "新宋体", "Arial"] {
+        let catalog = catalog();
+        for family in [
+            catalog.ttf.registered_name(),
+            catalog.ttc.registered_name(),
+            catalog.cjk.registered_name(),
+            catalog.non_cjk.registered_name(),
+        ] {
             let bytes = load_installed_font_bytes(family)
                 .unwrap_or_else(|err| panic!("应能经 GDI 读出 {family} 字节流：{err}"));
             let font =

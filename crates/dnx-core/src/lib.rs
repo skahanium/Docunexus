@@ -22,7 +22,9 @@ pub use diagnostic::{Diagnostic, Level};
 pub use document::{Block, Document, HeadingLevel, Run, Section, SectionKind, Span};
 pub use font::{FontFamilies, FontRole};
 pub use meta::Meta;
-pub use spec::{Align, ElementStyle, ElementStyles, PageGeom, PageNumber, Spec, TwipsMargins};
+pub use spec::{
+    Align, ElementStyle, ElementStyles, LineRule, PageGeom, PageNumber, Spec, TwipsMargins,
+};
 pub use template::{
     Template, TemplateFonts, TemplatePage, TemplatePageNumber, TemplateStyle, TemplateStyles,
 };

@@ -123,6 +123,7 @@ fn check_keys(
             return Err(DocError::WrongType {
                 path: path.to_path_buf(),
                 key: key.clone(),
+                expected: "字符串",
                 found: type_name(value),
             });
         }
@@ -382,6 +383,20 @@ mod tests {
     fn a_plain_doc_id_is_accepted() {
         let meta = merged_meta("", &doc_with("")).unwrap();
         assert_eq!(meta.doc_id, "notice-001");
+    }
+
+    #[test]
+    fn attribute_toml_with_utf8_bom_yields_clean_values() {
+        // 核心管线 §4.2：正文 BOM 报错，但属性 TOML 不受影响——`toml` 会跳过 BOM。
+        // 锁住这条断言：升级 `toml` 后行为一旦变化，这里会红。
+        let project =
+            "\u{FEFF}title = \"项目默认标题\"\nsignature = \"项目署名\"\ndate = \"2026年12月22日\"\n";
+        let doc = "\u{FEFF}doc-id = \"notice-001\"\ntitle = \"文档标题\"\n";
+        let meta = merged_meta(project, doc).unwrap();
+        assert_eq!(meta.doc_id, "notice-001");
+        assert_eq!(meta.title, "文档标题");
+        assert_eq!(meta.signature.as_deref(), Some("项目署名"));
+        assert_eq!(meta.date.as_deref(), Some("2026年12月22日"));
     }
 
     #[test]

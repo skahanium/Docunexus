@@ -14,10 +14,30 @@ use dnx_core::{FontFamilies, FontRole};
 use crate::error::FontError;
 use crate::font::{FontMetrics, LoadedFont};
 
+/// 六个字体槽各自的 face 索引（集合文件 TTC 才需要）。
+///
+/// 每个字段 `None` 明确表示取该文件第 0 个 face；`Some(i)` 用于非 0 face
+/// （如 `simsun.ttc` 的次要 face）。`faces(path)` 能列出集合里有哪些家族名。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FontFaceIndices {
+    /// 小标宋在集合文件里的 face 索引。
+    pub xiao_biao_song: Option<u32>,
+    /// 仿宋在集合文件里的 face 索引。
+    pub fang_song: Option<u32>,
+    /// 黑体在集合文件里的 face 索引。
+    pub hei_ti: Option<u32>,
+    /// 楷体在集合文件里的 face 索引。
+    pub kai_ti: Option<u32>,
+    /// 宋体在集合文件里的 face 索引。
+    pub song_ti: Option<u32>,
+    /// 扩展 B 补充字体在集合文件里的 face 索引。
+    pub ext_b: Option<u32>,
+}
+
 /// 字体配置：五个角色的文件路径 + 可选的扩展 B 补充源（C-18、C-21）。
 ///
 /// 字段全 `pub`、结构体字面量构造——与契约层一致，不给 `new()` / builder / `Default`。
-/// 集合文件（TTC）取第 0 个 face；`faces(path)` 能列出集合里有哪些家族名。
+/// 集合文件（TTC）默认取第 0 个 face；非 0 face 由 [`FontFaceIndices`] 指定。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FontConfig {
     /// 小标宋：公文标题。
@@ -32,6 +52,8 @@ pub struct FontConfig {
     pub song_ti: PathBuf,
     /// CJK 扩展 B 区补充字体；只在缺字判定里参与，不产出 family name。
     pub ext_b: Option<PathBuf>,
+    /// 各字体槽的 face 索引；`Default` 即全为 `None`（都取第 0 个 face）。
+    pub face_indices: FontFaceIndices,
 }
 
 /// 一套可用的公文字体。
@@ -64,20 +86,29 @@ impl FontSet {
     /// 少一个角色就没法判断"这个字有没有字体能出"。
     pub fn load(config: &FontConfig) -> Result<FontSet, Vec<FontError>> {
         let mut errors = Vec::new();
-        let mut open = |path: &Path| match LoadedFont::open(path) {
-            Ok(font) => Some(font),
-            Err(err) => {
-                errors.push(err);
-                None
+        let mut open = |path: &Path, index: Option<u32>| {
+            let result = match index {
+                Some(index) => LoadedFont::open_index(path, index),
+                None => LoadedFont::open(path),
+            };
+            match result {
+                Ok(font) => Some(font),
+                Err(err) => {
+                    errors.push(err);
+                    None
+                }
             }
         };
-        let xiao_biao_song = open(&config.xiao_biao_song);
-        let fang_song = open(&config.fang_song);
-        let hei_ti = open(&config.hei_ti);
-        let kai_ti = open(&config.kai_ti);
-        let song_ti = open(&config.song_ti);
+        let xiao_biao_song = open(
+            &config.xiao_biao_song,
+            config.face_indices.xiao_biao_song,
+        );
+        let fang_song = open(&config.fang_song, config.face_indices.fang_song);
+        let hei_ti = open(&config.hei_ti, config.face_indices.hei_ti);
+        let kai_ti = open(&config.kai_ti, config.face_indices.kai_ti);
+        let song_ti = open(&config.song_ti, config.face_indices.song_ti);
         let ext_b = match config.ext_b.as_deref() {
-            Some(path) => open(path),
+            Some(path) => open(path, config.face_indices.ext_b),
             None => None,
         };
 
@@ -209,46 +240,50 @@ impl FontSet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixture;
+    use crate::test_fonts::catalog;
 
-    /// 测试里不需要真的小标宋（本机没装），角色位复用现有字体即可。
+    /// 测试里不需要真的小标宋（本机不一定装），角色位复用现有字体即可。
     fn set_with(ext_b: Option<LoadedFont>) -> FontSet {
+        let catalog = catalog();
         FontSet {
-            xiao_biao_song: LoadedFont::open(&fixture("simfang.ttf")).unwrap(),
-            fang_song: LoadedFont::open(&fixture("simfang.ttf")).unwrap(),
-            hei_ti: LoadedFont::open(&fixture("simhei.ttf")).unwrap(),
-            kai_ti: LoadedFont::open(&fixture("simkai.ttf")).unwrap(),
-            song_ti: LoadedFont::open(&fixture("simsun.ttc")).unwrap(),
+            xiao_biao_song: catalog.cjk.font.clone(),
+            fang_song: catalog.cjk.font.clone(),
+            hei_ti: catalog.cjk.font.clone(),
+            kai_ti: catalog.cjk.font.clone(),
+            song_ti: catalog.ttc.font.clone(),
             ext_b,
         }
     }
 
     /// 与 [`set_with`] 同样取巧的配置，给 [`FontSet::load`] 用。
-    fn config_with(ext_b: Option<&str>) -> FontConfig {
+    fn config_with(ext_b: Option<&Path>) -> FontConfig {
+        let catalog = catalog();
         FontConfig {
-            xiao_biao_song: fixture("simfang.ttf"),
-            fang_song: fixture("simfang.ttf"),
-            hei_ti: fixture("simhei.ttf"),
-            kai_ti: fixture("simkai.ttf"),
-            song_ti: fixture("simsun.ttc"),
-            ext_b: ext_b.map(fixture),
+            xiao_biao_song: catalog.cjk.path.clone(),
+            fang_song: catalog.cjk.path.clone(),
+            hei_ti: catalog.cjk.path.clone(),
+            kai_ti: catalog.cjk.path.clone(),
+            song_ti: catalog.ttc.path.clone(),
+            ext_b: ext_b.map(Path::to_path_buf),
+            face_indices: FontFaceIndices::default(),
         }
     }
 
     #[test]
     fn loading_a_full_config_yields_a_usable_set() {
-        let set = FontSet::load(&config_with(Some("simsunb.ttf"))).unwrap();
+        let catalog = catalog();
+        let set = FontSet::load(&config_with(Some(&catalog.ext_b.path))).unwrap();
         assert!(set.ext_b.is_some(), "扩展 B 字体应加载进来");
         assert_eq!(
             set.font(FontRole::HeiTi).family_name(),
-            LoadedFont::open(&fixture("simhei.ttf")).unwrap().family_name()
+            catalog.cjk.font.family_name()
         );
     }
 
     #[test]
     fn one_missing_font_fails_the_whole_load_and_names_the_path() {
         let mut config = config_with(None);
-        config.hei_ti = fixture("这个字体不存在.ttf");
+        config.hei_ti = crate::fixture("这个字体不存在.ttf");
         let errors = FontSet::load(&config).unwrap_err();
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(
@@ -261,8 +296,8 @@ mod tests {
     #[test]
     fn every_broken_font_is_reported_not_just_the_first() {
         let mut config = config_with(None);
-        config.hei_ti = fixture("缺一.ttf");
-        config.kai_ti = fixture("缺二.ttf");
+        config.hei_ti = crate::fixture("缺一.ttf");
+        config.kai_ti = crate::fixture("缺二.ttf");
         let errors = FontSet::load(&config).unwrap_err();
         assert_eq!(errors.len(), 2, "{errors:?}");
         let text = errors
@@ -277,7 +312,7 @@ mod tests {
     #[test]
     fn missing_ext_b_font_fails_the_whole_load() {
         // C-19 / C-21：即使五个主角色齐全，配置了损坏/缺失的扩展 B 也不得静默丢掉错误。
-        let config = config_with(Some("不存在的扩展B.ttf"));
+        let config = config_with(Some(Path::new("不存在的扩展B.ttf")));
         let errors = FontSet::load(&config).unwrap_err();
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(
@@ -294,10 +329,10 @@ mod tests {
         let without = set_with(None);
         assert_eq!(without.missing_chars(FontRole::FangSong, text), vec!['𠀀', '𠀁']);
 
-        let with = set_with(Some(LoadedFont::open(&fixture("simsunb.ttf")).unwrap()));
+        let with = set_with(Some(catalog().ext_b.font.clone()));
         assert!(
             with.missing_chars(FontRole::FangSong, text).is_empty(),
-            "加了 simsunb.ttf 之后仍报缺字：{:?}",
+            "加了扩展 B 字体之后仍报缺字：{:?}",
             with.missing_chars(FontRole::FangSong, text)
         );
     }
@@ -305,7 +340,7 @@ mod tests {
     #[test]
     fn ext_b_font_does_not_hide_real_gaps() {
         // 扩展 B 只补它自己覆盖得到的字；它没有的字仍然要报出来。
-        let with = set_with(Some(LoadedFont::open(&fixture("simsunb.ttf")).unwrap()));
+        let with = set_with(Some(catalog().ext_b.font.clone()));
         let missing = with.missing_chars(FontRole::FangSong, "\u{10FFFF}");
         assert_eq!(missing, vec!['\u{10FFFF}']);
     }
@@ -335,14 +370,56 @@ mod tests {
         assert!(base.missing_chars(FontRole::FangSong, "通知").is_empty());
 
         let mut families = base.families();
-        families.fang_song = "Arial".to_string();
+        families.fang_song = catalog().non_cjk.registered_name().to_string();
         let overridden = base.with_family_overrides(&families).unwrap();
-        // Arial 不覆盖中文：证明缺字检查确实走的是模板覆盖后的真实字形表，而非旧的仿宋文件。
+        // 覆盖字体不覆盖中文：证明缺字检查确实走的是模板覆盖后的真实字形表。
         assert_eq!(
             overridden.missing_chars(FontRole::FangSong, "通知"),
             vec!['通', '知']
         );
         // 未覆盖角色保持可用
         assert!(overridden.missing_chars(FontRole::HeiTi, "通知").is_empty());
+    }
+
+    #[test]
+    fn face_index_selects_non_zero_face_in_a_collection() {
+        // D-14：集合文件可以通过 FontFaceIndices 指定非 0 的 face。
+        let catalog = catalog();
+        let face_one = LoadedFont::open_index(&catalog.ttc.path, 1).unwrap();
+        let mut config = config_with(None);
+        config.song_ti = catalog.ttc.path.clone();
+        config.face_indices.song_ti = Some(1);
+        let loaded = FontSet::load(&config).expect("face 1 应可加载");
+        assert_eq!(
+            loaded.font(FontRole::SongTi).family_name(),
+            face_one.family_name()
+        );
+    }
+
+    #[test]
+    fn absent_face_index_still_selects_face_zero() {
+        let catalog = catalog();
+        let config = config_with(None);
+        let loaded = FontSet::load(&config).expect("默认配置应可加载");
+        assert_eq!(
+            loaded.font(FontRole::SongTi).family_name(),
+            catalog.ttc.font.family_name()
+        );
+    }
+
+    #[test]
+    fn out_of_range_face_index_is_reported() {
+        let catalog = catalog();
+        let mut config = config_with(None);
+        config.song_ti = catalog.ttc.path.clone();
+        config.face_indices.song_ti = Some(99);
+        let errors = FontSet::load(&config).unwrap_err();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            matches!(&errors[0], FontError::NoSuchFace { index, .. } if *index == 99),
+            "{}",
+            errors[0]
+        );
+        assert!(errors[0].to_string().contains("第 99 个"), "{}", errors[0]);
     }
 }

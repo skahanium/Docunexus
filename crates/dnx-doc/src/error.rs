@@ -1,4 +1,4 @@
-//! `dnx-doc` 的错误类型：属性读不出来、TOML 不合法、键不在白名单、正文里有不支持的构造。
+//! `dnx-doc` 的错误类型：属性或字体配置读不出来、TOML 不合法、键不在白名单、正文里有不支持的构造。
 //!
 //! 手写 `enum` + `Display`，不引 thiserror / anyhow——与 `dnx-font::FontError` 一致。
 //! 每个变体带足上下文（哪个文件、哪个键、正文哪一段字节），错误消息直接给用户看。
@@ -8,24 +8,28 @@ use std::path::PathBuf;
 
 use dnx_core::Span;
 
-/// 属性或正文解析失败的原因。
+/// 属性、字体配置或正文解析失败的原因。
+///
+/// 前六个变体（`Unreadable` / `Toml` / `UnknownKey` / `WrongType` / `Missing` / `Blank`）
+/// 是**通用配置层**错误，属性与字体配置共用，消息里只说"文件"——是哪一份由路径与
+/// `allowed` 键表说明；`doc-id` 的两个变体只属于属性。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DocError {
-    /// 属性文件读不出来（不存在、无权限、不是 UTF-8）。
+    /// 配置文件读不出来（不存在、无权限、不是 UTF-8）。
     Unreadable {
         /// 出错的文件。
         path: PathBuf,
         /// 底层 IO 错误的消息。
         reason: String,
     },
-    /// 属性文件不是合法的 TOML。
+    /// 配置文件不是合法的 TOML。
     Toml {
         /// 出错的文件。
         path: PathBuf,
         /// TOML 解析器给的消息。
         reason: String,
     },
-    /// 属性文件里有白名单之外的键。
+    /// 配置文件里有白名单之外的键。
     UnknownKey {
         /// 出错的文件。
         path: PathBuf,
@@ -34,18 +38,20 @@ pub enum DocError {
         /// 这个文件允许的键。
         allowed: &'static [&'static str],
     },
-    /// 属性的值不是字符串。
+    /// 配置项的值类型不对（属性与字体路径要字符串，face 索引要非负整数）。
     WrongType {
         /// 出错的文件。
         path: PathBuf,
         /// 出错的键。
         key: String,
+        /// 期望的类型（中文，如"字符串"）。
+        expected: &'static str,
         /// 实际类型（中文；`toml::Value::type_str()` 给的是英文，这里已经映射过）。
         found: &'static str,
     },
-    /// 必填字段缺失（两个属性文件都没有这个键）。
+    /// 必填字段缺失（属性：两个文件都没有这个键；字体配置：五个角色缺一）。
     Missing {
-        /// 文档级属性文件——必填字段以它为准。
+        /// 必填字段以它为准的文件。
         path: PathBuf,
         /// 缺失的键。
         key: String,
@@ -107,27 +113,32 @@ impl fmt::Display for DocError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DocError::Unreadable { path, reason } => {
-                write!(f, "读不出属性文件 {}：{reason}", path.display())
+                write!(f, "读不出文件 {}：{reason}", path.display())
             }
             DocError::Toml { path, reason } => {
-                write!(f, "属性文件 {} 不是合法的 TOML：{reason}", path.display())
+                write!(f, "文件 {} 不是合法的 TOML：{reason}", path.display())
             }
             DocError::UnknownKey { path, key, allowed } => write!(
                 f,
-                "属性文件 {} 里有不认识的键 `{key}`；允许的键：{}",
+                "文件 {} 里有不认识的键 `{key}`；允许的键：{}",
                 path.display(),
                 allowed.join("、")
             ),
-            DocError::WrongType { path, key, found } => write!(
+            DocError::WrongType {
+                path,
+                key,
+                expected,
+                found,
+            } => write!(
                 f,
-                "属性文件 {} 的 `{key}` 必须是字符串，实际是{found}",
+                "文件 {} 的 `{key}` 必须是{expected}，实际是{found}",
                 path.display()
             ),
             DocError::Missing { path, key } => {
-                write!(f, "属性文件 {} 缺必填字段 `{key}`", path.display())
+                write!(f, "文件 {} 缺必填字段 `{key}`", path.display())
             }
             DocError::Blank { path, key } => {
-                write!(f, "属性文件 {} 的必填字段 `{key}` 是空串", path.display())
+                write!(f, "文件 {} 的必填字段 `{key}` 是空串", path.display())
             }
             DocError::DocIdInProject { path } => write!(
                 f,
