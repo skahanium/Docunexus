@@ -779,10 +779,14 @@ mod tests {
     use std::path::Path;
 
     /// 仓库里的样例正文（解析 / 校验用的完整版：含表格、图片、列表、附件节）。
+    ///
+    /// 统一成 LF：仓库开了 `core.autocrlf=true`，Windows 上全新检出会把 `.md` 转成 CRLF，
+    /// 而下面的跨度断言写的是 `\n`；不归一化的话，干净克隆里这条测试会红。
     fn sample() -> String {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/notice-full.md");
         std::fs::read_to_string(&path)
             .unwrap_or_else(|err| panic!("读不到样例 {}：{err}", path.display()))
+            .replace("\r\n", "\n")
     }
 
     fn parse_ok(markdown: &str) -> Document {
