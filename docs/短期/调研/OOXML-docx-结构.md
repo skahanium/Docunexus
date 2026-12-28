@@ -3,7 +3,7 @@
 > 类型：短期
 > 状态：生效
 > 创建：2026-12-21
-> 最后更新：2026-12-24
+> 最后更新：2026-12-25
 > **服务阶段**：docx 后端实现（**未结束**）
 > 关联：[ADR-0005](../../长期/ADR/0005-docx走语义路径由Word排版.md)、[ADR-0007](../../长期/ADR/0007-docx手写OOXML与最小ZIPwriter.md)、[公文版式规范.md](../../长期/公文版式规范.md)
 
@@ -12,7 +12,7 @@
 **服务阶段未结束，结束后本文档即删除。** 阶段关闭的条件：
 
 - `dnx-docx` 实现完成，生成的 docx 用 Word 打开验证通过
-- ~~S1.1 探针通过：Word 可正常打开、每页 22 行、22 磅标题是否被裁切有结论~~ **已满足（2026-12-21）**；**真实字体复测已完成（2026-12-24）**：22 磅标题在 `exact` 下会裁切，标题段改 `atLeast`（见 §5 与 [阶段 1 S1.1 探针报告](../验证/阶段1-S1.1-探针报告.md) §9）
+- ~~S1.1 探针通过：Word 可正常打开、每页 22 行、22 磅标题是否被裁切有结论~~ **已满足（2026-12-21）**；**真实字体复测已完成（2026-12-24）**：22 磅标题在 `exact` 下会裁切，标题段改 `atLeast`（见 §5 与 [阶段 1 S1.1 探针报告](../验证/阶段1-S1.1-探针报告.md) §9）。**2026-12-25 目视复核：未观察到字形裁切**（墨迹 19.9–20.7 磅 < 28.8 磅行框），"会裁切"是行高推断、缺字形证据；`atLeast` 现行决策未改动，处置待裁决（探针报告 §9.5、[技术债务.md](../../长期/技术债务.md) D-21）
 
 > 2026-12-21 提示：版头（红头、发文字号、密级、紧急程度）、主送、抄送、印发机关与印发日期、版记**不再生成**（[ADR-0014](../../长期/ADR/0014-只做正文版式不做版头版记.md)）。本文档中这些要素的 OOXML 写法（尤其 §11 版记）保留备查，实现时不要照做。
 >
@@ -123,6 +123,8 @@
 
 `w:lineRule="exact"` 意味着行框恰好 576 twips，与字形高度无关——16 磅仿宋（320 twips em）仍放得下；**22 磅标题必须用 `atLeast`**：2026-12-24 真实字体实测，方正小标宋简体 22 磅的自然行高是 32.9 磅（`atLeast` 下段间步进 32.9 / 32.55 磅），超过 576 twips = 28.8 磅，`exact` 会裁切（S1.1 用回退字体测出的"不裁切"不成立）。含 22 磅标题的页因此是标题 + 21 行正文。
 
+> **2026-12-25 目视复核（口径冲突，处置待裁决）**：Word 16.0 只读打开 `v5`（`exact 576`）/ `v6`（`atLeast 576`）做整窗像素测量，**未观察到字形裁切**——两者字形墨迹高度逐行相同（19.9–20.7 磅），远小于 28.8 磅行框；自然行高 32.9 磅 > 28.8 磅只说明**行距被压紧**。上段"`exact` 会裁切"是**行高推断、缺字形证据**。数据见 [阶段 1 S1.1 探针报告](../验证/阶段1-S1.1-探针报告.md) §9.5 与 [技术债务.md](../../长期/技术债务.md) D-21。**`atLeast` 现行决策未改动**。
+
 ### 5.1 `docDefaults` 必须写 `pPrDefault`（实测陷阱）
 
 `w:docDefaults` 的内容模型是 `w:rPrDefault` → `w:pPrDefault`（顺序固定）。只写 `rPrDefault` 时，**Word 套用内置 Normal 默认**：段后 8 磅（`w:after="160"`）、行距 1.08（`w:line="259" w:lineRule="auto"`）。
@@ -165,6 +167,16 @@ ISO 原文："if the val attribute is set to true, then each section shall use a
 </w:settings>
 ```
 
+**`w:compat` 与 `compatibilityMode`**：`w:compat`（第 81 位，排在 `w:evenAndOddHeaders` 之后）里放 `w:compatSetting`，三个属性 `w:name` / `w:uri` / `w:val`：
+
+```xml
+<w:compat>
+  <w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/>
+</w:compat>
+```
+
+`compatibilityMode` 的 `w:val` 对应 Word 版本（15 = Word 2013 起）。**整个 `w:compat` 缺省时 Word 按旧版兼容行为排版，并在标题栏显示"兼容性模式"**——2026-12-25 实测：只写 `w:evenAndOddHeaders` 的样张在 Word 16.0 打开，标题栏是"s18-sample - 只读 - 兼容性模式"。`w:compat` 里只放 `compatSetting` 时没有子元素顺序风险（`compatSetting*` 是它的最后一组子元素）。
+
 ### 6.2 `w:footerReference`
 
 `w:type` ∈ `default`（奇数页）、`even`、`first`。
@@ -193,6 +205,14 @@ ISO：开启 `evenAndOddHeaders` 后，`type="default"` 用于"all subsequent **
 - **重新编页**：`<w:pgNumType w:fmt="decimal" w:start="1"/>`
 
 **未核实**：`w:start` 的 SDK 属性页没有 ISO 备注，无法引用 ECMA 关于"省略即继续"的原句；这是 Word 文档化的行为。
+
+**S1.11 实测（2026-12-25，Word 16.0）**：两种编页都按预期生效——
+
+- **省略 `w:pgNumType`（连续编页）**：5 页样张页脚依次是 `— 1 —`（居右）、`— 2 —`（居左）、`— 3 —`（居右）、`— 4 —`（居左）、`— 5 —`（居右）；附件节从新页开始但页码连续。
+- **每节写 `<w:pgNumType w:start="1"/>`（重编页）**：Word 报告两节都是 `RestartNumberingAtSection = True`、`StartingNumber = 1`；附件节首页的页脚显示 `— 1 —`（居右），正文节页码不受影响。
+- **奇偶页脚按节内页序**：`w:evenAndOddHeaders` 开启后，附件节重编后的第 1 页用奇数页页脚（居右）——与 ISO 那句"counting each page in the section starting from one, regardless of the page numbering settings"一致。
+
+证据：`out/s111/multipage-restart.docx` 与 `out/s111/restart-p5-full.png`（截图同时可见前三页页脚、落款页与附件页）。
 
 ### 6.4 页脚几何
 
@@ -461,7 +481,7 @@ rtlGutter, docGrid, printerSettings, sectPrChange
 | 1 | **GB/T 9704-2012 条文**。标准确认存在且现行（国标全文公开系统可查到），但全文在 JS 渲染的查看器后面，搜索引擎与百科全部被挡。**本文所有国标数值（页边距、156×225、28×22、3 号=16 磅、28.9 磅、4 号半角宋体页码、7 毫米偏移、单页码居右双页码居左、版记内容）来自委托方提供的说明与通行实践，不是抓取到的权威来源** |
 | 2 | ~~**Word 自己的 twip 取整**~~ **已解决**（S1.1）：对照件用下 1985 / 左 1588（向上取整），我们用 1984 / 1587（四舍五入），差 1 twip，未采纳；`linePitch` 已因 ADR-0016 不再使用 |
 | 3 | **`w:header` / `w:footer` 的度量语义**——**已解决**（S1.1）：写入 850 / 1361 后 Word 回读 `HeaderDistance` / `FooterDistance` 正好是 42.5 / 68.05 磅；页脚文字底边在距页底 `w:footer` 处，行高约 6.4 毫米（见 §6.4）。7 毫米页码位置不再是推算：实测页脚距 24 毫米时页码行顶在版心下边缘之下 4.6 毫米 |
-| 4 | **`w:pgNumType w:start` 的延续语义**——SDK 页面没有 ISO 备注；"省略即继续"是 Word 文档化的行为，不是引用的条文 |
+| 4 | **`w:pgNumType w:start` 的延续语义**——SDK 页面没有 ISO 备注；"省略即继续"是 Word 文档化的行为，不是引用的条文。**已实测**（S1.11，2026-12-25）：省略时页码连续、每节写 `w:start="1"` 时附件节从 1 重编且奇偶页脚按节内页序，见 §6.3 |
 | 5 | ~~**`w:leftChars` / `w:rightChars` / `w:firstLineChars` 的单位**~~ **已解决**（S1.1）：`w:rightChars="100"` 在 Word 里报告为 16 磅 = **文档默认字号（16 磅）的一个字宽**，不是 run 字号（页脚 run 为 14 磅）。1/100 字符的单位确认 |
 | 6 | ~~**`linePitch=579` + `charSpace=-848` 是否真让 Word 显示每页 22 行、每行 28 字**~~ **不再适用**（ADR-0016：字符网格不写） |
 | 7 | ~~**负 `charSpace` 的接受度**~~ **不再适用**（ADR-0016：字符网格不写） |
