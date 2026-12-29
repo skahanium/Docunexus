@@ -94,8 +94,8 @@ fn hex_value(byte: u8) -> Option<u8> {
 
 /// 校验 `doc-id` 能不能安全地当文件名用（[版本管理设计 §3]）。
 ///
-/// 前四条与 `dnx-doc` 加载属性时的检查一致；后两条是版本库额外要求的，因为 `doc-id`
-/// 还直接充当 `.dnx/refs/docs/<doc-id>` 这类路径里的文件名。
+/// 六条规则与 `dnx-doc` 加载属性时的检查一致（两处各自实现、互不依赖，靠约定保持同口径）。
+/// `doc-id` 除了当公文目录名，还直接充当 `.dnx/refs/docs/<doc-id>` 这类路径里的文件名。
 pub fn validate_doc_id(doc_id: &str) -> Result<(), VcsError> {
     let invalid = |reason: &'static str| VcsError::InvalidName {
         kind: "doc-id",

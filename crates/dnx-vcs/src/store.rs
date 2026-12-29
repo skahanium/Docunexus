@@ -167,6 +167,16 @@ impl Repository {
         self.dnx_dir().join("refs").join("docs").join(doc_id)
     }
 
+    /// 某份公文的标签目录：`.dnx/tags/docs/<doc-id>/`。调用方负责先校验 `doc_id`。
+    pub(crate) fn tags_dir(&self, doc_id: &str) -> PathBuf {
+        self.dnx_dir().join("tags").join("docs").join(doc_id)
+    }
+
+    /// 某个标签文件的路径。调用方负责先校验 `doc_id` 与 `name`。
+    pub(crate) fn tag_path(&self, doc_id: &str, name: &str) -> PathBuf {
+        self.tags_dir(doc_id).join(name)
+    }
+
     /// 这份公文默认的工作区目录：`<项目根>/docs/<doc-id>/`。公文目录被移动或改名时，
     /// 调用方应改为自己传入实际目录。
     pub fn doc_dir(&self, doc_id: &str) -> Result<PathBuf, VcsError> {
@@ -262,7 +272,7 @@ fn write_then_rename(temporary: &Path, target: &Path, bytes: &[u8]) -> io::Resul
 /// 原子地把 `bytes` 写成工作区里的 `path`（回滚、检出历史版本时写回公文目录用）。
 ///
 /// 做法与 `dnx-doc::atomic::write_atomically` 相同：在**目标文件的同目录**写临时文件
-/// `.<文件名>.<pid>.<seq>.tmp` → 写入 → `fsync` → `rename`，任一步失败都删除临时文件。
+/// `.<文件名>.<pid>-<seq>.tmp` → 写入 → `fsync` → `rename`，任一步失败都删除临时文件。
 /// 临时文件不放在 `.dnx/tmp/`：公文目录与 `.dnx/` 可能不在同一个卷上，跨卷改名不是原子的。
 ///
 /// 目标目录必须已经存在——这里不替调用方建目录，免得路径写错时悄悄建出一串目录。
@@ -486,6 +496,17 @@ mod tests {
                 actual: ObjectId::hash(&bytes),
             }
         );
+
+        // 再写一次同样的内容也不会把它"修好"：对象文件已存在就不再覆盖（C-60，不自动修复）。
+        repository
+            .write_blob("原始内容".as_bytes())
+            .expect("写入本身不报错");
+        assert_eq!(
+            fs::read(&path).expect("对象文件应存在"),
+            bytes,
+            "被篡改的字节原样保留，由 fsck 报告、由调用方决定怎么处理"
+        );
+        assert!(repository.read_blob(id).is_err());
     }
 
     #[test]

@@ -17,8 +17,10 @@
 //!
 //! - [`ObjectId`]：对象 ID（BLAKE3），以及 `doc-id`、资源路径的入口校验
 //! - [`Repository`]：对象库的读写；提交（[`Repository::commit`]）、改动检测
-//!   （[`Repository::has_changes`]）、线性历史（[`Repository::log`]）与属性恢复
-//!   （[`Repository::recover_meta`]）
+//!   （[`Repository::has_changes`]）、线性历史（[`Repository::log`]）、属性恢复
+//!   （[`Repository::recover_meta`]）、差异对比（[`Repository::diff`]）与标签
+//!   （[`Repository::create_tag`] / [`Repository::list_tags`] / [`Repository::delete_tag`]）
+//! - [`CommitDiff`]：两次提交之间的正文、属性与资源变化
 //! - [`Commit`]：提交对象的编码与解析；[`CommitRecord`] 是落在版本库里的一次提交
 //! - [`WriteLock`]：单写者写锁
 
@@ -27,6 +29,7 @@
 
 pub mod commit;
 pub mod commit_op;
+pub mod diff;
 pub mod error;
 pub mod history;
 pub mod id;
@@ -34,14 +37,17 @@ pub mod lock;
 pub mod refs;
 pub mod snapshot;
 pub mod store;
+pub mod tag;
 
 pub use commit::{AssetEntry, COMMIT_VERSION, Commit};
 pub use commit_op::CommitRecord;
+pub use diff::{AssetChange, CommitDiff, LineChange, MetaField, MetaFieldChange, MetaValue};
 pub use error::{ObjectKind, VcsError};
 pub use id::{ASSET_DIR_PREFIX, ObjectId, validate_asset_rel_path, validate_doc_id};
 pub use lock::{LockInfo, WriteLock};
 pub use snapshot::{BODY_FILE, META_FILE};
 pub use store::{Repository, write_file_atomically};
+pub use tag::{TagInfo, validate_tag_name};
 
 /// 测试共用的临时目录。
 #[cfg(test)]

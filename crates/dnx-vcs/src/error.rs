@@ -96,9 +96,9 @@ pub enum VcsError {
         /// 持有锁的起始时间（Unix 秒）。
         timestamp: Option<u64>,
     },
-    /// `doc-id` 或资源相对路径不合法。
+    /// `doc-id`、标签名或资源相对路径不合法。
     InvalidName {
-        /// 哪一种名字（`"doc-id"` 或 `"资源路径"`）。
+        /// 哪一种名字（`"doc-id"`、`"标签名"` 或 `"资源路径"`）。
         kind: &'static str,
         /// 不合法的值。
         value: String,
@@ -117,6 +117,35 @@ pub enum VcsError {
     NothingToCommit {
         /// 没有改动的公文。
         doc_id: String,
+    },
+    /// 标签已经存在。同名标签不会被悄悄改成指向别的提交。
+    TagAlreadyExists {
+        /// 标签所属的公文。
+        doc_id: String,
+        /// 已存在的标签名。
+        name: String,
+    },
+    /// 要操作的标签不存在。
+    TagNotFound {
+        /// 标签所属的公文。
+        doc_id: String,
+        /// 找不到的标签名。
+        name: String,
+    },
+    /// 要打标签的提交不属于这份公文的历史（包括这份公文还没有任何提交）。
+    ForeignCommit {
+        /// 被打标签的公文。
+        doc_id: String,
+        /// 不属于它的提交。
+        commit_id: ObjectId,
+    },
+    /// 应当是 UTF-8 文本的对象不是合法的 UTF-8（做差异对比时发现）。
+    /// 不会用替换字符硬算出一个看似正常的差异。
+    NotUtf8 {
+        /// 不是 UTF-8 的对象。
+        id: ObjectId,
+        /// 它是什么（"正文"或"属性"）。
+        what: &'static str,
     },
 }
 
@@ -180,6 +209,20 @@ impl fmt::Display for VcsError {
             }
             VcsError::NothingToCommit { doc_id } => {
                 write!(f, "公文 {doc_id} 没有需要提交的改动")
+            }
+            VcsError::TagAlreadyExists { doc_id, name } => write!(
+                f,
+                "公文 {doc_id} 已有名为「{name}」的标签；要改它的指向，请先删除再重新创建"
+            ),
+            VcsError::TagNotFound { doc_id, name } => {
+                write!(f, "公文 {doc_id} 没有名为「{name}」的标签")
+            }
+            VcsError::ForeignCommit { doc_id, commit_id } => write!(
+                f,
+                "提交 {commit_id} 不在公文 {doc_id} 的历史里，不能给它打标签"
+            ),
+            VcsError::NotUtf8 { id, what } => {
+                write!(f, "{what}对象 {id} 不是合法的 UTF-8，无法做差异对比")
             }
         }
     }
