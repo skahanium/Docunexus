@@ -18,6 +18,7 @@ dnx-font = { path = "crates/dnx-font" }
 dnx-doc = { path = "crates/dnx-doc" }
 dnx-docx = { path = "crates/dnx-docx" }
 dnx-vcs = { path = "crates/dnx-vcs" }
+dnx-app = { path = "crates/dnx-app" }
 
 # 第三方依赖：全部精确锁版本（C-68）。依据见 docs/短期/施工/阶段1-版式可验证.md S1.0-B。
 # skrifa 0.49+ 删除了 FontRef，API 整体换新；0.48.0 是最后一个签名已核对的版本。
@@ -31,6 +32,11 @@ miniz_oxide = "=0.9.1"
 # feature 收窄到 Gdi 一个模块；它经 Win32_Graphics → Win32 → Win32_Foundation 传递依赖，
 # 不会把整个 windows crate 的表面都编进来。代价是 dnx-font 要放开 unsafe，见 ADR-0012。
 windows = { version = "=0.62.2", features = ["Win32_Graphics_Gdi"] }
+
+# dnx-app 用：界面框架，CPU 软件渲染、纯 Rust、无 C 工具链、无网络库（ADR-0010、C-42）。
+# 精确锁死 =0.4.2，不追 0.4.3（C-56）；升级前须按界面与交互规范 §8 跑探针与冒烟清单。
+cpui = "=0.4.2"
+cpui-render = "=0.4.2"
 
 # dnx-vcs 用。对象 ID 是 BLAKE3（C-60）。默认特性下 x86_64 会编译手写汇编（需要 C 编译器，
 # 没有时才回落纯 Rust 并告警）；开 pure 强制走纯 Rust 实现，任何机器上构建结果一致，
