@@ -107,6 +107,20 @@ pub enum DocError {
         /// 开启这个附件节的分节符。
         span: Span,
     },
+    /// 写文件失败（保存属性、留底、导出或恢复备份）。
+    WriteFailed {
+        /// 没能写出的文件。
+        path: PathBuf,
+        /// 底层 IO 错误的消息。
+        reason: String,
+    },
+    /// 属性备份文件有问题：版本号不对、键不在白名单、类型不对、`doc-id` 不合法或对不上。
+    Backup {
+        /// 备份文件。
+        path: PathBuf,
+        /// 哪里有问题。
+        reason: String,
+    },
 }
 
 impl fmt::Display for DocError {
@@ -168,7 +182,10 @@ impl fmt::Display for DocError {
                 "正文第 {}–{} 字节处的表格行有 {cells} 个单元格，表头只有 {columns} 列：补齐表头，或删掉多余的单元格（多出来的会被解析器悄悄丢掉）",
                 span.start, span.end
             ),
-            DocError::EmptySection { span: Some(span), index } => write!(
+            DocError::EmptySection {
+                span: Some(span),
+                index,
+            } => write!(
                 f,
                 "第 {} 节是空的：正文第 {}–{} 字节处的分节符之前没有内容",
                 index + 1,
@@ -183,6 +200,12 @@ impl fmt::Display for DocError {
                 "附件节没有 `#` 标题（分节符在正文第 {}–{} 字节）：附件必须有标题才能编号成“附件N”（C-25）",
                 span.start, span.end
             ),
+            DocError::WriteFailed { path, reason } => {
+                write!(f, "写不出文件 {}：{reason}", path.display())
+            }
+            DocError::Backup { path, reason } => {
+                write!(f, "备份文件 {} 有问题：{reason}", path.display())
+            }
         }
     }
 }

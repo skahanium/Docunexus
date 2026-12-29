@@ -21,7 +21,8 @@
 //!   （[`Repository::recover_meta`]）、差异对比（[`Repository::diff`]）、标签
 //!   （[`Repository::create_tag`] / [`Repository::list_tags`] / [`Repository::delete_tag`]）、
 //!   回滚（[`Repository::checkout`]）、检出历史版本（[`Repository::export_version`]）、
-//!   垃圾回收（[`Repository::gc`]）与彻底清除历史（[`Repository::purge`]）
+//!   垃圾回收（[`Repository::gc`]）、彻底清除历史（[`Repository::purge`]）与完整性校验
+//!   （[`Repository::fsck`]）
 //! - [`CommitDiff`]：两次提交之间的正文、属性与资源变化
 //! - [`Commit`]：提交对象的编码与解析；[`CommitRecord`] 是落在版本库里的一次提交
 //! - [`WriteLock`]：单写者写锁
@@ -34,6 +35,7 @@ pub mod commit;
 pub mod commit_op;
 pub mod diff;
 pub mod error;
+pub mod fsck;
 pub mod gc;
 pub mod history;
 pub mod id;
@@ -48,6 +50,7 @@ pub use commit::{AssetEntry, COMMIT_VERSION, Commit};
 pub use commit_op::CommitRecord;
 pub use diff::{AssetChange, CommitDiff, LineChange, MetaField, MetaFieldChange, MetaValue};
 pub use error::{ObjectKind, VcsError};
+pub use fsck::{FsckIssue, FsckReport};
 pub use gc::{GcReport, PurgeOptions, PurgeReport};
 pub use id::{ASSET_DIR_PREFIX, ObjectId, validate_asset_rel_path, validate_doc_id};
 pub use lock::{LockInfo, WriteLock};

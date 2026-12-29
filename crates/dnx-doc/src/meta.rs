@@ -15,9 +15,9 @@ use toml::{Table, Value};
 use crate::error::DocError;
 
 /// 项目级 `project.toml` 允许的键。`name` 是项目名，不进 `Meta`——契约没有这个字段。
-const PROJECT_KEYS: &[&str] = &["name", "title", "signature", "date"];
+pub(crate) const PROJECT_KEYS: &[&str] = &["name", "title", "signature", "date"];
 /// 文档级 `属性.toml` 允许的键。
-const DOC_KEYS: &[&str] = &["doc-id", "title", "signature", "date"];
+pub(crate) const DOC_KEYS: &[&str] = &["doc-id", "title", "signature", "date"];
 
 /// 读项目级与文档级属性 TOML，合并成 [`Meta`]。
 ///
@@ -95,7 +95,7 @@ fn read(path: &Path) -> Result<String, DocError> {
     })
 }
 
-fn parse_table(path: &Path, text: &str) -> Result<Table, DocError> {
+pub(crate) fn parse_table(path: &Path, text: &str) -> Result<Table, DocError> {
     text.parse::<Table>().map_err(|err| DocError::Toml {
         path: path.to_path_buf(),
         reason: err.to_string(),
@@ -106,7 +106,7 @@ fn parse_table(path: &Path, text: &str) -> Result<Table, DocError> {
 ///
 /// 键按字典序遍历（`toml::Map` 默认是 `BTreeMap`），所以多个问题同时存在时报的
 /// 是确定的那一个，不会因为哈希顺序飘。
-fn check_keys(
+pub(crate) fn check_keys(
     path: &Path,
     table: &Table,
     allowed: &'static [&'static str],
@@ -132,7 +132,7 @@ fn check_keys(
 }
 
 /// 必填字段：缺失与空串分开报错，消息里能看出是哪一种。
-fn required(path: &Path, table: &Table, key: &str) -> Result<String, DocError> {
+pub(crate) fn required(path: &Path, table: &Table, key: &str) -> Result<String, DocError> {
     match table.get(key).and_then(Value::as_str) {
         None => Err(DocError::Missing {
             path: path.to_path_buf(),
@@ -174,7 +174,7 @@ fn optional(text: Option<&str>) -> Option<String> {
 /// （版本管理设计 §3）。规则共六条，与 `dnx-vcs::validate_doc_id` 是同一口径——两处不能各写
 /// 一套，否则会出现"加载属性时放行、提交时却被拒绝"；改动其中任何一处，另一处必须同步。
 /// 长度上限与 Windows 保留名仍不查（技术债务 D-06）。
-fn doc_id_problem(doc_id: &str) -> Option<&'static str> {
+pub(crate) fn doc_id_problem(doc_id: &str) -> Option<&'static str> {
     if doc_id.contains('/') || doc_id.contains('\\') {
         return Some("含路径分隔符");
     }
