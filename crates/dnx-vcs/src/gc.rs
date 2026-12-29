@@ -99,6 +99,8 @@ impl Repository {
 
         // 先验其余公文的健康，再动手。
         let remaining = self.reachable(|other| other != doc_id)?;
+        // 对象库里混入了不是对象的文件也在动手之前发现：此时 ref、标签、对象都还没删。
+        let doomed = self.plan_sweep(&remaining)?;
         let mut target_blobs = HashSet::new();
         self.collect_blobs_best_effort(doc_id, &mut target_blobs);
 
@@ -121,7 +123,13 @@ impl Repository {
             Err(err) => return Err(VcsError::io(&tags_dir, "删除标签目录", err)),
         };
 
-        let gc = self.sweep(&remaining)?;
+        let (removed_commits, removed_blobs, freed_bytes) = self.apply_sweep(&doomed)?;
+        let gc = GcReport {
+            removed_commits,
+            removed_blobs,
+            removed_tmp_files: self.clean_tmp()?,
+            freed_bytes,
+        };
         let mut retained_shared_blobs: Vec<ObjectId> = target_blobs
             .intersection(&remaining.blobs)
             .copied()
@@ -246,14 +254,23 @@ impl Repository {
     /// 删除不在 `reachable` 里的对象，清空 `tmp/`。对象库里混入了不是对象的文件时中止，
     /// 一个对象都不删。只能在持有写锁时调用。
     fn sweep(&self, reachable: &Reachable) -> Result<GcReport, VcsError> {
-        let mut report = GcReport {
-            removed_commits: 0,
-            removed_blobs: 0,
-            removed_tmp_files: 0,
-            freed_bytes: 0,
-        };
-        // 先把要删的文件全部找出来，再动手：任何一个不认识的文件都在删除之前暴露出来。
-        let mut doomed: Vec<(ObjectKind, PathBuf, u64)> = Vec::new();
+        let doomed = self.plan_sweep(reachable)?;
+        let (removed_commits, removed_blobs, freed_bytes) = self.apply_sweep(&doomed)?;
+        Ok(GcReport {
+            removed_commits,
+            removed_blobs,
+            removed_tmp_files: self.clean_tmp()?,
+            freed_bytes,
+        })
+    }
+
+    /// 列出不在 `reachable` 里的全部对象文件，不删任何东西。对象库里混入了不是对象的文件时报错。
+    /// 先列清单再动手：任何一个不认识的文件都在删除之前暴露出来。
+    fn plan_sweep(
+        &self,
+        reachable: &Reachable,
+    ) -> Result<Vec<(ObjectKind, PathBuf, u64)>, VcsError> {
+        let mut doomed = Vec::new();
         for kind in [ObjectKind::Commit, ObjectKind::Blob] {
             let kept = match kind {
                 ObjectKind::Commit => &reachable.commits,
@@ -311,20 +328,28 @@ impl Repository {
             }
         }
 
-        for (kind, path, size) in &doomed {
+        Ok(doomed)
+    }
+
+    /// 按清单删除对象文件，顺手清掉因此变空的前缀目录。只能在持有写锁时调用。
+    fn apply_sweep(
+        &self,
+        doomed: &[(ObjectKind, PathBuf, u64)],
+    ) -> Result<(usize, usize, u64), VcsError> {
+        let (mut removed_commits, mut removed_blobs, mut freed_bytes) = (0, 0, 0);
+        for (kind, path, size) in doomed {
             fs::remove_file(path).map_err(|err| VcsError::io(path, "删除不可达对象", err))?;
-            report.freed_bytes += size;
+            freed_bytes += size;
             match kind {
-                ObjectKind::Commit => report.removed_commits += 1,
-                ObjectKind::Blob => report.removed_blobs += 1,
+                ObjectKind::Commit => removed_commits += 1,
+                ObjectKind::Blob => removed_blobs += 1,
             }
             // 前缀目录空了就一并删掉，保持对象库整洁；不空时 remove_dir 会失败，不用管。
             if let Some(prefix_dir) = path.parent() {
                 let _ = fs::remove_dir(prefix_dir);
             }
         }
-        report.removed_tmp_files = self.clean_tmp()?;
-        Ok(report)
+        Ok((removed_commits, removed_blobs, freed_bytes))
     }
 
     /// 看一眼工作区里的公文目录 `docs/<doc-id>/`：不存在返回 `None`，是普通目录返回它的路径。
@@ -838,6 +863,42 @@ mod tests {
         let err = project.repository.gc().expect_err("混入文件应中止");
         assert!(matches!(err, VcsError::ForeignObject { .. }), "{err}");
         assert!(object_path(&project, "blob", orphan).exists());
+    }
+
+    #[test]
+    fn a_stray_object_file_stops_purge_before_the_ref_and_tags_are_touched() {
+        let (project, a, _b, b_head) = setup();
+        std::fs::write(
+            project
+                .scratch
+                .path()
+                .join(".dnx/objects/blob/随手放的.txt"),
+            b"x",
+        )
+        .expect("应能写入");
+        let dnx = project.scratch.path().join(".dnx");
+
+        let err = project
+            .repository
+            .purge("doc-a", REMOVE)
+            .expect_err("混入文件应中止");
+        assert!(matches!(err, VcsError::ForeignObject { .. }), "{err}");
+        assert!(dnx.join("refs/docs/doc-a").exists(), "ref 没删");
+        assert!(dnx.join("tags/docs/doc-a/v1").exists(), "标签没删");
+        assert_eq!(
+            project.repository.log("doc-a").expect("应能读取").len(),
+            3,
+            "对象没删"
+        );
+        assert!(a.exists(), "工作区没删");
+        assert_eq!(
+            project
+                .repository
+                .head("doc-b")
+                .expect("应能查询")
+                .map(|h| h.id),
+            Some(b_head)
+        );
     }
 
     #[test]

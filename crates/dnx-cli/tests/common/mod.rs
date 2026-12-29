@@ -18,6 +18,7 @@ pub fn samples_dir() -> PathBuf {
         .join("samples")
 }
 
+#[allow(dead_code)] // 每个集成测试二进制各自编译本模块，用不到的字段不算错误
 pub struct Fixtures {
     /// 一个覆盖常用汉字的字体文件路径。
     pub cjk_path: PathBuf,
@@ -41,12 +42,8 @@ fn font_dir() -> PathBuf {
 
 fn font_files() -> Vec<PathBuf> {
     let dir = font_dir();
-    let entries = std::fs::read_dir(&dir).unwrap_or_else(|err| {
-        panic!(
-            "端到端测试需要可读的系统字体目录 {}：{err}",
-            dir.display()
-        )
-    });
+    let entries = std::fs::read_dir(&dir)
+        .unwrap_or_else(|err| panic!("端到端测试需要可读的系统字体目录 {}：{err}", dir.display()));
     let mut files: Vec<PathBuf> = entries
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .filter(|path| {
@@ -64,7 +61,9 @@ fn font_files() -> Vec<PathBuf> {
 }
 
 fn covers_common_chinese(font: &LoadedFont) -> bool {
-    "各地区、各部门要认真贯彻执行。".chars().all(|ch| font.covers(ch))
+    "各地区、各部门要认真贯彻执行。"
+        .chars()
+        .all(|ch| font.covers(ch))
 }
 
 fn registered_name(font: &LoadedFont, names: &[String]) -> Option<String> {

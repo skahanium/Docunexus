@@ -13,6 +13,8 @@ pub struct RawArgs {
     positionals: Vec<String>,
     /// 去掉前导横线的键 →（原样拼写, 值）。
     options: BTreeMap<String, (String, String)>,
+    /// 出现过的开关（不带值的参数，如 `--force`）。
+    flags: Vec<String>,
 }
 
 fn bare(name: &str) -> &str {
@@ -22,6 +24,12 @@ fn bare(name: &str) -> &str {
 impl RawArgs {
     /// 解析 `-键 值` / `--键 值` 与位置参数。
     pub fn parse(args: &[String]) -> Result<Self, String> {
+        Self::parse_with_flags(args, &[])
+    }
+
+    /// 与 [`RawArgs::parse`] 相同，另外接受不带值的开关：`flags` 里列出的名字（去掉前导横线后
+    /// 比较）单独出现时记为开关，而不是"后面跟一个值"。
+    pub fn parse_with_flags(args: &[String], flags: &[&str]) -> Result<Self, String> {
         let mut raw = RawArgs::default();
         let mut i = 0;
         while i < args.len() {
@@ -34,6 +42,14 @@ impl RawArgs {
             let name = bare(arg);
             if name.is_empty() {
                 return Err(format!("`{arg}` 后面没有参数名"));
+            }
+            if flags.iter().any(|flag| bare(flag) == name) {
+                if raw.flags.contains(&name.to_string()) {
+                    return Err(format!("开关 `{name}` 给了两次"));
+                }
+                raw.flags.push(name.to_string());
+                i += 1;
+                continue;
             }
             let Some(value) = args.get(i + 1) else {
                 return Err(format!("{arg} 需要一个值"));
@@ -48,6 +64,17 @@ impl RawArgs {
             i += 2;
         }
         Ok(raw)
+    }
+
+    /// 某个开关有没有出现；取走后 `finish` 不会把它当多余参数。
+    pub fn flag(&mut self, name: &str) -> bool {
+        let name = bare(name);
+        if let Some(at) = self.flags.iter().position(|flag| flag == name) {
+            self.flags.remove(at);
+            true
+        } else {
+            false
+        }
     }
 
     /// 第 `index` 个位置参数（从 0 起）；取走后从表里移除，`finish` 不会把它当多余参数。
@@ -71,9 +98,12 @@ impl RawArgs {
         self.options.remove(bare(name)).map(|(_, value)| value)
     }
 
-    /// 收尾：还有没用上的选项或位置参数就是写错了。
+    /// 收尾：还有没用上的选项、开关或位置参数就是写错了。
     pub fn finish(self) -> Result<(), String> {
         let mut problems = Vec::new();
+        if !self.flags.is_empty() {
+            problems.push(format!("不认识的开关：--{}", self.flags.join("、--")));
+        }
         if !self.options.is_empty() {
             let names: Vec<String> = self
                 .options

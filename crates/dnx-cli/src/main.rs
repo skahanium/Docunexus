@@ -6,6 +6,9 @@
 //! - `export-docx`：先校验，通过才渲染并原子写；失败不产生文件
 //! - `template-check`：加载并校验一个导出模板
 //! - `probe-grid`：S1.1 的 7 个版式探针（`--out`）或只读检视外部 docx（`--inspect`）
+//! - `vcs <操作>`：版本管理（初始化、提交、历史、差异、标签、回滚、检出、导出历史版本、
+//!   彻底清除历史、GC、完整性校验、解锁），见 `vcs.rs`
+//! - `meta-backup`：项目属性备份的导出与恢复（C-65）
 //!
 //! 退出码：0 成功（只有 Warning 也成功）；1 业务失败；2 用法错误。
 
@@ -17,6 +20,7 @@ mod pipeline;
 mod probe;
 mod report;
 mod template_dir;
+mod vcs;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -41,12 +45,18 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
+    let versioning = matches!(command, "vcs" | "meta-backup");
 
     let result = match command {
         "validate" => run_validate(&args[1..]),
         "export-docx" => run_export(&args[1..]),
         "template-check" => run_template_check(&args[1..]),
         "probe-grid" => run_probe_grid(&args[1..]),
+        "vcs" => match args.get(1).map(String::as_str) {
+            Some(operation) => vcs::run_vcs(operation, &args[2..]),
+            None => Err(CliError::Usage("vcs 后面要跟一个操作".to_string())),
+        },
+        "meta-backup" => vcs::run_meta_backup(&args[1..]),
         other => {
             eprintln!("未知子命令：{other}\n{USAGE}");
             return ExitCode::from(2);
@@ -58,7 +68,12 @@ fn main() -> ExitCode {
         Err(err) => {
             eprintln!("{}", err.message());
             if matches!(err, CliError::Usage(_)) {
-                eprintln!("{USAGE}");
+                // vcs 与 meta-backup 的用法单独打印，不和四个顶层子命令混在一起。
+                if versioning {
+                    eprintln!("{}", vcs::VCS_USAGE);
+                } else {
+                    eprintln!("{USAGE}");
+                }
             }
             ExitCode::from(err.exit_code())
         }
@@ -116,7 +131,10 @@ fn run_probe_grid(args: &[String]) -> Result<(), CliError> {
 
 /// 三个子命令共用的输入。
 fn request_from(raw: &mut RawArgs) -> Result<Request, CliError> {
-    let markdown = PathBuf::from(raw.positional(0, " markdown 路径").map_err(CliError::Usage)?);
+    let markdown = PathBuf::from(
+        raw.positional(0, " markdown 路径")
+            .map_err(CliError::Usage)?,
+    );
     let project = PathBuf::from(raw.required("--project").map_err(CliError::Usage)?);
     let meta = PathBuf::from(raw.required("--meta").map_err(CliError::Usage)?);
     let fonts = PathBuf::from(raw.required("--fonts").map_err(CliError::Usage)?);
