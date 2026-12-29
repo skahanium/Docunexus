@@ -105,6 +105,19 @@ pub enum VcsError {
         /// 为什么不合法。
         reason: &'static str,
     },
+    /// 公文目录里的 `属性.toml` 有问题：不是合法的 TOML、缺 `doc-id`，或 `doc-id` 与被提交的
+    /// 公文不一致（防止把 A 公文的内容记到 B 公文的历史里）。
+    InvalidAttributes {
+        /// 出问题的属性文件。
+        path: PathBuf,
+        /// 哪里有问题。
+        reason: String,
+    },
+    /// 这份公文没有需要提交的改动（R-08）。
+    NothingToCommit {
+        /// 没有改动的公文。
+        doc_id: String,
+    },
 }
 
 impl VcsError {
@@ -162,6 +175,12 @@ impl fmt::Display for VcsError {
                 value,
                 reason,
             } => write!(f, "{kind}“{value}”不合法：{reason}"),
+            VcsError::InvalidAttributes { path, reason } => {
+                write!(f, "属性文件 {} 有问题：{reason}", path.display())
+            }
+            VcsError::NothingToCommit { doc_id } => {
+                write!(f, "公文 {doc_id} 没有需要提交的改动")
+            }
         }
     }
 }

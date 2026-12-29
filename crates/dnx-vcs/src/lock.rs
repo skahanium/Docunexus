@@ -10,7 +10,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::VcsError;
 use crate::store::Repository;
@@ -127,10 +126,7 @@ fn read_lock_info(path: &Path) -> LockInfo {
 
 /// 当前时间的 Unix 秒。系统时钟早于 1970 年时记为 0——这个数只用于给人看。
 fn unix_seconds_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or(0)
+    Repository::unix_seconds_now().unwrap_or(0)
 }
 
 #[cfg(test)]

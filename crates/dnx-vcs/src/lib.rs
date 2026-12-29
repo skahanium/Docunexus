@@ -16,23 +16,31 @@
 //! 目前的组成：
 //!
 //! - [`ObjectId`]：对象 ID（BLAKE3），以及 `doc-id`、资源路径的入口校验
-//! - [`Repository`]：对象库的初始化、打开、blob 与提交对象的读写、暂存区清理
-//! - [`Commit`]：提交对象的编码与解析
+//! - [`Repository`]：对象库的读写；提交（[`Repository::commit`]）、改动检测
+//!   （[`Repository::has_changes`]）、线性历史（[`Repository::log`]）与属性恢复
+//!   （[`Repository::recover_meta`]）
+//! - [`Commit`]：提交对象的编码与解析；[`CommitRecord`] 是落在版本库里的一次提交
 //! - [`WriteLock`]：单写者写锁
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 pub mod commit;
+pub mod commit_op;
 pub mod error;
+pub mod history;
 pub mod id;
 pub mod lock;
+pub mod refs;
+pub mod snapshot;
 pub mod store;
 
 pub use commit::{AssetEntry, COMMIT_VERSION, Commit};
+pub use commit_op::CommitRecord;
 pub use error::{ObjectKind, VcsError};
 pub use id::{ASSET_DIR_PREFIX, ObjectId, validate_asset_rel_path, validate_doc_id};
 pub use lock::{LockInfo, WriteLock};
+pub use snapshot::{BODY_FILE, META_FILE};
 pub use store::{Repository, write_file_atomically};
 
 /// 测试共用的临时目录。
@@ -41,6 +49,10 @@ mod test_support {
     use std::ops::Deref;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    use crate::id::ASSET_DIR_PREFIX;
+    use crate::snapshot::{BODY_FILE, META_FILE};
+    use crate::store::Repository;
 
     /// 每个用例一个独立目录（进程号 + 递增序号 + 标签），离开作用域时删除。
     pub(super) struct Scratch(PathBuf);
@@ -76,6 +88,43 @@ mod test_support {
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 一个带版本库的临时项目，附上写公文与资源的辅助方法。
+    pub(super) struct Project {
+        /// 项目根目录（临时目录，离开作用域时删除）。
+        pub scratch: Scratch,
+        /// 这个项目的版本库。
+        pub repository: Repository,
+    }
+
+    impl Project {
+        pub(super) fn new(tag: &str) -> Self {
+            let scratch = Scratch::new(tag);
+            let repository = Repository::init(&scratch).expect("初始化应成功");
+            Project {
+                scratch,
+                repository,
+            }
+        }
+
+        /// 写出一份公文（`正文.md` 与 `属性.toml`），返回它的目录。`extra` 接在属性文件末尾。
+        pub(super) fn write_doc(&self, doc_id: &str, body: &str, extra: &str) -> PathBuf {
+            let dir = self.scratch.path().join("docs").join(doc_id);
+            std::fs::create_dir_all(&dir).expect("公文目录应能建");
+            std::fs::write(dir.join(BODY_FILE), body).expect("正文应能写入");
+            let attributes = format!("doc-id = \"{doc_id}\"\ntitle = \"标题\"\n{extra}");
+            std::fs::write(dir.join(META_FILE), attributes).expect("属性应能写入");
+            dir
+        }
+
+        /// 往公文的 `资源/` 下写一个文件；`relative` 是相对 `资源/` 的路径。
+        pub(super) fn write_asset(&self, doc_dir: &Path, relative: &str, bytes: &[u8]) {
+            let path = doc_dir.join(ASSET_DIR_PREFIX).join(relative);
+            std::fs::create_dir_all(path.parent().expect("资源文件路径有父目录"))
+                .expect("资源目录应能建");
+            std::fs::write(path, bytes).expect("资源文件应能写入");
         }
     }
 }

@@ -170,10 +170,10 @@ fn optional(text: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// `doc-id` 要当目录名用（C-59、C-66），所以形式上不能越界。
-///
-/// 只有四条规则，不发明更多：路径分隔符、`.` / `..`、绝对路径（含盘符）、控制字符。
-/// Windows 保留名（`CON`、`PRN`…）与结尾的点或空格不查——那是界面层建目录时的事。
+/// `doc-id` 要当文件名用：既是公文目录名（C-59、C-66），也是版本库里 ref / tag 的文件名
+/// （版本管理设计 §3）。规则共六条，与 `dnx-vcs::validate_doc_id` 是同一口径——两处不能各写
+/// 一套，否则会出现"加载属性时放行、提交时却被拒绝"；改动其中任何一处，另一处必须同步。
+/// 长度上限与 Windows 保留名仍不查（技术债务 D-06）。
 fn doc_id_problem(doc_id: &str) -> Option<&'static str> {
     if doc_id.contains('/') || doc_id.contains('\\') {
         return Some("含路径分隔符");
@@ -188,8 +188,20 @@ fn doc_id_problem(doc_id: &str) -> Option<&'static str> {
     if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
         return Some("是绝对路径（含盘符）");
     }
+    if doc_id.contains(DOC_ID_FORBIDDEN_CHARS) {
+        return Some("含 Windows 文件名不允许的字符 `< > : \" | ? *`");
+    }
+    if doc_id.ends_with(' ') || doc_id.ends_with('.') {
+        return Some(
+            "以空格或 `.` 结尾（Windows 会悄悄剥掉，可能和另一个 doc-id 落到同一个文件）",
+        );
+    }
     None
 }
+
+/// Windows 文件名里不允许出现的字符。`doc-id` 含其中任何一个，目录或 ref 文件都建不出来；
+/// 其中 `:` 还会被解释成备用数据流，把 ref 悄悄写到别的位置。
+const DOC_ID_FORBIDDEN_CHARS: &[char] = &['<', '>', ':', '"', '|', '?', '*'];
 
 /// 值类型的中文名，错误消息里用（`template.rs` 也用这一份，不各写一遍）。
 pub(crate) fn type_name(value: &Value) -> &'static str {
@@ -366,6 +378,13 @@ mod tests {
             ("a\\\\b", "路径分隔符"),
             ("C:x", "绝对路径"),
             ("\\u0007", "控制字符"),
+            // 版本管理设计 §3 追加的两条：doc-id 同时是版本库里的文件名。
+            ("a<b", "Windows"),
+            ("a|b", "Windows"),
+            ("ab:c", "Windows"),
+            ("a?", "Windows"),
+            ("a.", "结尾"),
+            ("a ", "结尾"),
         ] {
             let doc = format!("doc-id = \"{toml_value}\"\ntitle = \"标题\"\n");
             let err = merged_meta("", &doc).unwrap_err();
@@ -376,6 +395,24 @@ mod tests {
                 ),
                 "{toml_value:?} → {err}"
             );
+        }
+    }
+
+    #[test]
+    fn ordinary_doc_ids_are_accepted() {
+        // 与 dnx-vcs 的 validate_doc_id 接受同一批名字：中间的点、连续的点、开头的点、
+        // 中间的空格都是合法的 Windows 文件名。
+        for doc_id in [
+            "notice-001",
+            "2026年通知-001",
+            "a.b",
+            "a..b",
+            ".hidden",
+            "带 空格",
+        ] {
+            let doc = format!("doc-id = \"{doc_id}\"\ntitle = \"标题\"\n");
+            let meta = merged_meta("", &doc).unwrap_or_else(|err| panic!("{doc_id:?} → {err}"));
+            assert_eq!(meta.doc_id, doc_id);
         }
     }
 

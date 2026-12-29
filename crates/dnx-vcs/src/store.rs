@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::commit::Commit;
 use crate::error::{ObjectKind, VcsError};
-use crate::id::ObjectId;
+use crate::id::{ObjectId, validate_doc_id};
 
 /// 版本库目录名。
 const DNX_DIR: &str = ".dnx";
@@ -162,6 +162,26 @@ impl Repository {
         self.dnx_dir().join("lock")
     }
 
+    /// 某份公文的 ref 文件路径：`.dnx/refs/docs/<doc-id>`。调用方负责先校验 `doc_id`。
+    pub(crate) fn ref_path(&self, doc_id: &str) -> PathBuf {
+        self.dnx_dir().join("refs").join("docs").join(doc_id)
+    }
+
+    /// 这份公文默认的工作区目录：`<项目根>/docs/<doc-id>/`。公文目录被移动或改名时，
+    /// 调用方应改为自己传入实际目录。
+    pub fn doc_dir(&self, doc_id: &str) -> Result<PathBuf, VcsError> {
+        validate_doc_id(doc_id)?;
+        Ok(self.project_root.join("docs").join(doc_id))
+    }
+
+    /// 当前时间的 Unix 秒；系统时钟早于 1970-01-01 时为 `None`。
+    pub(crate) fn unix_seconds_now() -> Option<u64> {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|elapsed| elapsed.as_secs())
+    }
+
     /// 某一种对象的根目录：`.dnx/objects/<kind>/`。
     fn objects_dir(&self, kind: ObjectKind) -> PathBuf {
         self.dnx_dir().join("objects").join(kind.as_str())
@@ -207,8 +227,12 @@ impl Repository {
         Ok(bytes)
     }
 
-    /// 版本库内部文件的原子写：`.dnx/tmp/<pid>-<seq>.tmp` → 写入 → fsync → rename 到目标。
-    fn write_via_tmp(&self, target: &Path, bytes: &[u8]) -> Result<(), VcsError> {
+    /// 版本库内部文件（对象、ref、tag）的原子写：`.dnx/tmp/<pid>-<seq>.tmp` → 写入 → fsync →
+    /// rename 到目标。目标目录不存在时先建好。失败时删除临时文件。
+    pub(crate) fn write_via_tmp(&self, target: &Path, bytes: &[u8]) -> Result<(), VcsError> {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|err| VcsError::io(parent, "写入文件", err))?;
+        }
         let temporary = self.tmp_dir().join(format!(
             "{}-{}.tmp",
             std::process::id(),
