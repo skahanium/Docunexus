@@ -80,6 +80,10 @@ impl Repository {
         }
 
         let version = self.load_version(commit_id)?;
+        // 写回任何文件前先扫描当前工作区的 `资源/`：若里面混有符号链接或不可读目录，
+        // 立刻报错并保持工作区零改动，不留下“新正文 + 旧多余资源”的半截状态。
+        let existing_assets = list_asset_files(doc_dir)?;
+
         fs::create_dir_all(doc_dir).map_err(|err| VcsError::io(doc_dir, "创建公文目录", err))?;
         let written_assets = write_version(doc_dir, &version)?;
 
@@ -91,7 +95,7 @@ impl Repository {
             .collect();
         let mut removed_assets = 0;
         let resource_root = doc_dir.join(ASSET_DIR_PREFIX.trim_end_matches('/'));
-        for (relative, path) in list_asset_files(doc_dir)? {
+        for (relative, path) in existing_assets {
             if kept.contains(&relative.as_str()) {
                 continue;
             }
@@ -165,6 +169,7 @@ impl Repository {
             assets.push(ScannedAsset {
                 path: entry.path.clone(),
                 bytes: self.read_blob(entry.blob)?,
+                id: entry.blob,
             });
         }
         Ok(LoadedVersion { body, meta, assets })
@@ -242,19 +247,51 @@ fn prune_empty_dirs(file: &Path, root: &Path) {
     }
 }
 
-/// 解析出 `path` 的真实路径：已存在的部分走文件系统的规范路径，不存在的尾段原样接上。
-/// 这样 `a/../b` 这类写法不会绕过"目标在 `.dnx/` 之内"的检查。
+/// 解析出 `path` 的真实路径：先按路径段展开 `.` 与 `..`（已存在的父路径先做规范化，
+/// 避免借不存在目录后的 `..` 绕过检查），再把最长的已存在祖先解析成文件系统的规范路径，
+/// 并接回尚未存在的尾段。这样无论 `docs/../.dnx/x`、`不存在/../.dnx/x` 还是经符号链接指向
+/// `.dnx/` 的目标，都无法绕过"目标不得位于 `.dnx/` 之内"的检查。
 fn resolve_path(path: &Path) -> io::Result<PathBuf> {
-    if let Ok(resolved) = fs::canonicalize(path) {
-        return Ok(resolved);
-    }
-    match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
-            Ok(resolve_path(parent)?.join(name))
+    let mut normalized = if path.is_absolute() {
+        PathBuf::new()
+    } else {
+        std::env::current_dir()?
+    };
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            std::path::Component::RootDir => {
+                normalized.push(std::path::Component::RootDir.as_os_str())
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if let Ok(resolved) = fs::canonicalize(&normalized) {
+                    normalized = resolved;
+                }
+                normalized.pop();
+            }
+            std::path::Component::Normal(segment) => normalized.push(segment),
         }
-        // 相对路径的第一段：以当前工作目录为基准。
-        (_, Some(name)) => Ok(std::env::current_dir()?.join(name)),
-        _ => Ok(std::env::current_dir()?),
+    }
+
+    let mut existing = normalized.as_path();
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(resolved) = fs::canonicalize(existing) {
+            let mut out = resolved;
+            for segment in tail.into_iter().rev() {
+                out.push(segment);
+            }
+            return Ok(out);
+        }
+        let Some(name) = existing.file_name() else {
+            return Ok(normalized);
+        };
+        tail.push(name.to_os_string());
+        match existing.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => existing = parent,
+            _ => return Ok(normalized),
+        }
     }
 }
 
@@ -689,10 +726,17 @@ mod tests {
         );
         let err = export(&root.join("docs/../.dnx/导出")).expect_err("`..` 穿越应被拒绝");
         assert!(matches!(err, VcsError::ExportTarget { .. }), "{err}");
+        let err = export(&root.join("不存在的目录/../.dnx/导出"))
+            .expect_err("借不存在目录加 `..` 穿越进 `.dnx/` 应被拒绝");
+        assert!(matches!(err, VcsError::ExportTarget { .. }), "{err}");
+        let err = export(&root.join(".dnx/不存在/../../.dnx/objects/导出"))
+            .expect_err("多段 `..` 穿越进 `.dnx/` 应被拒绝");
+        assert!(matches!(err, VcsError::ExportTarget { .. }), "{err}");
         let err = export(&root.join(".dnx")).expect_err(".dnx 本身应被拒绝");
         assert!(matches!(err, VcsError::ExportTarget { .. }), "{err}");
         assert!(!root.join(".dnx/导出").exists());
         assert!(!root.join(".dnx/tmp/导出").exists());
+        assert!(!root.join(".dnx/objects/导出").exists());
 
         // `.dnx-别的东西` 不在 `.dnx/` 之内，是合法的目标。
         export(&root.join(".dnx-备份")).expect("名字相近但在外面，应能检出");
@@ -722,6 +766,48 @@ mod tests {
             "{err}"
         );
         assert!(!target.exists(), "目标目录没有被建出来");
+    }
+
+    #[test]
+    fn checkout_rejects_a_symlink_in_resources_before_writing_anything() {
+        let (project, dir, v1, _v2) = setup();
+        let outside = project.scratch.path().join("外部目录");
+        fs::create_dir(&outside).expect("应能建目录");
+        fs::write(outside.join("别动.txt"), "外部内容").expect("应能写入");
+        let link = dir.join("资源/链接");
+        #[cfg(windows)]
+        let created = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        #[cfg(not(windows))]
+        let created = std::os::unix::fs::symlink(&outside, &link).is_ok();
+        if !created {
+            eprintln!("本机建不了链接，跳过");
+            return;
+        }
+
+        let err = project
+            .repository
+            .checkout("notice-001", v1, &dir, true)
+            .expect_err("资源目录里含符号链接应被拒绝");
+        assert!(
+            matches!(
+                err,
+                VcsError::InvalidName {
+                    kind: "资源路径",
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        // 拒绝发生在写回正文与属性之前，工作区一字节未动。
+        assert_eq!(read(&dir.join(BODY_FILE)), BODY_V2.as_bytes());
+        assert_eq!(read(&dir.join(META_FILE)), META_V2.as_bytes());
+        assert_eq!(read(&outside.join("别动.txt")), "外部内容".as_bytes());
     }
 
     #[test]

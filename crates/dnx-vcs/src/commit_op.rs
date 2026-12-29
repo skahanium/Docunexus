@@ -83,20 +83,21 @@ impl Repository {
             }
         }
 
-        // 固定写顺序：对象 → 提交 → ref。
-        let blob = self.write_blob(&snapshot.body)?;
-        let meta = self.write_blob(&snapshot.meta)?;
+        // 固定写顺序：对象 → 提交 → ref。扫描时已算好哈希，这里直接复用。
+        self.write_blob_with_id(snapshot.body_id, &snapshot.body)?;
+        self.write_blob_with_id(snapshot.meta_id, &snapshot.meta)?;
         let mut assets = Vec::with_capacity(snapshot.assets.len());
         for asset in &snapshot.assets {
+            self.write_blob_with_id(asset.id, &asset.bytes)?;
             assets.push(AssetEntry {
                 path: asset.path.clone(),
-                blob: self.write_blob(&asset.bytes)?,
+                blob: asset.id,
             });
         }
         let commit = Commit {
             version: COMMIT_VERSION,
-            blob,
-            meta,
+            blob: snapshot.body_id,
+            meta: snapshot.meta_id,
             assets,
             parent,
             timestamp,

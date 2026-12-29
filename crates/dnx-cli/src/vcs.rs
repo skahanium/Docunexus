@@ -377,10 +377,16 @@ struct ExportDir {
 impl ExportDir {
     fn new(near: &Path) -> Result<Self, CliError> {
         static SEQUENCE: AtomicU32 = AtomicU32::new(0);
-        let parent = near
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .ok_or_else(|| CliError::Usage(format!("输出路径 {} 没有目录部分", near.display())))?;
+        if near.file_name().is_none() {
+            return Err(CliError::Usage(format!(
+                "输出路径 {} 没有文件名",
+                near.display()
+            )));
+        }
+        let parent = match near.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
         if !parent.is_dir() {
             return Err(failed(format!("输出目录不存在：{}", parent.display())));
         }
@@ -455,7 +461,7 @@ fn purge(args: &[String], out: &mut dyn Write) -> CliResult {
     )?;
     writeln!(
         out,
-        "清理对象：提交 {} 个，资源 {} 个，释放 {} 字节",
+        "清理对象：提交 {} 个，对象 {} 个，释放 {} 字节",
         report.gc.removed_commits, report.gc.removed_blobs, report.gc.freed_bytes
     )?;
     if report.retained_shared_blobs.is_empty() {

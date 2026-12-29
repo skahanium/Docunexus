@@ -4,13 +4,17 @@
 //!
 //! [ADR-0003]: ../../docs/长期/ADR/0003-属性存TOML而非数据库.md
 
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// 临时文件名的序号：同一进程内保证 `<pid>-<seq>` 不重复。
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// 原子地把 `bytes` 写成 `path`。
 ///
-/// 步骤：同目录临时文件 `.<文件名>.<pid>.tmp` → `write_all` → `sync_all` → `rename`。
+/// 步骤：同目录临时文件 `.<文件名>.<pid>-<seq>.tmp` → `write_all` → `sync_all` → `rename`。
 /// `rename` 在同一目录内是原子的，读者要么看到旧文件、要么看到完整的新文件；
 /// 任一步失败都删除临时文件。
 pub fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -20,12 +24,20 @@ pub fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             "路径里没有文件名",
         ));
     };
-    let mut name = name.to_os_string();
-    name.push(format!(".{}.tmp", std::process::id()));
-    let temporary = path.with_file_name(name);
+    let mut temporary_name = std::ffi::OsString::from(".");
+    temporary_name.push(name);
+    temporary_name.push(format!(
+        ".{}-{}.tmp",
+        std::process::id(),
+        TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let temporary = path.with_file_name(temporary_name);
 
     let write_result = (|| -> std::io::Result<()> {
-        let mut file = File::create(&temporary)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         Ok(())

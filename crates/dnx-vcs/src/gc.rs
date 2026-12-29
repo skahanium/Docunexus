@@ -158,7 +158,7 @@ impl Repository {
     fn reachable(&self, include: impl Fn(&str) -> bool) -> Result<Reachable, VcsError> {
         let mut reachable = Reachable::default();
         let refs_dir = self.dnx_dir().join("refs").join("docs");
-        for doc_id in self.document_ids(&refs_dir, "读取版本库引用")? {
+        for doc_id in self.document_ids(&refs_dir, false, "读取版本库引用")? {
             if !include(&doc_id) {
                 continue;
             }
@@ -167,7 +167,7 @@ impl Repository {
             }
         }
         let tags_root = self.dnx_dir().join("tags").join("docs");
-        for doc_id in self.document_ids(&tags_root, "读取标签目录")? {
+        for doc_id in self.document_ids(&tags_root, true, "读取标签目录")? {
             if !include(&doc_id) {
                 continue;
             }
@@ -194,7 +194,8 @@ impl Repository {
     }
 
     /// 从 `root` 开始沿 `parent` 链遍历，把提交与它引用的对象记进 `reachable`。
-    /// `strict` 为真时任何提交读不出来都报错；为假时跳过读不出来的提交。
+    /// `strict` 为真时，提交或其引用的任一 blob 缺失、损坏都报错中止，防止在损坏仓库里执行清扫。
+    /// `strict` 为假时跳过读不出来的提交（供被清除公文收集共享对象使用）。
     fn walk(
         &self,
         root: ObjectId,
@@ -208,10 +209,15 @@ impl Repository {
             }
             match self.read_commit(id) {
                 Ok(commit) => {
-                    reachable.blobs.insert(commit.blob);
-                    reachable.blobs.insert(commit.meta);
-                    for asset in &commit.assets {
-                        reachable.blobs.insert(asset.blob);
+                    let referenced = [commit.blob, commit.meta]
+                        .into_iter()
+                        .chain(commit.assets.iter().map(|asset| asset.blob));
+                    for blob_id in referenced {
+                        if reachable.blobs.insert(blob_id) && strict {
+                            // 严格模式校验每个可达 blob 存在且哈希匹配（版本管理设计 §6.4 / §6.5），
+                            // 同一 blob 只读盘校验一次。
+                            self.read_blob(blob_id)?;
+                        }
                     }
                     if let Some(parent) = commit.parent {
                         pending.push(parent);
@@ -224,8 +230,14 @@ impl Repository {
         Ok(())
     }
 
-    /// 列出 `root` 下的全部公文 ID。每个条目必须是名字合法的普通文件（ref）或目录（标签目录）。
-    fn document_ids(&self, root: &Path, action: &'static str) -> Result<Vec<String>, VcsError> {
+    /// 列出 `root` 下的全部公文 ID。
+    /// `expect_dir` 为真时要求每个条目是普通目录（标签目录）；为假时要求是普通文件（ref）。
+    fn document_ids(
+        &self,
+        root: &Path,
+        expect_dir: bool,
+        action: &'static str,
+    ) -> Result<Vec<String>, VcsError> {
         let entries = match fs::read_dir(root) {
             Ok(entries) => entries,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -239,11 +251,21 @@ impl Repository {
             let kind = entry
                 .file_type()
                 .map_err(|err| VcsError::io(root, action, err))?;
-            if kind.is_symlink() || !(kind.is_file() || kind.is_dir()) {
+            let valid_type = if expect_dir {
+                kind.is_dir() && !kind.is_symlink()
+            } else {
+                kind.is_file() && !kind.is_symlink()
+            };
+            if !valid_type {
+                let reason = if expect_dir {
+                    "不是普通目录"
+                } else {
+                    "不是普通文件"
+                };
                 return Err(VcsError::io(
                     &entry.path(),
                     action,
-                    io::Error::new(io::ErrorKind::InvalidInput, "不是普通的文件或目录"),
+                    io::Error::new(io::ErrorKind::InvalidInput, reason),
                 ));
             }
             ids.push(name);
@@ -803,6 +825,92 @@ mod tests {
         assert!(dnx.join("refs/docs/doc-a").exists(), "ref 没删");
         assert!(dnx.join("tags/docs/doc-a/v1").exists(), "标签没删");
         assert!(a.exists(), "工作区没删");
+    }
+
+    #[test]
+    fn a_damaged_or_missing_reachable_blob_stops_gc_and_purge_before_anything_is_deleted() {
+        let (project, a, _b, b_head) = setup();
+        let b_commit = project.repository.read_commit(b_head).expect("应能读取");
+        let shared_path = object_path(&project, "blob", b_commit.assets[0].blob);
+        let original = std::fs::read(&shared_path).expect("应能读取");
+        let orphan = project
+            .repository
+            .write_blob("孤儿".as_bytes())
+            .expect("应能写入");
+        let dnx = project.scratch.path().join(".dnx");
+
+        // 1. 篡改公文 B 可达的资源 blob：gc 与 purge("doc-a") 均须中止且零副作用。
+        let mut tampered = original.clone();
+        tampered[0] ^= 0x01;
+        std::fs::write(&shared_path, &tampered).expect("应能篡改");
+        for err in [
+            project.repository.gc().expect_err("可达 blob 损坏应中止"),
+            project
+                .repository
+                .purge("doc-a", REMOVE)
+                .expect_err("其余公文可达 blob 损坏应中止"),
+        ] {
+            assert!(
+                matches!(err, VcsError::CorruptObject { kind: ObjectKind::Blob, id, .. } if id == b_commit.assets[0].blob),
+                "{err}"
+            );
+        }
+        assert!(object_path(&project, "blob", orphan).exists());
+        assert!(dnx.join("refs/docs/doc-a").exists());
+        assert!(dnx.join("tags/docs/doc-a/v1").exists());
+        assert!(a.exists());
+
+        // 2. 删除公文 B 可达的资源 blob：同样中止且零副作用。
+        std::fs::remove_file(&shared_path).expect("应能删除");
+        for err in [
+            project.repository.gc().expect_err("可达 blob 缺失应中止"),
+            project
+                .repository
+                .purge("doc-a", REMOVE)
+                .expect_err("其余公文可达 blob 缺失应中止"),
+        ] {
+            assert!(
+                matches!(err, VcsError::ObjectNotFound { kind: ObjectKind::Blob, id } if id == b_commit.assets[0].blob),
+                "{err}"
+            );
+        }
+        assert!(object_path(&project, "blob", orphan).exists());
+        assert!(dnx.join("refs/docs/doc-a").exists());
+        assert!(a.exists());
+
+        // 3. refs/docs 下混入目录、tags/docs 下混入普通文件：均应中止，不跳过也不误删。
+        std::fs::write(&shared_path, &original).expect("应能恢复");
+        let stray_ref_dir = dnx.join("refs/docs/stray-dir");
+        std::fs::create_dir(&stray_ref_dir).expect("应能建目录");
+        let err = project.repository.gc().expect_err("refs 下有目录应中止");
+        assert!(
+            matches!(
+                err,
+                VcsError::Io {
+                    action: "读取版本库引用",
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        std::fs::remove_dir(&stray_ref_dir).expect("应能删目录");
+
+        let stray_tag_file = dnx.join("tags/docs/stray-file");
+        std::fs::write(&stray_tag_file, "x").expect("应能写入");
+        let err = project
+            .repository
+            .gc()
+            .expect_err("tags 下有普通文件应中止");
+        assert!(
+            matches!(
+                err,
+                VcsError::Io {
+                    action: "读取标签目录",
+                    ..
+                }
+            ),
+            "{err}"
+        );
     }
 
     #[test]

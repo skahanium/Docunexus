@@ -574,6 +574,33 @@ fn scenario_6_historical_version_exports_with_the_current_template() {
         "应按内部稿的页边距导出，而不是默认模板的 {default_top}"
     );
 
+    // `-o` 仅给裸文件名（当前目录）也能导出，且不留下暂存残留。
+    let bare_output = std::process::Command::new(env!("CARGO_BIN_EXE_dnx-cli"))
+        .current_dir(&out_dir)
+        .args([
+            "vcs",
+            "export-docx",
+            "--project-dir",
+            &project.root_str(),
+            "--commit",
+            &v1,
+            "--fonts",
+            &fonts.display().to_string(),
+            "--template",
+            "内部稿",
+            "--template-dir",
+            &templates.display().to_string(),
+            "-o",
+            "v1-bare.docx",
+        ])
+        .output()
+        .expect("dnx-cli 应能启动");
+    assert_eq!(exit_code(&bare_output), 0, "{}", stderr(&bare_output));
+    assert!(
+        out_dir.join("v1-bare.docx").is_file(),
+        "裸文件名也应生成 docx"
+    );
+
     // `-o` 同目录下没有导出暂存残留。
     let leftovers: Vec<String> = std::fs::read_dir(&out_dir)
         .expect("应能读取")

@@ -183,8 +183,10 @@ struct State {
     report: FsckReport,
     /// 走到过的提交（不论好坏），用来去重与防止死循环。
     visited_commits: HashSet<ObjectId>,
-    /// 走到过的对象。
+    /// 走到过的对象（已做过存在性与哈希校验）。
     visited_blobs: HashSet<ObjectId>,
+    /// 已做过属性 UTF-8 / TOML 格式校验的 meta 对象（同一 blob 先当普通对象再当 meta 时仍须校验）。
+    checked_meta_blobs: HashSet<ObjectId>,
 }
 
 impl Repository {
@@ -197,6 +199,7 @@ impl Repository {
             report: FsckReport::default(),
             visited_commits: HashSet::new(),
             visited_blobs: HashSet::new(),
+            checked_meta_blobs: HashSet::new(),
         };
 
         let roots = self.check_refs(&mut state)?;
@@ -329,20 +332,25 @@ impl Repository {
 
     /// 校验属性对象：除了存在、哈希一致，还必须是合法 UTF-8 与合法 TOML（宽容 BOM）。
     fn check_meta(&self, id: ObjectId, referenced_by: ObjectId, state: &mut State) {
-        if !state.visited_blobs.insert(id) {
+        if !state.checked_meta_blobs.insert(id) {
             return;
         }
-        state.report.checked_blobs += 1;
+        let first_blob_visit = state.visited_blobs.insert(id);
+        if first_blob_visit {
+            state.report.checked_blobs += 1;
+        }
         let bytes = match self.read_blob(id) {
             Ok(bytes) => bytes,
             Err(err) => {
-                state.report.errors.push(issue_for(
-                    &err,
-                    ObjectKind::Blob,
-                    id,
-                    Some(referenced_by),
-                ));
-                let _ = referenced_by;
+                // 第一次见到该 blob 时才报缺失/哈希错，避免同对象既作正文又作属性时重复报错。
+                if first_blob_visit {
+                    state.report.errors.push(issue_for(
+                        &err,
+                        ObjectKind::Blob,
+                        id,
+                        Some(referenced_by),
+                    ));
+                }
                 return;
             }
         };
@@ -731,6 +739,41 @@ mod tests {
             matches!(&report.errors[..], [FsckIssue::InvalidMeta { id, .. }] if *id == bad_meta),
             "{:?}",
             report.errors
+        );
+
+        // 同一对象既作为正文又作为属性且不是合法 TOML：先走 check_blob 后走 check_meta 时
+        // 仍须检出 InvalidMeta，且对象只计入 checked_blobs 一次。
+        let (project, _a, _versions, _b) = setup();
+        let bad_shared = project
+            .repository
+            .write_blob("既不是 TOML = [ 也是正文".as_bytes())
+            .expect("应能写入");
+        let commit = project
+            .repository
+            .write_commit(&crate::Commit {
+                version: 1,
+                blob: bad_shared,
+                meta: bad_shared,
+                assets: Vec::new(),
+                parent: None,
+                timestamp: 1,
+                message: String::new(),
+            })
+            .expect("应能写入");
+        fs::write(
+            project.scratch.path().join(".dnx/refs/docs/doc-d"),
+            format!("{commit}\n"),
+        )
+        .expect("应能写入");
+        let report = project.repository.fsck().expect("应能校验");
+        assert!(
+            matches!(&report.errors[..], [FsckIssue::InvalidMeta { id, .. }] if *id == bad_shared),
+            "{:?}",
+            report.errors
+        );
+        assert_eq!(
+            report.checked_blobs, 13,
+            "原有 12 个加新对象 1 个（不重复计数）"
         );
     }
 

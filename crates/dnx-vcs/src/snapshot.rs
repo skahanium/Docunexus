@@ -14,7 +14,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::commit::{AssetEntry, Commit};
+#[cfg(test)]
+use crate::commit::AssetEntry;
+use crate::commit::Commit;
 use crate::error::VcsError;
 use crate::id::{ASSET_DIR_PREFIX, ObjectId, validate_asset_rel_path, validate_doc_id};
 
@@ -24,12 +26,19 @@ pub const BODY_FILE: &str = "正文.md";
 pub const META_FILE: &str = "属性.toml";
 
 /// 一份公文在工作区里的当前内容：提交的输入，也是"有没有改动"的比对依据。
+///
+/// 扫描时一次性算好正文、属性与每个资源的 BLAKE3 对象 ID，避免 `has_changes` / `commit`
+/// 在比对与写对象时把大文件重复哈希。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Snapshot {
     /// `正文.md` 的原始字节。
     pub body: Vec<u8>,
+    /// `正文.md` 的对象 ID。
+    pub body_id: ObjectId,
     /// `属性.toml` 的原始字节。
     pub meta: Vec<u8>,
+    /// `属性.toml` 的对象 ID。
+    pub meta_id: ObjectId,
     /// `资源/` 下的全部普通文件，按路径的 UTF-8 字节序升序。
     pub assets: Vec<ScannedAsset>,
 }
@@ -41,23 +50,31 @@ pub(crate) struct ScannedAsset {
     pub path: String,
     /// 文件的原始字节。
     pub bytes: Vec<u8>,
+    /// 文件的对象 ID。
+    pub id: ObjectId,
 }
 
 impl Snapshot {
     /// 与一个提交逐项比对：正文、属性、资源清单（路径与内容哈希）全部相同即为"没有改动"。
     pub fn matches(&self, commit: &Commit) -> bool {
-        ObjectId::hash(&self.body) == commit.blob
-            && ObjectId::hash(&self.meta) == commit.meta
-            && self.asset_entries() == commit.assets
+        self.body_id == commit.blob
+            && self.meta_id == commit.meta
+            && self.assets.len() == commit.assets.len()
+            && self
+                .assets
+                .iter()
+                .zip(&commit.assets)
+                .all(|(scanned, entry)| scanned.path == entry.path && scanned.id == entry.blob)
     }
 
     /// 资源清单（路径与内容哈希），与提交对象里的写法一致。
+    #[cfg(test)]
     pub fn asset_entries(&self) -> Vec<AssetEntry> {
         self.assets
             .iter()
             .map(|asset| AssetEntry {
                 path: asset.path.clone(),
-                blob: ObjectId::hash(&asset.bytes),
+                blob: asset.id,
             })
             .collect()
     }
@@ -83,7 +100,15 @@ pub(crate) fn scan_workspace(doc_id: &str, doc_dir: &Path) -> Result<Snapshot, V
     }
     assets.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
 
-    Ok(Snapshot { body, meta, assets })
+    let body_id = ObjectId::hash(&body);
+    let meta_id = ObjectId::hash(&meta);
+    Ok(Snapshot {
+        body,
+        body_id,
+        meta,
+        meta_id,
+        assets,
+    })
 }
 
 /// `属性.toml` 必须是合法 TOML，且其中的 `doc-id` 就是 `doc_id`。
@@ -151,9 +176,11 @@ pub(crate) fn list_asset_files(doc_dir: &Path) -> Result<Vec<(String, PathBuf)>,
 fn collect_assets(dir: &Path, prefix: &str, out: &mut Vec<ScannedAsset>) -> Result<(), VcsError> {
     walk_assets(dir, prefix, &mut |path, relative| {
         let bytes = fs::read(path).map_err(|err| VcsError::io(path, "读取资源文件", err))?;
+        let id = ObjectId::hash(&bytes);
         out.push(ScannedAsset {
             path: relative,
             bytes,
+            id,
         });
         Ok(())
     })
@@ -488,6 +515,22 @@ mod tests {
 
     #[test]
     fn temp_file_names_are_told_apart_from_the_authors_files() {
+        // 真实生成的原子写临时文件名必须能被识别为临时文件，不会被当成作者的资源提交。
+        let generated =
+            crate::store::atomic_temp_path(Path::new("资源/图 1.png")).expect("应能生成临时路径");
+        let generated_name = generated
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("临时文件名应为 UTF-8");
+        assert!(
+            generated_name.starts_with(".图 1.png."),
+            "临时文件应以 `.` 开头：{generated_name}"
+        );
+        assert!(
+            is_atomic_temp_file(generated_name),
+            "write_file_atomically 生成的临时文件名必须被跳过：{generated_name}"
+        );
+
         for name in [".正文.md.123-4.tmp", ".图 1.png.0-0.tmp"] {
             assert!(is_atomic_temp_file(name), "{name}");
         }

@@ -132,9 +132,9 @@ pub enum VcsError {
         /// 找不到的标签名。
         name: String,
     },
-    /// 要打标签的提交不属于这份公文的历史（包括这份公文还没有任何提交）。
+    /// 指定的提交不属于这份公文的历史（包括这份公文还没有任何提交）。
     ForeignCommit {
-        /// 被打标签的公文。
+        /// 目标公文。
         doc_id: String,
         /// 不属于它的提交。
         commit_id: ObjectId,
@@ -238,7 +238,7 @@ impl fmt::Display for VcsError {
             }
             VcsError::ForeignCommit { doc_id, commit_id } => write!(
                 f,
-                "提交 {commit_id} 不在公文 {doc_id} 的历史里，不能给它打标签"
+                "提交 {commit_id} 不在公文 {doc_id} 的历史里，不能对该公文执行此操作"
             ),
             VcsError::NotUtf8 { id, what } => {
                 write!(f, "{what}对象 {id} 不是合法的 UTF-8，无法做差异对比")

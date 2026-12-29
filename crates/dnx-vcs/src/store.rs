@@ -208,6 +208,11 @@ impl Repository {
     }
 
     /// 写入对象文件。内容寻址：同一个 ID 就是同一份内容，文件已存在时不再覆盖写。
+    pub(crate) fn write_blob_with_id(&self, id: ObjectId, bytes: &[u8]) -> Result<(), VcsError> {
+        self.write_object(ObjectKind::Blob, id, bytes)
+    }
+
+    /// 写入对象文件。内容寻址：同一个 ID 就是同一份内容，文件已存在时不再覆盖写。
     fn write_object(&self, kind: ObjectKind, id: ObjectId, bytes: &[u8]) -> Result<(), VcsError> {
         let path = self.object_path(kind, id);
         let dir = path
@@ -269,6 +274,24 @@ fn write_then_rename(temporary: &Path, target: &Path, bytes: &[u8]) -> io::Resul
     fs::rename(temporary, target)
 }
 
+/// 为 `path` 生成同目录的原子写临时路径 `.<文件名>.<pid>-<seq>.tmp`。
+pub(crate) fn atomic_temp_path(path: &Path) -> io::Result<PathBuf> {
+    let Some(name) = path.file_name() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "路径里没有文件名",
+        ));
+    };
+    let mut temporary_name = std::ffi::OsString::from(".");
+    temporary_name.push(name);
+    temporary_name.push(format!(
+        ".{}-{}.tmp",
+        std::process::id(),
+        TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+    ));
+    Ok(path.with_file_name(temporary_name))
+}
+
 /// 原子地把 `bytes` 写成工作区里的 `path`（回滚、检出历史版本时写回公文目录用）。
 ///
 /// 做法与 `dnx-doc::atomic::write_atomically` 相同：在**目标文件的同目录**写临时文件
@@ -280,19 +303,7 @@ fn write_then_rename(temporary: &Path, target: &Path, bytes: &[u8]) -> io::Resul
 /// `dnx-vcs` 不依赖任何内部 crate，所以这份实现与 `dnx-doc` 的那份各自独立
 /// （见 `docs/长期/总架构.md` §2）。
 pub fn write_file_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let Some(name) = path.file_name() else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "路径里没有文件名",
-        ));
-    };
-    let mut temporary_name = name.to_os_string();
-    temporary_name.push(format!(
-        ".{}-{}.tmp",
-        std::process::id(),
-        TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed),
-    ));
-    let temporary = path.with_file_name(temporary_name);
+    let temporary = atomic_temp_path(path)?;
 
     let result = write_then_rename(&temporary, path, bytes);
     if result.is_err() {
