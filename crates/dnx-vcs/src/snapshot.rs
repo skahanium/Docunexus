@@ -12,7 +12,7 @@
 
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::commit::{AssetEntry, Commit};
 use crate::error::VcsError;
@@ -77,22 +77,9 @@ pub(crate) fn scan_workspace(doc_id: &str, doc_dir: &Path) -> Result<Snapshot, V
     let body_path = doc_dir.join(BODY_FILE);
     let body = fs::read(&body_path).map_err(|err| VcsError::io(&body_path, "读取正文", err))?;
 
-    let asset_dir = doc_dir.join(ASSET_DIR_PREFIX.trim_end_matches('/'));
     let mut assets = Vec::new();
-    match fs::symlink_metadata(&asset_dir) {
-        // symlink_metadata：`资源` 本身是符号链接时同样拒绝，不去看它指向哪里。
-        Ok(meta) if meta.is_dir() => {
-            collect_assets(&asset_dir, ASSET_DIR_PREFIX, &mut assets)?;
-        }
-        Ok(_) => {
-            return Err(VcsError::Io {
-                path: asset_dir,
-                action: "扫描资源目录",
-                reason: format!("「{}」不是普通目录", ASSET_DIR_PREFIX.trim_end_matches('/')),
-            });
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(VcsError::io(&asset_dir, "扫描资源目录", err)),
+    if let Some(dir) = resource_dir(doc_dir)? {
+        collect_assets(&dir, ASSET_DIR_PREFIX, &mut assets)?;
     }
     assets.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
 
@@ -130,8 +117,57 @@ fn check_attributes(doc_id: &str, path: &Path, bytes: &[u8]) -> Result<(), VcsEr
     Ok(())
 }
 
+/// 公文目录下的 `资源/` 目录。它不存在时视为没有资源；存在但不是目录时报错。
+fn resource_dir(doc_dir: &Path) -> Result<Option<PathBuf>, VcsError> {
+    let asset_dir = doc_dir.join(ASSET_DIR_PREFIX.trim_end_matches('/'));
+    match fs::symlink_metadata(&asset_dir) {
+        // symlink_metadata：`资源` 本身是符号链接时同样拒绝，不去看它指向哪里。
+        Ok(meta) if meta.is_dir() => Ok(Some(asset_dir)),
+        Ok(_) => Err(VcsError::Io {
+            path: asset_dir,
+            action: "扫描资源目录",
+            reason: format!("「{}」不是普通目录", ASSET_DIR_PREFIX.trim_end_matches('/')),
+        }),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(VcsError::io(&asset_dir, "扫描资源目录", err)),
+    }
+}
+
+/// `资源/` 下的全部普通文件：相对路径（以 `资源/` 开头）与实际路径，按相对路径的
+/// UTF-8 字节序升序。遇到符号链接报错，不跟随。
+pub(crate) fn list_asset_files(doc_dir: &Path) -> Result<Vec<(String, PathBuf)>, VcsError> {
+    let mut files = Vec::new();
+    if let Some(dir) = resource_dir(doc_dir)? {
+        walk_assets(&dir, ASSET_DIR_PREFIX, &mut |path, relative| {
+            files.push((relative, path.to_path_buf()));
+            Ok(())
+        })?;
+    }
+    files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    Ok(files)
+}
+
 /// 递归收集 `dir` 下的普通文件；`prefix` 是 `dir` 对应的相对路径（以 `/` 结尾）。
 fn collect_assets(dir: &Path, prefix: &str, out: &mut Vec<ScannedAsset>) -> Result<(), VcsError> {
+    walk_assets(dir, prefix, &mut |path, relative| {
+        let bytes = fs::read(path).map_err(|err| VcsError::io(path, "读取资源文件", err))?;
+        out.push(ScannedAsset {
+            path: relative,
+            bytes,
+        });
+        Ok(())
+    })
+}
+
+/// 遍历 `dir` 下的普通文件，对每个文件调用 `visit(实际路径, 相对路径)`。
+///
+/// 只走普通文件：符号链接报错、不跟随（以免越出公文目录或陷入循环）；原子写中断留下的
+/// 临时文件不是作者放的文件，跳过。`资源/` 下的文件名必须是合法的相对路径。
+fn walk_assets(
+    dir: &Path,
+    prefix: &str,
+    visit: &mut impl FnMut(&Path, String) -> Result<(), VcsError>,
+) -> Result<(), VcsError> {
     let entries = fs::read_dir(dir).map_err(|err| VcsError::io(dir, "扫描资源目录", err))?;
     for entry in entries {
         let entry = entry.map_err(|err| VcsError::io(dir, "扫描资源目录", err))?;
@@ -165,18 +201,14 @@ fn collect_assets(dir: &Path, prefix: &str, out: &mut Vec<ScannedAsset>) -> Resu
             ));
         }
         if file_type.is_dir() {
-            collect_assets(&path, &format!("{relative}/"), out)?;
+            walk_assets(&path, &format!("{relative}/"), visit)?;
             continue;
         }
         if !file_type.is_file() {
             return Err(invalid("不是普通文件"));
         }
         validate_asset_rel_path(&relative)?;
-        let bytes = fs::read(&path).map_err(|err| VcsError::io(&path, "读取资源文件", err))?;
-        out.push(ScannedAsset {
-            path: relative,
-            bytes,
-        });
+        visit(&path, relative)?;
     }
     Ok(())
 }

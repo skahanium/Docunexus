@@ -147,6 +147,19 @@ pub enum VcsError {
         /// 它是什么（"正文"或"属性"）。
         what: &'static str,
     },
+    /// 回滚时工作区有尚未提交的改动（或正文、属性缺失、损坏），且调用方没有要求强制回滚。
+    /// 工作区没有任何文件被改写。
+    DirtyWorkspace {
+        /// 有未提交改动的公文。
+        doc_id: String,
+    },
+    /// 检出历史版本的目标目录不可用：不是空的，或者位于 `.dnx/` 之内。
+    ExportTarget {
+        /// 被拒绝的目标目录。
+        path: PathBuf,
+        /// 为什么不可用。
+        reason: String,
+    },
 }
 
 impl VcsError {
@@ -223,6 +236,14 @@ impl fmt::Display for VcsError {
             ),
             VcsError::NotUtf8 { id, what } => {
                 write!(f, "{what}对象 {id} 不是合法的 UTF-8，无法做差异对比")
+            }
+            VcsError::DirtyWorkspace { doc_id } => write!(
+                f,
+                "公文 {doc_id} 的工作区有尚未提交的改动（或正文、属性缺失、损坏），\
+                 回滚会覆盖这些内容；确认要放弃它们时请要求强制回滚"
+            ),
+            VcsError::ExportTarget { path, reason } => {
+                write!(f, "不能把历史版本检出到 {}：{reason}", path.display())
             }
         }
     }

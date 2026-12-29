@@ -18,8 +18,9 @@
 //! - [`ObjectId`]：对象 ID（BLAKE3），以及 `doc-id`、资源路径的入口校验
 //! - [`Repository`]：对象库的读写；提交（[`Repository::commit`]）、改动检测
 //!   （[`Repository::has_changes`]）、线性历史（[`Repository::log`]）、属性恢复
-//!   （[`Repository::recover_meta`]）、差异对比（[`Repository::diff`]）与标签
-//!   （[`Repository::create_tag`] / [`Repository::list_tags`] / [`Repository::delete_tag`]）
+//!   （[`Repository::recover_meta`]）、差异对比（[`Repository::diff`]）、标签
+//!   （[`Repository::create_tag`] / [`Repository::list_tags`] / [`Repository::delete_tag`]）、
+//!   回滚（[`Repository::checkout`]）与检出历史版本（[`Repository::export_version`]）
 //! - [`CommitDiff`]：两次提交之间的正文、属性与资源变化
 //! - [`Commit`]：提交对象的编码与解析；[`CommitRecord`] 是落在版本库里的一次提交
 //! - [`WriteLock`]：单写者写锁
@@ -27,6 +28,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod checkout;
 pub mod commit;
 pub mod commit_op;
 pub mod diff;
@@ -39,6 +41,7 @@ pub mod snapshot;
 pub mod store;
 pub mod tag;
 
+pub use checkout::{CheckoutReport, ExportReport};
 pub use commit::{AssetEntry, COMMIT_VERSION, Commit};
 pub use commit_op::CommitRecord;
 pub use diff::{AssetChange, CommitDiff, LineChange, MetaField, MetaFieldChange, MetaValue};

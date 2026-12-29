@@ -31,9 +31,13 @@ pub struct CommitDiff {
 }
 
 impl CommitDiff {
-    /// 三部分都没有变化。
+    /// 三部分都没有变化。正文的 `Equal` 行不算变化：两个版本内容相同时 `body` 里全是相同行。
     pub fn is_empty(&self) -> bool {
-        self.body.is_empty() && self.meta.is_empty() && self.assets.is_empty()
+        self.body
+            .iter()
+            .all(|line| matches!(line, LineChange::Equal(_)))
+            && self.meta.is_empty()
+            && self.assets.is_empty()
     }
 }
 
@@ -376,6 +380,15 @@ mod tests {
             ["第一段。\n"],
             "反向比较时，原先删掉的行变成新增"
         );
+
+        // 内容相同的两个版本：正文里全是相同行，整体不算有变化。
+        assert!(
+            project
+                .repository
+                .diff(first, first)
+                .expect("应能比较")
+                .is_empty()
+        );
     }
 
     #[test]
@@ -396,6 +409,7 @@ mod tests {
             ],
             "空行保留，末行没有换行符也原样保留"
         );
+        assert!(!diff.is_empty(), "署名变了，所以整体算有变化");
     }
 
     #[test]
