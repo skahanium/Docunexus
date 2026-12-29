@@ -13,11 +13,72 @@
 //! - **明文、不加密、不压缩**：对象就是原始字节，靠涉密载体管控（C-10、C-13）。
 //! - **不静默降级**：读任何对象都重算 BLAKE3，不匹配就报错，绝不自动修复（C-60）。
 //!
-//! 目前只有骨架：下面的冒烟测试锁定三个第三方依赖在所锁版本上的真实 API，
-//! 对象库等模块随后续施工步骤加入。
+//! 目前的组成：
+//!
+//! - [`ObjectId`]：对象 ID（BLAKE3），以及 `doc-id`、资源路径的入口校验
+//! - [`Repository`]：对象库的初始化、打开、blob 与提交对象的读写、暂存区清理
+//! - [`Commit`]：提交对象的编码与解析
+//! - [`WriteLock`]：单写者写锁
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+
+pub mod commit;
+pub mod error;
+pub mod id;
+pub mod lock;
+pub mod store;
+
+pub use commit::{AssetEntry, COMMIT_VERSION, Commit};
+pub use error::{ObjectKind, VcsError};
+pub use id::{ASSET_DIR_PREFIX, ObjectId, validate_asset_rel_path, validate_doc_id};
+pub use lock::{LockInfo, WriteLock};
+pub use store::{Repository, write_file_atomically};
+
+/// 测试共用的临时目录。
+#[cfg(test)]
+mod test_support {
+    use std::ops::Deref;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// 每个用例一个独立目录（进程号 + 递增序号 + 标签），离开作用域时删除。
+    pub(super) struct Scratch(PathBuf);
+
+    impl Scratch {
+        pub(super) fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU32 = AtomicU32::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "dnx-vcs-{}-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed),
+                tag
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("临时目录应能建");
+            Scratch(dir)
+        }
+
+        /// 目录路径。
+        pub(super) fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Deref for Scratch {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

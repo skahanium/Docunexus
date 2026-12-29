@@ -1,0 +1,236 @@
+//! `dnx-vcs` 的错误类型。
+//!
+//! 手写 `enum` + `Display` + `std::error::Error`，不引 thiserror / anyhow——与 `DocError` /
+//! `FontError` / `DocxError` 同风格。每个变体带足上下文（哪个对象、哪个名字、哪条路径），
+//! 错误消息直接给用户看。
+//!
+//! IO 错误的原因存成字符串而不是 `io::Error`：这样才能像兄弟错误类型一样派生
+//! `Clone` / `PartialEq` / `Eq`，测试里可以直接比较。
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use crate::id::ObjectId;
+
+/// 对象的种类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectKind {
+    /// 原始字节：正文、属性或资源文件。
+    Blob,
+    /// 提交对象。
+    Commit,
+}
+
+impl ObjectKind {
+    /// 在 `.dnx/objects/` 下的目录名。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ObjectKind::Blob => "blob",
+            ObjectKind::Commit => "commit",
+        }
+    }
+}
+
+impl fmt::Display for ObjectKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// 版本库操作失败的原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VcsError {
+    /// 读写文件失败：带具体路径与当时在做什么，便于定位。
+    Io {
+        /// 出错的文件或目录。
+        path: PathBuf,
+        /// 当时在做什么（中文短语，如"读取对象"）。
+        action: &'static str,
+        /// 底层 IO 错误的消息。
+        reason: String,
+    },
+    /// 项目尚未初始化版本库（`.dnx/` 不存在）。
+    NotInitialized {
+        /// 项目根目录。
+        root: PathBuf,
+    },
+    /// 不是 64 位小写十六进制的对象 ID。
+    InvalidObjectId {
+        /// 不合法的文本。
+        value: String,
+    },
+    /// 对象在对象库里不存在。
+    ObjectNotFound {
+        /// 哪一种对象。
+        kind: ObjectKind,
+        /// 找不到的对象 ID。
+        id: ObjectId,
+    },
+    /// 对象文件的内容算出的哈希与它的文件名不一致：被篡改或损坏。
+    /// 不会被静默接受，也不会被自动修复（C-60）。
+    CorruptObject {
+        /// 哪一种对象。
+        kind: ObjectKind,
+        /// 文件名所声明的对象 ID。
+        id: ObjectId,
+        /// 文件内容实际算出的对象 ID。
+        actual: ObjectId,
+    },
+    /// 提交对象的内容不合法，编码不出来：版本号不对、资源路径非法或未按序排列。
+    /// 这是构造 [`crate::Commit`](crate::commit::Commit) 时的错误，对象还没有落到磁盘上。
+    InvalidCommit {
+        /// 为什么不合法。
+        reason: String,
+    },
+    /// 磁盘上的 commit 对象文本不合法（解析时发现）。
+    InvalidCommitFormat {
+        /// 出问题的对象 ID。
+        id: ObjectId,
+        /// 哪里不合法。
+        reason: String,
+    },
+    /// 写锁已被占用。`pid` / `timestamp` 取自锁文件；锁文件为空或损坏时为 `None`。
+    Locked {
+        /// 持有锁的进程号。
+        pid: Option<u32>,
+        /// 持有锁的起始时间（Unix 秒）。
+        timestamp: Option<u64>,
+    },
+    /// `doc-id` 或资源相对路径不合法。
+    InvalidName {
+        /// 哪一种名字（`"doc-id"` 或 `"资源路径"`）。
+        kind: &'static str,
+        /// 不合法的值。
+        value: String,
+        /// 为什么不合法。
+        reason: &'static str,
+    },
+}
+
+impl VcsError {
+    /// 把 IO 错误包成 [`VcsError::Io`]。
+    pub(crate) fn io(path: &Path, action: &'static str, err: std::io::Error) -> Self {
+        VcsError::Io {
+            path: path.to_path_buf(),
+            action,
+            reason: err.to_string(),
+        }
+    }
+}
+
+impl fmt::Display for VcsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            VcsError::Io {
+                path,
+                action,
+                reason,
+            } => write!(f, "{action}失败：{}（{reason}）", path.display()),
+            VcsError::NotInitialized { root } => write!(
+                f,
+                "项目 {} 还没有初始化版本库（缺少 .dnx/ 目录）",
+                root.display()
+            ),
+            VcsError::InvalidObjectId { value } => {
+                write!(f, "“{value}”不是合法的对象 ID（应为 64 位小写十六进制）")
+            }
+            VcsError::ObjectNotFound { kind, id } => {
+                write!(f, "对象库里没有 {kind} 对象 {id}")
+            }
+            VcsError::CorruptObject { kind, id, actual } => write!(
+                f,
+                "{kind} 对象 {id} 已损坏：文件内容算出的哈希是 {actual}，与文件名不一致。\
+                 版本库不会被自动修复，请先用 fsck 排查",
+            ),
+            VcsError::InvalidCommit { reason } => {
+                write!(f, "提交对象的内容不合法，无法编码：{reason}")
+            }
+            VcsError::InvalidCommitFormat { id, reason } => {
+                write!(f, "提交对象 {id} 的格式不合法：{reason}")
+            }
+            VcsError::Locked { pid, timestamp } => {
+                let pid = pid.map_or_else(|| "未知".to_string(), |p| p.to_string());
+                let timestamp = timestamp.map_or_else(|| "未知".to_string(), |t| t.to_string());
+                write!(
+                    f,
+                    "版本库正被另一个写操作占用（.dnx/lock：进程 {pid}，起始 Unix 时间 {timestamp}）。\
+                     确认没有其他进程在写之后，可以移除遗留的锁",
+                )
+            }
+            VcsError::InvalidName {
+                kind,
+                value,
+                reason,
+            } => write!(f, "{kind}“{value}”不合法：{reason}"),
+        }
+    }
+}
+
+impl std::error::Error for VcsError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn io_error_names_the_action_and_the_path() {
+        let err = VcsError::io(
+            Path::new(r"D:\项目\.dnx\objects\blob\aa\bb"),
+            "读取对象",
+            std::io::Error::new(std::io::ErrorKind::NotFound, "找不到文件"),
+        );
+        let text = err.to_string();
+        assert!(text.contains("读取对象失败"), "{text}");
+        assert!(text.contains("objects"), "{text}");
+        assert!(text.contains("找不到文件"), "{text}");
+    }
+
+    #[test]
+    fn corrupt_object_reports_both_hashes() {
+        let id = ObjectId::hash(b"original");
+        let actual = ObjectId::hash(b"tampered");
+        let err = VcsError::CorruptObject {
+            kind: ObjectKind::Blob,
+            id,
+            actual,
+        };
+        let text = err.to_string();
+        assert!(text.contains(&id.to_string()), "{text}");
+        assert!(text.contains(&actual.to_string()), "{text}");
+        assert!(text.contains("不会被自动修复"), "{text}");
+    }
+
+    #[test]
+    fn locked_error_copes_with_an_unreadable_lock_file() {
+        let known = VcsError::Locked {
+            pid: Some(4242),
+            timestamp: Some(1_700_000_000),
+        };
+        assert!(known.to_string().contains("4242"), "{known}");
+
+        let unknown = VcsError::Locked {
+            pid: None,
+            timestamp: None,
+        };
+        let text = unknown.to_string();
+        assert!(text.contains("未知"), "{text}");
+        assert!(text.contains(".dnx/lock"), "{text}");
+    }
+
+    #[test]
+    fn invalid_name_error_names_the_kind_and_the_value() {
+        let err = validate_like_doc_id("a/b");
+        let text = err.to_string();
+        assert!(text.contains("doc-id"), "{text}");
+        assert!(text.contains("a/b"), "{text}");
+        assert!(text.contains("路径分隔符"), "{text}");
+    }
+
+    fn validate_like_doc_id(value: &str) -> VcsError {
+        VcsError::InvalidName {
+            kind: "doc-id",
+            value: value.to_string(),
+            reason: "含路径分隔符",
+        }
+    }
+}
