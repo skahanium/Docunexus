@@ -193,7 +193,7 @@ impl Repository {
     }
 
     /// 某一种对象的根目录：`.dnx/objects/<kind>/`。
-    fn objects_dir(&self, kind: ObjectKind) -> PathBuf {
+    pub(crate) fn objects_dir(&self, kind: ObjectKind) -> PathBuf {
         self.dnx_dir().join("objects").join(kind.as_str())
     }
 

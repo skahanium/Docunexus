@@ -160,6 +160,12 @@ pub enum VcsError {
         /// 为什么不可用。
         reason: String,
     },
+    /// 对象库里混入了不是对象的文件（`objects/` 下的文件名不是合法的对象 ID）。
+    /// 清理遇到这种文件就中止、一个对象都不删，等调用方先用 fsck 排查。
+    ForeignObject {
+        /// 那个不认识的文件。
+        path: PathBuf,
+    },
 }
 
 impl VcsError {
@@ -245,6 +251,12 @@ impl fmt::Display for VcsError {
             VcsError::ExportTarget { path, reason } => {
                 write!(f, "不能把历史版本检出到 {}：{reason}", path.display())
             }
+            VcsError::ForeignObject { path } => write!(
+                f,
+                "对象库里混入了不是对象的文件 {}；为避免误删，已停止清理且没有删除任何对象，\
+                 请先用 fsck 排查",
+                path.display()
+            ),
         }
     }
 }
