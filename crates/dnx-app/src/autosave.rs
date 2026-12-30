@@ -12,7 +12,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use dnx_doc::write_atomically;
+use dnx_doc::{DocMeta, ProjectMeta, write_atomically};
 
 /// 防抖时长 400 ms。
 pub const DEBOUNCE: Duration = Duration::from_millis(400);
@@ -200,6 +200,108 @@ pub fn flush_body(
     Ok(true)
 }
 
+/// 文档级属性文件路径：`docs/<doc-id>/属性.toml`。
+pub fn doc_meta_path(doc_dir: &Path) -> PathBuf {
+    doc_dir.join("属性.toml")
+}
+
+/// 项目级属性文件路径：`<项目根>/project.toml`。
+pub fn project_meta_path(project_root: &Path) -> PathBuf {
+    project_root.join("project.toml")
+}
+
+fn save_meta_via(
+    path: &Path,
+    debouncer: &mut Debouncer,
+    write: impl FnOnce() -> Result<(), dnx_doc::DocError>,
+) -> Result<(), SaveError> {
+    debouncer.mark_saving();
+    match write() {
+        Ok(()) => {
+            debouncer.finish_ok();
+            Ok(())
+        }
+        Err(err) => {
+            let err = SaveError {
+                path: path.to_path_buf(),
+                reason: err.to_string(),
+            };
+            debouncer.finish_failed(err.to_string());
+            Err(err)
+        }
+    }
+}
+
+/// 立即保存文档级 `属性.toml`（写前留 `.bak`，原子替换），驱动防抖状态。
+pub fn save_doc_meta_now(
+    path: &Path,
+    meta: &DocMeta,
+    debouncer: &mut Debouncer,
+) -> Result<(), SaveError> {
+    save_meta_via(path, debouncer, || dnx_doc::save_doc_meta(path, meta))
+}
+
+/// 到点才保存文档级属性：`is_due(now)` 为真时执行 [`save_doc_meta_now`]，否则返回 `None`。
+pub fn save_doc_meta_if_due(
+    path: &Path,
+    meta: &DocMeta,
+    debouncer: &mut Debouncer,
+    now: Instant,
+) -> Option<Result<(), SaveError>> {
+    if !debouncer.is_due(now) {
+        return None;
+    }
+    Some(save_doc_meta_now(path, meta, debouncer))
+}
+
+/// 文档级属性的 `flush()`：未到期的防抖也立即同步落盘；`Clean` 时不写盘（返回 `Ok(false)`）。
+pub fn flush_doc_meta(
+    path: &Path,
+    meta: &DocMeta,
+    debouncer: &mut Debouncer,
+) -> Result<bool, SaveError> {
+    if matches!(debouncer.state(), SaveState::Clean) {
+        return Ok(false);
+    }
+    save_doc_meta_now(path, meta, debouncer)?;
+    Ok(true)
+}
+
+/// 立即保存项目级 `project.toml`（写前留 `.bak`，原子替换），驱动防抖状态。
+pub fn save_project_meta_now(
+    path: &Path,
+    meta: &ProjectMeta,
+    debouncer: &mut Debouncer,
+) -> Result<(), SaveError> {
+    save_meta_via(path, debouncer, || dnx_doc::save_project_meta(path, meta))
+}
+
+/// 到点才保存项目级属性：`is_due(now)` 为真时执行 [`save_project_meta_now`]，否则返回 `None`。
+pub fn save_project_meta_if_due(
+    path: &Path,
+    meta: &ProjectMeta,
+    debouncer: &mut Debouncer,
+    now: Instant,
+) -> Option<Result<(), SaveError>> {
+    if !debouncer.is_due(now) {
+        return None;
+    }
+    Some(save_project_meta_now(path, meta, debouncer))
+}
+
+/// 项目级属性的 `flush()`：未到期的防抖也立即同步落盘；`Clean` 时不写盘（返回 `Ok(false)`）。
+pub fn flush_project_meta(
+    path: &Path,
+    meta: &ProjectMeta,
+    debouncer: &mut Debouncer,
+) -> Result<bool, SaveError> {
+    if matches!(debouncer.state(), SaveState::Clean) {
+        return Ok(false);
+    }
+    save_project_meta_now(path, meta, debouncer)?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,6 +437,65 @@ mod tests {
             fs::read_to_string(body_path(&doc_dir)).unwrap(),
             "哨兵内容",
             "Clean flush 后磁盘内容不应被改写"
+        );
+    }
+
+    #[test]
+    fn meta_debouncers_save_on_due_and_flush_with_bak_on_second_save() {
+        let tmp = TempDir::new("meta");
+        let doc_dir = tmp.doc_dir();
+        let doc_path = doc_meta_path(&doc_dir);
+        let project_path = project_meta_path(&tmp.0);
+
+        let mut doc_meta = DocMeta {
+            doc_id: "doc-test".to_owned(),
+            title: Some("第一版标题".to_owned()),
+            signature: None,
+            date: None,
+        };
+        let mut d = Debouncer::new();
+        let t0 = Instant::now();
+        d.mark_dirty(t0);
+        let outcome = save_doc_meta_if_due(&doc_path, &doc_meta, &mut d, t0 + DEBOUNCE);
+        assert!(matches!(outcome, Some(Ok(()))));
+        assert_eq!(d.state(), &SaveState::Clean);
+        let first = fs::read_to_string(&doc_path).unwrap();
+        assert!(first.contains("title = \"第一版标题\""), "{first}");
+        assert!(!doc_meta_path(&doc_dir).with_extension("toml.bak").exists());
+
+        // 第二次保存：留底 .bak 是第一次内容，flush 在 Clean 时不写盘。
+        doc_meta.title = Some("第二版标题".to_owned());
+        d.mark_dirty(Instant::now());
+        assert!(flush_doc_meta(&doc_path, &doc_meta, &mut d).unwrap());
+        assert_eq!(
+            fs::read_to_string(doc_meta_path(&doc_dir).with_extension("toml.bak")).unwrap(),
+            first
+        );
+        assert!(
+            fs::read_to_string(&doc_path)
+                .unwrap()
+                .contains("title = \"第二版标题\"")
+        );
+        assert!(!flush_doc_meta(&doc_path, &doc_meta, &mut d).unwrap());
+
+        // 项目级属性同样支持到点与 flush。
+        let mut project = ProjectMeta {
+            name: Some("项目".to_owned()),
+            ..ProjectMeta::default()
+        };
+        let mut p = Debouncer::new();
+        p.mark_dirty(Instant::now());
+        assert!(matches!(
+            save_project_meta_if_due(&project_path, &project, &mut p, Instant::now() + DEBOUNCE),
+            Some(Ok(()))
+        ));
+        project.signature = Some("新署名".to_owned());
+        p.mark_dirty(Instant::now());
+        assert!(flush_project_meta(&project_path, &project, &mut p).unwrap());
+        assert!(
+            fs::read_to_string(&project_path)
+                .unwrap()
+                .contains("signature = \"新署名\"")
         );
     }
 }

@@ -11,8 +11,8 @@ use std::time::SystemTime;
 
 use dnx_core::Meta;
 use dnx_doc::{
-    DocError, DocMeta, ProjectMeta, load_meta, load_project_meta, new_doc_id, save_doc_meta,
-    save_project_meta, write_atomically,
+    DocError, DocMeta, ProjectMeta, load_doc_meta, load_meta, load_project_meta, new_doc_id,
+    save_doc_meta, save_project_meta, write_atomically,
 };
 use dnx_vcs::{Repository, VcsError, validate_doc_id};
 
@@ -70,16 +70,20 @@ pub struct Project {
 impl Project {
     /// 显示用项目名：`name` 有非空白值则用 `name`，否则用目录名。
     pub fn display_name(&self) -> String {
-        if let Some(name) = &self.meta.name {
-            if !name.trim().is_empty() {
-                return name.clone();
-            }
-        }
-        self.root
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.root.display().to_string())
+        display_name_for(&self.root, &self.meta)
     }
+}
+
+/// 按项目级属性计算显示用项目名：`name` 有非空白值则用 `name`，否则用目录名。
+pub fn display_name_for(root: &Path, meta: &ProjectMeta) -> String {
+    if let Some(name) = &meta.name {
+        if !name.trim().is_empty() {
+            return name.clone();
+        }
+    }
+    root.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| root.display().to_string())
 }
 
 /// 列表中的一条公文条目：正常或损坏都保留显示，不静默跳过。
@@ -123,10 +127,14 @@ pub struct LoadedDocument {
     pub doc_id: String,
     /// 公文目录（`docs/<doc-id>/`）；后续保存正文与资源都经它定位，调用方不自己拼路径。
     pub doc_dir: PathBuf,
+    /// 所属项目的 `project.toml` 路径（属性保存后重新合并生效属性用）。
+    pub project_toml: PathBuf,
     /// `正文.md` 原始文本（严格 UTF-8）。
     pub body: String,
     /// 合并后的属性。
     pub meta: Meta,
+    /// 文档级 `属性.toml` 的原始键（区分缺键与显式空串，属性抽屉草稿用）。
+    pub doc_meta: DocMeta,
 }
 
 /// 项目 / 公文操作错误（`Display` 一律包含相关文件或目录路径与原因）。
@@ -642,6 +650,7 @@ pub fn load(root: &Path, doc_id: &str) -> Result<LoadedDocument, ProjectError> {
 
     let meta = load_meta(&project_toml, &attr_path)
         .map_err(|e| doc_err(&attr_path, e))?;
+    let doc_meta = load_doc_meta(&attr_path).map_err(|e| doc_err(&attr_path, e))?;
     if meta.doc_id != doc_id {
         return Err(ProjectError::DocIdMismatch {
             path: attr_path,
@@ -653,8 +662,10 @@ pub fn load(root: &Path, doc_id: &str) -> Result<LoadedDocument, ProjectError> {
     Ok(LoadedDocument {
         doc_id: doc_id.to_string(),
         doc_dir,
+        project_toml,
         body,
         meta,
+        doc_meta,
     })
 }
 

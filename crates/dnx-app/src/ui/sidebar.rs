@@ -435,11 +435,15 @@ pub fn show_sidebar(
 }
 
 /// 渲染左导航相关对话框：新建项目（输入名称）、新建公文（输入标题）。
+///
+/// `before_switch` 在新建项目替换当前工作区之前调用（S4.5 §3.4：切换前先同步落盘
+/// 正文与两类属性；失败则显示在对话框内联错误里，不切换项目）。
 pub fn show_project_dialogs(
     ui: &mut Ui<'_>,
     workspace: &mut Option<ProjectWorkspace>,
     sidebar: &mut SidebarState,
     settings_path: &Path,
+    before_switch: &mut dyn FnMut() -> Result<(), String>,
     tokens: &Tokens,
 ) {
     if sidebar.open_new_project_dialog {
@@ -482,16 +486,19 @@ pub fn show_project_dialogs(
                     if ui.button("创建项目").primary().clicked() {
                         let parent = sidebar.pending_new_project_parent.clone();
                         let name = sidebar.new_project_name.clone();
-                        let outcome = parent
-                            .map(|parent| {
-                                create_project_in_parent(
-                                    &parent,
-                                    &name,
-                                    settings_path,
-                                    sidebar,
-                                )
-                            })
-                            .unwrap_or_else(|| Err("请先选择父目录".to_owned()));
+                        let outcome = match before_switch() {
+                            Ok(()) => parent
+                                .map(|parent| {
+                                    create_project_in_parent(
+                                        &parent,
+                                        &name,
+                                        settings_path,
+                                        sidebar,
+                                    )
+                                })
+                                .unwrap_or_else(|| Err("请先选择父目录".to_owned())),
+                            Err(msg) => Err(msg),
+                        };
                         match outcome {
                             Ok(ws) => {
                                 *workspace = Some(ws);

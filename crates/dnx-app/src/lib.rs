@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod attrs;
 pub mod autosave;
 pub mod draft;
 pub mod project;

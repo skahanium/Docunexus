@@ -15,7 +15,7 @@ use std::time::Instant;
 use dnx_core::{
     Block, Diagnostic, Document, HeadingLevel, Level, Meta, OutputCaps, Span, Spec,
 };
-use dnx_doc::{number, parse, validate};
+use dnx_doc::{DocMeta, ProjectMeta, load_meta, load_project_meta, number, parse, validate};
 use dnx_font::FontSet;
 
 use crate::autosave::{self, Debouncer, SaveError, SaveState};
@@ -105,6 +105,11 @@ impl DraftState {
         self.touch();
     }
 
+    /// 强制下一次 `recompute` 重算一次（属性变化后用；与修订号无关）。
+    pub fn invalidate(&mut self) {
+        self.computed_revision = None;
+    }
+
     /// 修订号变化时重算一次并缓存；未变化时立即返回 `false`（不解析、不校验）。
     pub fn recompute(&mut self, meta: &Meta, fonts: &FontSet, doc_dir: &Path) -> bool {
         if self.computed_revision == Some(self.revision) {
@@ -186,6 +191,24 @@ impl DraftState {
     }
 }
 
+/// 按 `load_meta` 的逐字段合并规则，从项目级默认与文档级草稿算出当前生效属性。
+///
+/// 与 `load_meta` 的唯一差别是有效标题缺失或为空串时不报错而得到空串：属性抽屉允许作者
+/// 把标题留空继续编辑（界面显示错误态，导出时才拒绝），缓存仍需按当前草稿校验其他字段。
+pub fn effective_meta(project: &ProjectMeta, doc: &DocMeta) -> Meta {
+    let pick = |doc_value: &Option<String>, project_value: &Option<String>| match doc_value {
+        Some(value) => Some(value.clone()),
+        None => project_value.clone(),
+    };
+    let optional = |value: Option<String>| value.filter(|text| !text.is_empty());
+    Meta {
+        doc_id: doc.doc_id.clone(),
+        title: pick(&doc.title, &project.title).unwrap_or_default(),
+        signature: optional(pick(&doc.signature, &project.signature)),
+        date: optional(pick(&doc.date, &project.date)),
+    }
+}
+
 fn extract_outline(document: &Document) -> Vec<OutlineItem> {
     let mut items = Vec::new();
     for (section_index, section) in document.sections.iter().enumerate() {
@@ -217,8 +240,13 @@ pub struct EditorSession {
     pub doc_id: String,
     /// 公文目录（校验资源路径与后续保存正文用，界面层不自己拼）。
     pub doc_dir: PathBuf,
+    /// 所属项目的 `project.toml` 路径（属性保存后重新合并生效属性用）。
+    pub project_toml: PathBuf,
     /// 合并后的属性（S4.5 属性保存后重新读取并强制重算一次）。
     pub meta: Meta,
+    /// 文档级属性草稿（`属性.toml` 的原始键；`None` 表示该键不写、回落项目级，
+    /// `Some("")` 表示显式空串、不回落）。
+    pub doc_meta: DocMeta,
     /// 草稿缓存（缓冲区、修订号、诊断、大纲）。
     pub draft: DraftState,
     /// 最近一帧编辑器拿到的光标字节位置（用于大纲高亮当前标题）。
@@ -232,6 +260,8 @@ pub struct EditorSession {
     pub pending_jump: Option<Span>,
     /// 正文自动保存的防抖状态机（S4.4）。
     pub autosave: Debouncer,
+    /// 文档级属性自动保存的防抖状态机（S4.5）。
+    pub meta_autosave: Debouncer,
 }
 
 impl EditorSession {
@@ -241,13 +271,16 @@ impl EditorSession {
         Self {
             doc_id: document.doc_id,
             doc_dir: document.doc_dir,
+            project_toml: document.project_toml,
             meta: document.meta,
+            doc_meta: document.doc_meta,
             draft,
             caret: None,
             selection: None,
             pending_replace: None,
             pending_jump: None,
             autosave: Debouncer::new(),
+            meta_autosave: Debouncer::new(),
         }
     }
 
@@ -282,6 +315,67 @@ impl EditorSession {
         autosave::flush_body(&self.doc_dir, &self.draft.buffer, &mut self.autosave)
     }
 
+    /// 文档级属性文件路径 `docs/<doc-id>/属性.toml`。
+    pub fn doc_meta_path(&self) -> PathBuf {
+        autosave::doc_meta_path(&self.doc_dir)
+    }
+
+    /// 文档级属性保存状态。
+    pub fn meta_save_state(&self) -> &SaveState {
+        self.meta_autosave.state()
+    }
+
+    /// 标记文档级属性有改动：刷新防抖到点时刻（S4.5 §3.2）。
+    pub fn mark_meta_dirty(&mut self, now: Instant) {
+        self.meta_autosave.mark_dirty(now);
+    }
+
+    /// 文档级属性防抖到点时刻（没有待保存时 `None`）。
+    pub fn meta_due(&self) -> Option<Instant> {
+        self.meta_autosave.due()
+    }
+
+    /// 到点则写 `属性.toml`（写前留 `.bak`）；成功后重新合并生效属性并强制重算一次校验。
+    pub fn save_meta_if_due(&mut self, now: Instant) -> Option<Result<(), SaveError>> {
+        let path = self.doc_meta_path();
+        let outcome =
+            autosave::save_doc_meta_if_due(&path, &self.doc_meta, &mut self.meta_autosave, now);
+        if matches!(outcome, Some(Ok(()))) {
+            self.reload_effective_meta();
+        }
+        outcome
+    }
+
+    /// 立即同步落盘文档级属性（`flush()`）：未到期的防抖也取消并写盘；`Clean` 时不写。
+    /// 成功后重新合并生效属性并强制重算一次校验。
+    pub fn flush_meta(&mut self) -> Result<bool, SaveError> {
+        let path = self.doc_meta_path();
+        let wrote = autosave::flush_doc_meta(&path, &self.doc_meta, &mut self.meta_autosave)?;
+        if wrote {
+            self.reload_effective_meta();
+        }
+        Ok(wrote)
+    }
+
+    /// 从磁盘重新读取项目级与文档级属性并合并成生效属性，同时清掉缓存标记强制重算一次。
+    ///
+    /// 正常路径走 `load_meta`（与加载公文同一口径）；作者把有效标题留空时 `load_meta`
+    /// 会按核心管线报错，此时按同一逐字段合并规则，从磁盘项目级属性与当前文档级草稿
+    /// 构造生效属性，使其他字段（如日期缺字）仍能照常校验（标题为空由属性页显示错误态，
+    /// 导出时拒绝）。项目级默认保存后也调用本方法刷新当前公文的生效属性。
+    pub fn reload_effective_meta(&mut self) {
+        let attr_path = self.doc_meta_path();
+        let meta = match load_meta(&self.project_toml, &attr_path) {
+            Ok(meta) => meta,
+            Err(_) => {
+                let project = load_project_meta(&self.project_toml).unwrap_or_default();
+                effective_meta(&project, &self.doc_meta)
+            }
+        };
+        self.meta = meta;
+        self.draft.invalidate();
+    }
+
     /// 当前光标所在标题的大纲下标。
     pub fn current_heading_index(&self) -> Option<usize> {
         self.caret
@@ -296,7 +390,14 @@ mod tests {
     use std::sync::OnceLock;
     use std::time::Instant;
 
+    use dnx_doc::{
+        DocMeta, ProjectMeta, load_doc_meta, load_meta, save_doc_meta, save_project_meta,
+    };
     use dnx_font::{FontConfig, FontFaceIndices, LoadedFont, registered_names};
+
+    use crate::attrs::{self, ProjectAttrs};
+    use crate::autosave::{DEBOUNCE, SaveState};
+    use crate::project::LoadedDocument;
 
     /// 按《测试与验收策略》§4 的字体测试环境契约动态挑系统 CJK 字体（不硬编码文件名），
     /// 并加载成 `FontSet`。找不到时明确 panic。
@@ -513,6 +614,256 @@ mod tests {
         assert!(attachment_section.section == 1, "附件节小节序号应为 1");
         // 正文节第二节标题 "（一）工作目标"；附件节节标题 "附件1"
         assert!(expected.iter().any(|(n, t, _)| n == "附件1" && t == "附件"));
+    }
+
+    /// 属性自动保存测试用临时项目：`project.toml` 带项目默认标题与署名，
+    /// 公文 `doc-test` 的 `属性.toml` 初始只有 `doc-id`（三项都缺键、全部回落项目级）。
+    struct AttrWorkspace {
+        dir: PathBuf,
+        root: PathBuf,
+        doc_dir: PathBuf,
+        doc_id: String,
+    }
+
+    impl AttrWorkspace {
+        fn new(tag: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "dnx-attr-test-{}-{seq}-{tag}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let root = dir.join("项目");
+            let doc_id = "doc-test".to_owned();
+            let doc_dir = root.join("docs").join(&doc_id);
+            std::fs::create_dir_all(doc_dir.join("资源")).unwrap();
+            save_project_meta(
+                &root.join("project.toml"),
+                &ProjectMeta {
+                    name: Some("测试项目".to_owned()),
+                    title: Some("项目默认标题".to_owned()),
+                    signature: Some("默认署名".to_owned()),
+                    date: None,
+                },
+            )
+            .unwrap();
+            std::fs::write(doc_dir.join("正文.md"), "初始正文").unwrap();
+            save_doc_meta(
+                &doc_dir.join("属性.toml"),
+                &DocMeta {
+                    doc_id: doc_id.clone(),
+                    title: None,
+                    signature: None,
+                    date: None,
+                },
+            )
+            .unwrap();
+            Self {
+                dir,
+                root,
+                doc_dir,
+                doc_id,
+            }
+        }
+
+        fn project_toml(&self) -> PathBuf {
+            self.root.join("project.toml")
+        }
+
+        fn attr_path(&self) -> PathBuf {
+            self.doc_dir.join("属性.toml")
+        }
+
+        fn attr_bak(&self) -> PathBuf {
+            self.doc_dir.join("属性.toml.bak")
+        }
+
+        fn session(&self) -> EditorSession {
+            let document = crate::project::load(&self.root, &self.doc_id).unwrap();
+            EditorSession::new(document)
+        }
+    }
+
+    impl Drop for AttrWorkspace {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.dir).ok();
+        }
+    }
+
+    #[test]
+    fn attr_draft_writes_only_specified_keys_and_round_trips() {
+        let ws = AttrWorkspace::new("keys");
+        let mut session = ws.session();
+        // 只勾选标题并填值；署名不勾选（缺键）。
+        session.doc_meta.title = Some("文档标题".to_owned());
+        session.mark_meta_dirty(Instant::now());
+        assert!(matches!(
+            session.save_meta_if_due(Instant::now() + DEBOUNCE),
+            Some(Ok(()))
+        ));
+
+        let text = std::fs::read_to_string(ws.attr_path()).unwrap();
+        assert!(text.contains("title = \"文档标题\""), "{text}");
+        assert!(!text.contains("signature"), "未勾选的署名不应写出: {text}");
+        assert!(!text.contains("date"), "{text}");
+        assert_eq!(
+            load_doc_meta(&ws.attr_path()).unwrap(),
+            session.doc_meta,
+            "读回的 DocMeta 与草稿一致"
+        );
+        assert_eq!(session.meta_save_state(), &SaveState::Clean);
+        assert_eq!(session.meta.title, "文档标题");
+        assert_eq!(
+            session.meta.signature.as_deref(),
+            Some("默认署名"),
+            "未勾选署名仍回落项目级"
+        );
+    }
+
+    #[test]
+    fn attr_checked_but_empty_signature_writes_empty_and_does_not_fall_back() {
+        let ws = AttrWorkspace::new("empty-signature");
+        let mut session = ws.session();
+        session.doc_meta.signature = Some(String::new());
+        session.mark_meta_dirty(Instant::now());
+        assert!(matches!(
+            session.save_meta_if_due(Instant::now() + DEBOUNCE),
+            Some(Ok(()))
+        ));
+
+        let text = std::fs::read_to_string(ws.attr_path()).unwrap();
+        assert!(text.contains("signature = \"\""), "{text}");
+        assert_eq!(
+            load_doc_meta(&ws.attr_path()).unwrap().signature,
+            Some(String::new()),
+            "文件里是显式空串"
+        );
+        let merged = load_meta(&ws.project_toml(), &ws.attr_path()).unwrap();
+        assert_eq!(merged.signature, None, "显式空串读回是未填，不回落项目级");
+        assert_eq!(session.meta.signature, None, "保存后生效属性已重新合并");
+    }
+
+    #[test]
+    fn attr_first_save_leaves_no_bak_and_second_keeps_first_as_bak() {
+        let ws = AttrWorkspace::new("bak");
+        // 模拟一个尚不存在属性文件的新公文目录：第一次保存直接创建文件，无 .bak 可留。
+        std::fs::remove_file(ws.attr_path()).unwrap();
+        let document = LoadedDocument {
+            doc_id: ws.doc_id.clone(),
+            doc_dir: ws.doc_dir.clone(),
+            project_toml: ws.project_toml(),
+            body: "初始正交".to_owned(),
+            meta: Meta {
+                doc_id: ws.doc_id.clone(),
+                title: "初始标题".to_owned(),
+                signature: Some("默认署名".to_owned()),
+                date: None,
+            },
+            doc_meta: DocMeta {
+                doc_id: ws.doc_id.clone(),
+                title: Some("初始标题".to_owned()),
+                signature: None,
+                date: None,
+            },
+        };
+        let mut session = EditorSession::new(document);
+        session.doc_meta.title = Some("第一次保存".to_owned());
+        session.mark_meta_dirty(Instant::now());
+        assert!(matches!(
+            session.save_meta_if_due(Instant::now() + DEBOUNCE),
+            Some(Ok(()))
+        ));
+        assert!(!ws.attr_bak().exists(), "第一次保存不留 .bak");
+        let first = std::fs::read_to_string(ws.attr_path()).unwrap();
+        assert!(first.contains("title = \"第一次保存\""), "{first}");
+
+        session.doc_meta.title = Some("第二次保存".to_owned());
+        session.mark_meta_dirty(Instant::now());
+        assert!(session.flush_meta().unwrap());
+        assert_eq!(
+            std::fs::read_to_string(ws.attr_bak()).unwrap(),
+            first,
+            "第二次保存后 .bak 是第一次的内容"
+        );
+        assert!(
+            std::fs::read_to_string(ws.attr_path())
+                .unwrap()
+                .contains("第二次保存")
+        );
+    }
+
+    #[test]
+    fn project_default_save_updates_unchecked_doc_inheritance() {
+        let ws = AttrWorkspace::new("project-default");
+        let session = ws.session();
+        assert_eq!(session.meta.signature.as_deref(), Some("默认署名"));
+
+        let mut attrs =
+            ProjectAttrs::new(&ws.root, load_project_meta(&ws.project_toml()).unwrap());
+        attrs.signature = "新默认署名".to_owned();
+        assert!(attrs.sync_draft(Instant::now()));
+        assert!(matches!(
+            attrs.save_if_due(Instant::now() + DEBOUNCE),
+            Some(Ok(()))
+        ));
+        assert!(
+            std::fs::read_to_string(ws.project_toml())
+                .unwrap()
+                .contains("signature = \"新默认署名\"")
+        );
+        let merged = load_meta(&ws.project_toml(), &ws.attr_path()).unwrap();
+        assert_eq!(
+            merged.signature.as_deref(),
+            Some("新默认署名"),
+            "未勾选署名的公文读到新的项目默认"
+        );
+
+        // 统一 flush 路径下当前会话的生效属性也随即更新，并强制下一次重算。
+        let mut editor = Some(session);
+        let mut project = Some(attrs);
+        project.as_mut().unwrap().signature = "再改署名".to_owned();
+        project
+            .as_mut()
+            .unwrap()
+            .sync_draft(Instant::now());
+        let outcome = attrs::flush_all(&mut editor, &mut project).unwrap();
+        assert!(outcome.project_meta_saved);
+        let mut session = editor.unwrap();
+        assert_eq!(session.meta.signature.as_deref(), Some("再改署名"));
+        assert!(session.recompute(test_fonts()), "属性保存后缓存应强制重算一次");
+    }
+
+    #[test]
+    fn attr_save_failure_keeps_draft_and_records_failed_reason() {
+        let ws = AttrWorkspace::new("failure");
+        let mut session = ws.session();
+        session.doc_meta.title = Some("保留的标题".to_owned());
+        session.mark_meta_dirty(Instant::now());
+        std::fs::remove_dir_all(&ws.doc_dir).unwrap();
+
+        let err = match session.save_meta_if_due(Instant::now() + DEBOUNCE) {
+            Some(Err(err)) => err,
+            other => panic!("目录被删后属性保存应失败: {other:?}"),
+        };
+        assert!(err.to_string().contains("属性.toml"), "{err}");
+        match session.meta_save_state() {
+            SaveState::Failed { reason } => {
+                assert!(reason.contains("属性.toml"), "{reason}");
+                assert!(
+                    reason.contains(&ws.doc_dir.display().to_string()),
+                    "失败原因带路径: {reason}"
+                );
+            }
+            other => panic!("状态应为 Failed，实际 {other:?}"),
+        }
+        assert_eq!(
+            session.doc_meta.title.as_deref(),
+            Some("保留的标题"),
+            "保存失败后草稿不丢失"
+        );
+        assert_eq!(session.meta_autosave.save_count(), 0);
     }
 
     #[test]

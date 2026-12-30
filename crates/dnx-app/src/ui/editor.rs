@@ -185,6 +185,8 @@ pub struct EditorUi {
     pub scheduled_count: u64,
     /// 查找条状态。
     pub find: FindState,
+    /// Ctrl+S 请求本帧之后统一落盘正文、文档属性与项目属性（由顶层 `DnxApp` 消费）。
+    pub flush_requested: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -334,12 +336,13 @@ fn spawn_wake_thread(waker: Waker, due: Instant) {
         });
 }
 
-/// 若正文处于待保存且当前没有等待中的唤醒线程，则取 `ui.waker()` 排程一次到点唤醒。
+/// 若存在待保存目标（正文 / 文档属性 / 项目属性中最早的到点时刻）且当前没有等待中的
+/// 唤醒线程，则取 `ui.waker()` 排程一次到点唤醒（S4.4 §3.2、S4.5 §3.2 §3.3）。
 ///
 /// 同一时刻最多一个等待中的线程：已有线程在睡时不再起第二个；等旧线程到点唤醒的下一帧
 /// 清掉排程标记，如仍待保存（被再次改动推迟了到点时刻）再为新的到点时刻排程。
-fn schedule_wake_if_needed(ui: &mut Ui<'_>, editor_ui: &mut EditorUi, session: &EditorSession) {
-    let Some(due) = session.due() else {
+pub fn schedule_wake_if_needed(ui: &mut Ui<'_>, editor_ui: &mut EditorUi, due: Option<Instant>) {
+    let Some(due) = due else {
         return;
     };
     let now = Instant::now();
@@ -550,7 +553,7 @@ pub fn show_editor(
     // 7. 快捷键（只在编辑区有焦点时处理；每次改写经 ui.replace_text，独立撤销步）。
     if focused {
         if ui.shortcut_pressed(Shortcut::command('s')) {
-            let _ = session.flush_body();
+            editor_ui.flush_requested = true;
             ui.request_repaint();
         }
         if ui.shortcut_pressed(Shortcut::command('f')) {
@@ -601,8 +604,7 @@ pub fn show_editor(
         }
     }
 
-    // 9. 若待保存且没有等待中的唤醒线程，排程一次到点唤醒。
-    schedule_wake_if_needed(ui, editor_ui, session);
+    // 9. 到点唤醒由顶层 `DnxApp` 在本帧外壳渲染后按三类保存目标统一排程（S4.5）。
 
     // 10. 回写光标/选区，供大纲高亮与后续步骤使用。
     if let Some(selection) = ui.text_selection(&response) {

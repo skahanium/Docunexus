@@ -7,11 +7,13 @@
 use cpui::Ui;
 use dnx_font::FontSet;
 
+use crate::attrs::ProjectAttrs;
 use crate::autosave::SaveState;
 use crate::draft::{EditorSession, OutlineItem};
 use crate::settings::ThemePreference;
 
 use super::editor::{EditorUi, show_editor};
+use super::inspector::{effective_title, show_meta_page, show_settings_page};
 use super::sidebar::{OutlineView, ProjectWorkspace, SidebarState, show_sidebar};
 use super::theme::{
     DRAWER_WIDTH, ROW_HEIGHT, SPACE_2, SPACE_3, SPACE_4, TEXT_BODY, TEXT_CAPTION, TEXT_META,
@@ -77,6 +79,39 @@ pub struct ShellArgs<'a> {
     pub editor: &'a mut Option<EditorSession>,
     /// 编辑器界面侧状态（查找条、唤醒排程）。
     pub editor_ui: &'a mut EditorUi,
+    /// 当前项目的项目级属性草稿与自动保存（S4.5）。
+    pub project_attrs: &'a mut Option<ProjectAttrs>,
+}
+
+/// 合并正文、文档属性与项目属性的保存状态：任一失败即显示失败（取第一条原因）；
+/// 否则任一待保存/保存中即“保存中…”；都干净即“已保存”。没有任何目标时返回未修改。
+fn merge_save_states(
+    editor: Option<&EditorSession>,
+    project_attrs: Option<&ProjectAttrs>,
+) -> (bool, bool, Option<String>) {
+    let mut has_target = false;
+    let mut pending = false;
+    let mut failure: Option<String> = None;
+    let mut scan = |state: &SaveState| {
+        has_target = true;
+        match state {
+            SaveState::Pending { .. } | SaveState::Saving => pending = true,
+            SaveState::Failed { reason } => {
+                if failure.is_none() {
+                    failure = Some(reason.clone());
+                }
+            }
+            SaveState::Clean => {}
+        }
+    };
+    if let Some(session) = editor {
+        scan(session.save_state());
+        scan(session.meta_save_state());
+    }
+    if let Some(attrs) = project_attrs {
+        scan(attrs.save_state());
+    }
+    (has_target, pending, failure)
 }
 
 /// 渲染外壳。
@@ -89,10 +124,21 @@ pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> Shel
         fonts,
         editor,
         editor_ui,
+        project_attrs,
     } = args;
     let mut outcome = ShellOutcome::default();
     // 顶栏与底部状态栏显示的保存状态（本帧渲染前快照；编辑器列可能在同一帧落盘）。
-    let save_state = editor.as_ref().map(|session| session.save_state().clone());
+    let (has_target, any_pending, failure_reason) =
+        merge_save_states(editor.as_ref(), project_attrs.as_ref());
+    // 顶栏公文标题显示当前生效的标题（文档级有则用文档级，否则项目级）；按当前属性草稿
+    // 计算，作者在属性页 / 项目分区改动时无需等落盘即可看到生效标题变化。
+    let project_meta = project_attrs
+        .as_ref()
+        .map(|attrs| attrs.meta.clone())
+        .unwrap_or_default();
+    let document_title: Option<String> = editor
+        .as_ref()
+        .map(|session| effective_title(&session.doc_meta, &project_meta));
 
     ui.column()
         .w_fill()
@@ -110,14 +156,27 @@ pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> Shel
                 .children(|ui| {
                     let name = state.project_name.as_deref().unwrap_or(EMPTY_PROJECT_LABEL);
                     ui.text(name).text_size(TEXT_BODY).text_color(tokens.text);
-                    // 保存状态三态（S4.4 §3.3）：保存中…（Pending / Saving）、已保存、保存失败（error 色）
-                    let (save_text, save_color) = match save_state.as_ref() {
-                        None => ("保存状态：未修改", tokens.text_muted),
-                        Some(SaveState::Clean) => ("已保存", tokens.text_muted),
-                        Some(SaveState::Pending { .. } | SaveState::Saving) => {
-                            ("保存中…", tokens.text_muted)
-                        }
-                        Some(SaveState::Failed { .. }) => ("保存失败", tokens.error),
+                    if let Some(title) = document_title.as_deref() {
+                        let (shown, color) = if title.trim().is_empty() {
+                            ("（未命名公文）", tokens.text_muted)
+                        } else {
+                            (title, tokens.text)
+                        };
+                        ui.text("·")
+                            .text_size(TEXT_BODY)
+                            .text_color(tokens.text_muted);
+                        ui.text(shown).text_size(TEXT_BODY).text_color(color);
+                    }
+                    // 保存状态三态（S4.4 §3.3、S4.5 §3.2）：保存中…（任一目标 Pending / Saving）、
+                    // 已保存、保存失败（任一目标 Failed，error 色）。
+                    let (save_text, save_color) = if !has_target {
+                        ("保存状态：未修改", tokens.text_muted)
+                    } else if failure_reason.is_some() {
+                        ("保存失败", tokens.error)
+                    } else if any_pending {
+                        ("保存中…", tokens.text_muted)
+                    } else {
+                        ("已保存", tokens.text_muted)
                     };
                     ui.text(save_text)
                         .text_size(TEXT_META)
@@ -216,9 +275,18 @@ pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> Shel
                                 );
                                 match state.drawer_tab {
                                     DrawerTab::Meta => {
-                                        ui.text("属性抽屉占位（S4.5 接入）")
-                                            .text_size(TEXT_META)
-                                            .text_color(tokens.text_muted);
+                                        if let Some(session) = editor.as_mut() {
+                                            show_meta_page(
+                                                ui,
+                                                session,
+                                                Some(&project_meta),
+                                                tokens,
+                                            );
+                                        } else {
+                                            ui.text("尚未选中公文")
+                                                .text_size(TEXT_META)
+                                                .text_color(tokens.text_muted);
+                                        }
                                     }
                                     DrawerTab::History => {
                                         ui.text("历史抽屉占位（S4.6 接入）")
@@ -226,21 +294,14 @@ pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> Shel
                                             .text_color(tokens.text_muted);
                                     }
                                     DrawerTab::Settings => {
-                                        ui.text("外观主题")
-                                            .text_size(TEXT_SECTION)
-                                            .text_color(tokens.text);
-                                        let mut current = theme_pref;
-                                        if ui
-                                            .select(
-                                                &mut current,
-                                                &[
-                                                    (ThemePreference::Light, "浅色"),
-                                                    (ThemePreference::Dark, "深色"),
-                                                ],
-                                            )
-                                            .changed()
-                                        {
-                                            outcome.theme_changed = Some(current);
+                                        let settings = show_settings_page(
+                                            ui,
+                                            theme_pref,
+                                            project_attrs.as_mut(),
+                                            tokens,
+                                        );
+                                        if settings.theme_changed.is_some() {
+                                            outcome.theme_changed = settings.theme_changed;
                                         }
                                     }
                                 }
@@ -248,13 +309,7 @@ pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> Shel
                     }
                 });
 
-            // 底部状态栏 28：保存失败时显示原因（S4.4 §3.1）；否则显示侧栏反馈
-            let save_failure = editor.as_ref().and_then(|session| {
-                match session.save_state() {
-                    SaveState::Failed { reason } => Some(reason.clone()),
-                    _ => None,
-                }
-            });
+            // 底部状态栏 28：任一目标保存失败时显示原因（S4.4 §3.1、S4.5 §3.2）；否则显示侧栏反馈
             ui.row()
                 .w_fill()
                 .h(ROW_HEIGHT)
@@ -262,7 +317,7 @@ pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> Shel
                 .items_center()
                 .bg(tokens.surface_alt)
                 .children(|ui| {
-                    if let Some(reason) = &save_failure {
+                    if let Some(reason) = &failure_reason {
                         ui.text(format!("保存失败：{reason}"))
                             .text_size(TEXT_CAPTION)
                             .text_color(tokens.error);

@@ -4,15 +4,18 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use cpui::{App, FileDialog, Options, Ui, Window};
-use dnx_doc::{load_font_config, load_fonts};
+use dnx_doc::{load_font_config, load_fonts, load_project_meta};
 use dnx_font::FontSet;
 
+use crate::attrs::{self, FlushOutcome, ProjectAttrs};
+use crate::autosave::SaveError;
 use crate::draft::EditorSession;
 use crate::project;
 use crate::settings::{AppSettings, SettingsError, ThemePreference, load_settings, save_settings};
 
 pub mod editor;
 pub mod font_gate;
+pub mod inspector;
 pub mod shell;
 pub mod sidebar;
 pub mod theme;
@@ -50,6 +53,8 @@ pub struct DnxApp {
     pub fonts: Option<FontSet>,
     /// 当前公文的编辑会话（`None` 表示未选中或打开失败）。
     pub editor: Option<EditorSession>,
+    /// 当前项目的项目级属性草稿与自动保存（S4.5；`None` 表示未打开项目）。
+    pub project_attrs: Option<ProjectAttrs>,
     /// 编辑器界面侧状态（查找条、到点唤醒排程；用到 cpui `Waker`，故在 UI 层）。
     pub editor_ui: editor::EditorUi,
     /// 需要弹对话框告知作者的配置损坏原因（`ui.toml` 读不出等）。
@@ -116,6 +121,7 @@ impl DnxApp {
             workspace: None,
             fonts,
             editor: None,
+            project_attrs: None,
             editor_ui: editor::EditorUi::default(),
             config_notice,
             config_notice_dialog_opened: false,
@@ -132,12 +138,66 @@ impl DnxApp {
     fn restore_last_project(&mut self) {
         self.workspace =
             sidebar::restore_last_project(&self.settings_path, &mut self.sidebar_state);
+        self.sync_project_attrs();
         self.sync_shell_project_name();
         self.sync_editor_with_selection();
     }
 
-    /// 让编辑会话跟随当前选中的公文：选中变化时先 `flush()` 旧公文正文（S4.4 §3.6：失败则不切换
-    /// 并显示原因），成功后再从磁盘 `project::load` 整体载入新公文（S4.3 §3.2）；未选中时关闭会话。
+    /// 让项目级属性草稿跟随当前工作区：工作区为空时清空；打开 / 新建 / 切换项目时从
+    /// `project.toml` 读入四个字段（`load_project_meta`）。同一项目不重建，保留正在编辑的
+    /// 草稿与防抖计时。
+    fn sync_project_attrs(&mut self) {
+        let root = self.workspace.as_ref().map(|ws| ws.root.clone());
+        match root {
+            None => self.project_attrs = None,
+            Some(root) => {
+                let same = self
+                    .project_attrs
+                    .as_ref()
+                    .is_some_and(|attrs| attrs.root == root);
+                if !same {
+                    let meta = load_project_meta(&root.join("project.toml")).unwrap_or_default();
+                    self.project_attrs = Some(ProjectAttrs::new(&root, meta));
+                }
+            }
+        }
+    }
+
+    /// 统一落盘正文、文档级属性与项目级属性（S4.5 §3.4），并同步保存后需要刷新的界面状态。
+    pub fn flush(&mut self) -> Result<FlushOutcome, SaveError> {
+        let outcome = attrs::flush_all(&mut self.editor, &mut self.project_attrs)?;
+        self.apply_flush_outcome(outcome);
+        Ok(outcome)
+    }
+
+    /// 属性保存成功后刷新界面：项目名称变化刷新左导航顶部项目名；项目级默认 / 文档级标题
+    /// 变化刷新公文列表；生效属性与校验重算已由会话的 reload 完成。
+    fn apply_flush_outcome(&mut self, outcome: FlushOutcome) {
+        if outcome.project_meta_saved {
+            let name = self.project_attrs.as_ref().map(ProjectAttrs::display_name);
+            if let Some(name) = name {
+                if let Some(workspace) = self.workspace.as_mut() {
+                    workspace.name = name;
+                    workspace.refresh();
+                }
+            }
+        } else if outcome.doc_meta_saved {
+            let title_ok = self
+                .editor
+                .as_ref()
+                .is_some_and(|session| !session.meta.title.trim().is_empty());
+            if title_ok {
+                if let Some(workspace) = self.workspace.as_mut() {
+                    workspace.refresh();
+                }
+            }
+        }
+        self.sync_shell_project_name();
+    }
+
+    /// 让编辑会话跟随当前选中的公文：选中变化时先统一 `flush()` 正文与两类属性
+    /// （S4.4 §3.6、S4.5 §3.4：失败则不切换并显示原因），成功后再从磁盘 `project::load`
+    /// 整体载入新公文（S4.3 §3.2）；未选中时先落盘再关闭会话。
     pub fn sync_editor_with_selection(&mut self) {
         let Some(workspace) = self.workspace.as_ref() else {
             self.editor = None;
@@ -145,19 +205,33 @@ impl DnxApp {
             return;
         };
         let root = workspace.root.clone();
+        let project_toml = root.join("project.toml");
         let Some(doc_id) = self.sidebar_state.selected_doc.clone() else {
+            if self.editor.is_some() {
+                if let Err(err) = self.flush() {
+                    self.sidebar_state.status_bar = format!("保存失败，未关闭公文：{err}");
+                    return;
+                }
+            }
             self.editor = None;
             self.editor_ui.find.close();
             return;
         };
-        if let Some(session) = self.editor.as_mut() {
-            if session.doc_id == doc_id {
+        if let Some(session) = self.editor.as_ref() {
+            if session.project_toml == project_toml && session.doc_id == doc_id {
                 return;
             }
-            // 换公文之前先把当前正文未落盘的改动同步落盘；失败则不切换、选中退回旧公文。
-            if let Err(err) = session.flush_body() {
-                let old_id = session.doc_id.clone();
-                self.sidebar_state.selected_doc = Some(old_id);
+        }
+        if self.editor.is_some() {
+            let same_project = self
+                .editor
+                .as_ref()
+                .is_some_and(|session| session.project_toml == project_toml);
+            if let Err(err) = self.flush() {
+                if same_project {
+                    let old_id = self.editor.as_ref().map(|session| session.doc_id.clone());
+                    self.sidebar_state.selected_doc = old_id;
+                }
                 self.sidebar_state.status_bar = format!("保存失败，未切换公文：{err}");
                 return;
             }
@@ -174,9 +248,10 @@ impl DnxApp {
         }
     }
 
-    /// 每帧渲染前处理到点自动保存与排程标记过期（S4.4 §3.2）。
+    /// 每帧渲染前处理三类保存目标的到点自动保存与排程标记过期（S4.4 §3.2、S4.5 §3.2 §3.3）。
     ///
-    /// 放在 `show_shell` 之前：这样到点落盘后同一帧的顶栏就能显示“已保存”/“保存失败”。
+    /// 放在 `show_shell` 之前：这样到点落盘后同一帧的顶栏就能显示“已保存”/“保存失败”，
+    /// 属性落盘后的生效属性与校验也在同一帧刷新。
     fn tick_autosave(&mut self) {
         let now = Instant::now();
         if let Some(due) = self.editor_ui.wake_due
@@ -184,8 +259,25 @@ impl DnxApp {
         {
             self.editor_ui.wake_due = None;
         }
+        let mut outcome = FlushOutcome::default();
         if let Some(session) = self.editor.as_mut() {
             let _ = session.save_if_due(now);
+            if matches!(session.save_meta_if_due(now), Some(Ok(()))) {
+                outcome.doc_meta_saved = true;
+            }
+        }
+        if let Some(attrs) = self.project_attrs.as_mut() {
+            if matches!(attrs.save_if_due(now), Some(Ok(()))) {
+                outcome.project_meta_saved = true;
+            }
+        }
+        if outcome.doc_meta_saved || outcome.project_meta_saved {
+            if outcome.project_meta_saved {
+                if let Some(session) = self.editor.as_mut() {
+                    session.reload_effective_meta();
+                }
+            }
+            self.apply_flush_outcome(outcome);
         }
     }
 
@@ -220,9 +312,17 @@ impl DnxApp {
     pub fn handle_folder_dialog_result(&mut self, key: &str, dir: &Path) {
         match key {
             sidebar::OPEN_FOLDER_DIALOG_KEY => {
+                // 切换项目前先把正文与两类属性同步落盘（S4.5 §3.4）；失败则不切换项目。
+                if let Err(err) = self.flush() {
+                    self.sidebar_state.status_bar = format!("保存失败，未切换项目：{err}");
+                    return;
+                }
                 match sidebar::open_project_dir(dir, &self.settings_path, &mut self.sidebar_state)
                 {
-                    Ok(ws) => self.workspace = Some(ws),
+                    Ok(ws) => {
+                        self.workspace = Some(ws);
+                        self.sync_project_attrs();
+                    }
                     Err(msg) => self.sidebar_state.status_bar = msg,
                 }
             }
@@ -300,6 +400,7 @@ impl App for DnxApp {
                         fonts: self.fonts.as_ref(),
                         editor: &mut self.editor,
                         editor_ui: &mut self.editor_ui,
+                        project_attrs: &mut self.project_attrs,
                     },
                     &tokens,
                 );
@@ -332,27 +433,61 @@ impl App for DnxApp {
                     }
                 }
 
+                let old_root = self.workspace.as_ref().map(|ws| ws.root.clone());
+                let mut flushed_outcome: Option<FlushOutcome> = None;
+                let mut before_switch = || {
+                    attrs::flush_all(&mut self.editor, &mut self.project_attrs)
+                        .map(|outcome| {
+                            flushed_outcome = Some(outcome);
+                        })
+                        .map_err(|err| err.to_string())
+                };
                 sidebar::show_project_dialogs(
                     ui,
                     &mut self.workspace,
                     &mut self.sidebar_state,
                     &self.settings_path,
+                    &mut before_switch,
                     &tokens,
                 );
+                if let Some(outcome) = flushed_outcome
+                    && self.workspace.as_ref().map(|ws| ws.root.clone()) == old_root
+                {
+                    self.apply_flush_outcome(outcome);
+                }
+
+                // Ctrl+S（S4.4 §3.4）：统一落盘正文与两类属性。
+                if self.editor_ui.flush_requested {
+                    self.editor_ui.flush_requested = false;
+                    if let Err(err) = self.flush() {
+                        self.sidebar_state.status_bar = format!("保存失败：{err}");
+                    }
+                }
+
+                self.sync_project_attrs();
                 self.sync_shell_project_name();
                 self.sync_editor_with_selection();
+
+                // 到点唤醒排程：正文 / 文档属性 / 项目属性三者取最早到点时刻（S4.5 §3.2 §3.3）。
+                let next_due = [
+                    self.editor.as_ref().and_then(|session| session.due()),
+                    self.editor.as_ref().and_then(|session| session.meta_due()),
+                    self.project_attrs.as_ref().and_then(|attrs| attrs.due()),
+                ]
+                .into_iter()
+                .flatten()
+                .min();
+                editor::schedule_wake_if_needed(ui, &mut self.editor_ui, next_due);
             }
         }
     }
 
-    /// 关窗请求（S4.4 §3.6）：先把正文未落盘的改动同步落盘（S4.5 起还有属性）；
-    /// 失败则记录原因并返回 `false` 不关窗，成功返回 `true`。
+    /// 关窗请求（S4.4 §3.6、S4.5 §3.4）：先把正文与两类属性未落盘的改动同步落盘；
+    /// 任一失败则记录原因并返回 `false` 不关窗，成功返回 `true`。
     fn close_requested(&mut self, _window: Window) -> bool {
-        if let Some(session) = self.editor.as_mut() {
-            if let Err(err) = session.flush_body() {
-                self.sidebar_state.status_bar = format!("无法关闭：{err}");
-                return false;
-            }
+        if let Err(err) = self.flush() {
+            self.sidebar_state.status_bar = format!("无法关闭：{err}");
+            return false;
         }
         true
     }

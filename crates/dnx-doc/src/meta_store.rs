@@ -149,6 +149,42 @@ pub fn load_project_meta(path: &Path) -> Result<ProjectMeta, DocError> {
     })
 }
 
+/// 只读文档级 `属性.toml` 并解析成 [`DocMeta`]（S4.5 §3.1，属性抽屉用）。
+///
+/// 规则与 `load_meta` 的文档级部分一致：文件读不出 / 不是合法 TOML / 值不是字符串 /
+/// 白名单外的键 / `doc-id` 缺失、为空或不合法都报错。与 `load_meta` 的区别是**不做合并、
+/// 也不要求 `title` 存在或非空**：界面要区分"键缺失"（`None`，回落项目级）与"显式空串"
+/// （`Some("")`，不回落），而合并后的 `Meta` 无法反推两者；标题为空是作者编辑中的合法草稿，
+/// 导出校验时才拒绝。
+pub fn load_doc_meta(path: &Path) -> Result<DocMeta, DocError> {
+    let text = std::fs::read_to_string(path).map_err(|err| DocError::Unreadable {
+        path: path.to_path_buf(),
+        reason: err.to_string(),
+    })?;
+    let table = parse_table(path, &text)?;
+    check_keys(path, &table, DOC_KEYS)?;
+    let doc_id = required(path, &table, "doc-id")?;
+    if let Some(reason) = doc_id_problem(&doc_id) {
+        return Err(DocError::InvalidDocId {
+            path: path.to_path_buf(),
+            doc_id,
+            reason,
+        });
+    }
+    let get = |key: &str| {
+        table
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    Ok(DocMeta {
+        doc_id,
+        title: get("title"),
+        signature: get("signature"),
+        date: get("date"),
+    })
+}
+
 /// 保存文档级 `属性.toml`。原文件已存在时先留底为 `属性.toml.bak`。
 ///
 /// `doc_id` 为空或不能当目录名用时拒绝，既不写目标文件也不写 `.bak`。
@@ -894,5 +930,88 @@ mod tests {
             load_project_meta(&path),
             Err(DocError::Unreadable { .. })
         ));
+    }
+
+    #[test]
+    fn load_doc_meta_round_trips_and_distinguishes_missing_from_blank() {
+        let root = scratch("load-doc-roundtrip");
+        let path = root.join("属性.toml");
+        let meta = DocMeta {
+            doc_id: "notice-001".to_string(),
+            title: Some("通知标题".to_string()),
+            signature: None,
+            date: Some(String::new()),
+        };
+        save_doc_meta(&path, &meta).unwrap();
+        assert_eq!(load_doc_meta(&path).unwrap(), meta);
+        assert!(!root.join("属性.toml.bak").exists(), "只读不应产生 .bak");
+
+        // 缺键全部读回 None。
+        let missing = root.join("缺键属性.toml");
+        write(&missing, "doc-id = \"notice-002\"\n");
+        let loaded = load_doc_meta(&missing).unwrap();
+        assert_eq!(loaded.doc_id, "notice-002");
+        assert_eq!(loaded.title, None);
+        assert_eq!(loaded.signature, None);
+        assert_eq!(loaded.date, None);
+
+        // 显式空串全部读回 Some("")，不能被当成缺键。
+        let blank = root.join("空串属性.toml");
+        write(
+            &blank,
+            "doc-id = \"notice-003\"\ntitle = \"\"\nsignature = \"\"\ndate = \"\"\n",
+        );
+        let loaded = load_doc_meta(&blank).unwrap();
+        assert_eq!(loaded.title, Some(String::new()));
+        assert_eq!(loaded.signature, Some(String::new()));
+        assert_eq!(loaded.date, Some(String::new()));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn load_doc_meta_rejects_unknown_key_wrong_type_and_bad_doc_id() {
+        let root = scratch("load-doc-bad");
+        std::fs::create_dir_all(&root).unwrap();
+        let cases = [
+            (
+                "白名单外键",
+                "doc-id = \"notice-001\"\nauthor = \"张三\"\n",
+                "unknown:author",
+            ),
+            (
+                "值类型错",
+                "doc-id = \"notice-001\"\ndate = 2026\n",
+                "type:date",
+            ),
+            ("缺少 doc-id", "title = \"标题\"\n", "missing:doc-id"),
+            ("doc-id 为空", "doc-id = \"\"\ntitle = \"标题\"\n", "blank:doc-id"),
+            ("doc-id 不合法", "doc-id = \"a/b\"\ntitle = \"标题\"\n", "invalid"),
+            ("非法 TOML", "doc-id = \n", "toml"),
+        ];
+        for (name, text, expected) in cases {
+            let path = root.join(format!("{name}.toml"));
+            write(&path, text);
+            let err = load_doc_meta(&path).expect_err("应拒绝");
+            let matched = match expected {
+                "unknown:author" => matches!(&err, DocError::UnknownKey { key, .. } if key == "author"),
+                "type:date" => {
+                    matches!(&err, DocError::WrongType { key, found, .. } if key == "date" && *found == "整数")
+                }
+                "missing:doc-id" => {
+                    matches!(&err, DocError::Missing { key, .. } if key == "doc-id")
+                }
+                "blank:doc-id" => matches!(&err, DocError::Blank { key, .. } if key == "doc-id"),
+                "invalid" => matches!(&err, DocError::InvalidDocId { .. }),
+                "toml" => matches!(&err, DocError::Toml { .. }),
+                other => panic!("未知期望 {other}"),
+            };
+            assert!(matched, "{name}: {err}");
+        }
+        let missing = root.join("不存在").join("属性.toml");
+        assert!(matches!(
+            load_doc_meta(&missing),
+            Err(DocError::Unreadable { .. })
+        ));
+        std::fs::remove_dir_all(&root).ok();
     }
 }

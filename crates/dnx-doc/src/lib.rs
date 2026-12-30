@@ -2,7 +2,7 @@
 //! 导出模板的加载、校验、转换与保存。
 //!
 //! 出口各自独立、不做组合包装（开发与解耦原则禁止"再加一层包装"）：
-//! - [`load_meta`]：读项目级与文档级属性 TOML，合并成契约层的 `Meta`；[`load_project_meta`] 只读项目级；[`new_doc_id`] 生成新建公文的 `doc-id`
+//! - [`load_meta`]：读项目级与文档级属性 TOML，合并成契约层的 `Meta`；[`load_project_meta`] 只读项目级；[`load_doc_meta`] 只读文档级原始键；[`new_doc_id`] 生成新建公文的 `doc-id`
 //! - [`load_font_config`] / [`save_font_config`]：读写用户字体配置 TOML（公文版式规范 §5.1.1）→ `FontConfig`
 //! - [`parse`]：markdown 正文 → `Document`（标题的 `number` 一律空串）
 //! - [`load_fonts`] / [`validate`]：按配置加载字体、校验（一次报全）
@@ -47,7 +47,7 @@ pub use font_config::{load_font_config, save_font_config};
 pub use meta::{load_meta, new_doc_id};
 pub use meta_store::{
     BACKUP_FORMAT_VERSION, BackupSummary, DocMeta, ProjectMeta, RestoreSummary, export_meta_backup,
-    load_project_meta, restore_meta_backup, save_doc_meta, save_project_meta,
+    load_doc_meta, load_project_meta, restore_meta_backup, save_doc_meta, save_project_meta,
 };
 pub use number::number;
 pub use parse::parse;
