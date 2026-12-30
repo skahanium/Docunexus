@@ -15,11 +15,11 @@ use std::time::Instant;
 use dnx_core::{
     Block, Diagnostic, Document, HeadingLevel, Level, Meta, OutputCaps, Span, Spec,
 };
-use dnx_doc::{DocMeta, ProjectMeta, load_meta, load_project_meta, number, parse, validate};
+use dnx_doc::{DocMeta, load_project_meta, number, parse, validate};
 use dnx_font::FontSet;
 
 use crate::autosave::{self, Debouncer, SaveError, SaveState};
-use crate::project::LoadedDocument;
+use crate::project::{LoadedDocument, effective_meta};
 
 /// 阶段 1 / 阶段 4 前的输出能力：表格与图片都还不支持，由校验期拦下（与 CLI 同一口径）。
 const OUTPUT_CAPS: OutputCaps = OutputCaps {
@@ -191,24 +191,6 @@ impl DraftState {
     }
 }
 
-/// 按 `load_meta` 的逐字段合并规则，从项目级默认与文档级草稿算出当前生效属性。
-///
-/// 与 `load_meta` 的唯一差别是有效标题缺失或为空串时不报错而得到空串：属性抽屉允许作者
-/// 把标题留空继续编辑（界面显示错误态，导出时才拒绝），缓存仍需按当前草稿校验其他字段。
-pub fn effective_meta(project: &ProjectMeta, doc: &DocMeta) -> Meta {
-    let pick = |doc_value: &Option<String>, project_value: &Option<String>| match doc_value {
-        Some(value) => Some(value.clone()),
-        None => project_value.clone(),
-    };
-    let optional = |value: Option<String>| value.filter(|text| !text.is_empty());
-    Meta {
-        doc_id: doc.doc_id.clone(),
-        title: pick(&doc.title, &project.title).unwrap_or_default(),
-        signature: optional(pick(&doc.signature, &project.signature)),
-        date: optional(pick(&doc.date, &project.date)),
-    }
-}
-
 fn extract_outline(document: &Document) -> Vec<OutlineItem> {
     let mut items = Vec::new();
     for (section_index, section) in document.sections.iter().enumerate() {
@@ -359,14 +341,13 @@ impl EditorSession {
 
     /// 从磁盘重新读取项目级与文档级属性并合并成生效属性，同时清掉缓存标记强制重算一次。
     ///
-    /// 正常路径走 `load_meta`（与加载公文同一口径）；作者把有效标题留空时 `load_meta`
-    /// 会按核心管线报错，此时按同一逐字段合并规则，从磁盘项目级属性与当前文档级草稿
-    /// 构造生效属性，使其他字段（如日期缺字）仍能照常校验（标题为空由属性页显示错误态，
-    /// 导出时拒绝）。项目级默认保存后也调用本方法刷新当前公文的生效属性。
+    /// 走 [`crate::project::load_effective_meta`]（与加载公文同一口径，有效标题为空时得到空串
+    /// 而不是报错）；磁盘读不回时按当前草稿与项目级默认构造，保证校验仍按作者看到的属性进行。
+    /// 项目级默认保存后也调用本方法刷新当前公文的生效属性。
     pub fn reload_effective_meta(&mut self) {
         let attr_path = self.doc_meta_path();
-        let meta = match load_meta(&self.project_toml, &attr_path) {
-            Ok(meta) => meta,
+        let meta = match crate::project::load_effective_meta(&self.project_toml, &attr_path) {
+            Ok((meta, _)) => meta,
             Err(_) => {
                 let project = load_project_meta(&self.project_toml).unwrap_or_default();
                 effective_meta(&project, &self.doc_meta)

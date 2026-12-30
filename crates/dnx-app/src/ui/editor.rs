@@ -5,10 +5,13 @@
 //! - 用 cpui 的 `Response::changed()` 检测缓冲区变化（键入、`replace_text`、粘贴都触发），
 //!   变化后修订号 +1、按需重算并 `mark_dirty` 进入 400 ms 防抖。
 //! - 没有输入时框架不一定重绘，所以用 `ui.waker()` 起一次性线程睡到到点时刻后 `wake()`；
-//!   同一时刻最多一个等待中的线程（线程只持有 `Waker` 与延迟，不借用界面状态）。
+//!   同一时刻最多一个等待中的线程（线程只持有 `Waker`、延迟与唤醒代际，不借用界面状态），
+//!   `flush()` 或已无待保存目标时取消仍在睡的线程。
 //! - 快捷键只在编辑区有焦点时处理；程序改写一律经 `ui.replace_text`（独立撤销步）。
 
 use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use cpui::{Color, Key, Shortcut, Ui, Waker};
@@ -177,7 +180,7 @@ struct FindUi {
 }
 
 /// 编辑器界面侧状态（放在 UI 层：保存调度用到 cpui 的 `Waker`，不能放进编排层）。
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct EditorUi {
     /// 当前正等待到点唤醒的线程对应的到点时刻（`None` 表示没有等待中的线程）。
     pub wake_due: Option<Instant>,
@@ -187,6 +190,31 @@ pub struct EditorUi {
     pub find: FindState,
     /// Ctrl+S 请求本帧之后统一落盘正文、文档属性与项目属性（由顶层 `DnxApp` 消费）。
     pub flush_requested: bool,
+    /// 唤醒代际：每次排程或取消都加一；睡醒的线程发现代际已变就不再唤醒（被取消）。
+    wake_generation: Arc<AtomicU64>,
+}
+
+impl Default for EditorUi {
+    fn default() -> Self {
+        Self {
+            wake_due: None,
+            scheduled_count: 0,
+            find: FindState::default(),
+            flush_requested: false,
+            wake_generation: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
+impl EditorUi {
+    /// 取消仍在睡的到点唤醒线程并清掉排程标记（S4.4 §3.2：`flush()` 之后或已无待保存目标时）。
+    ///
+    /// 代际加一后旧线程睡醒也不会再调用 `Waker::wake()`，因此取消之后可以立刻为新的到点
+    /// 时刻重新排程，仍满足“同一时刻最多一个等待中的线程”。
+    pub fn cancel_wake(&mut self) {
+        self.wake_generation.fetch_add(1, Ordering::SeqCst);
+        self.wake_due = None;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -325,14 +353,17 @@ pub fn bold_edit(buffer: &str, selection: Range<usize>) -> (Range<usize>, String
 // 到点唤醒调度（S4.4 §3.2）
 // ---------------------------------------------------------------------------
 
-/// 起一个一次性线程：睡到 `due` 后调用 `waker.wake()`。线程只持有 `Waker`（Send + Sync）与延迟。
-fn spawn_wake_thread(waker: Waker, due: Instant) {
+/// 起一个一次性线程：睡到 `due` 后调用 `waker.wake()`；期间代际已变（被取消或已重新排程）
+/// 则什么都不做。线程只持有 `Waker`（Send + Sync）、延迟与代际计数。
+fn spawn_wake_thread(waker: Waker, due: Instant, generation: Arc<AtomicU64>, token: u64) {
     let delay = due.saturating_duration_since(Instant::now());
     let _ = std::thread::Builder::new()
         .name("dnx-autosave-wake".to_owned())
         .spawn(move || {
             std::thread::sleep(delay);
-            waker.wake();
+            if generation.load(Ordering::SeqCst) == token {
+                waker.wake();
+            }
         });
 }
 
@@ -340,9 +371,13 @@ fn spawn_wake_thread(waker: Waker, due: Instant) {
 /// 唤醒线程，则取 `ui.waker()` 排程一次到点唤醒（S4.4 §3.2、S4.5 §3.2 §3.3）。
 ///
 /// 同一时刻最多一个等待中的线程：已有线程在睡时不再起第二个；等旧线程到点唤醒的下一帧
-/// 清掉排程标记，如仍待保存（被再次改动推迟了到点时刻）再为新的到点时刻排程。
+/// 清掉排程标记，如仍待保存（被再次改动推迟了到点时刻）再为新的到点时刻排程。已无待保存
+/// 目标（`flush()` 或到点落盘之后）时取消仍在睡的线程并清掉排程标记。
 pub fn schedule_wake_if_needed(ui: &mut Ui<'_>, editor_ui: &mut EditorUi, due: Option<Instant>) {
     let Some(due) = due else {
+        if editor_ui.wake_due.is_some() {
+            editor_ui.cancel_wake();
+        }
         return;
     };
     let now = Instant::now();
@@ -353,9 +388,10 @@ pub fn schedule_wake_if_needed(ui: &mut Ui<'_>, editor_ui: &mut EditorUi, due: O
         editor_ui.wake_due = None;
     }
     let waker = ui.waker();
+    let token = editor_ui.wake_generation.fetch_add(1, Ordering::SeqCst) + 1;
     editor_ui.wake_due = Some(due);
     editor_ui.scheduled_count = editor_ui.scheduled_count.wrapping_add(1);
-    spawn_wake_thread(waker, due);
+    spawn_wake_thread(waker, due, editor_ui.wake_generation.clone(), token);
 }
 
 // ---------------------------------------------------------------------------
@@ -740,8 +776,14 @@ mod tests {
         let woken = Arc::new(AtomicBool::new(false));
         let flag = woken.clone();
         let waker = Waker::new(move || flag.store(true, Ordering::SeqCst));
+        let generation = Arc::new(AtomicU64::new(1));
         let started = Instant::now();
-        spawn_wake_thread(waker, Instant::now() + Duration::from_millis(60));
+        spawn_wake_thread(
+            waker,
+            Instant::now() + Duration::from_millis(60),
+            generation.clone(),
+            1,
+        );
         assert!(!woken.load(Ordering::SeqCst), "到点前不应提前唤醒");
         let deadline = started + Duration::from_secs(2);
         while !woken.load(Ordering::SeqCst) && Instant::now() < deadline {
@@ -751,6 +793,39 @@ mod tests {
         assert!(
             started.elapsed() >= Duration::from_millis(55),
             "唤醒应在到点之后发生"
+        );
+    }
+
+    #[test]
+    fn cancelled_wake_thread_does_not_wake_waker() {
+        let woken = Arc::new(AtomicBool::new(false));
+        let flag = woken.clone();
+        let waker = Waker::new(move || flag.store(true, Ordering::SeqCst));
+        let generation = Arc::new(AtomicU64::new(1));
+        let due = Instant::now() + Duration::from_millis(60);
+        spawn_wake_thread(waker, due, generation.clone(), 1);
+        // 排程之后被取消（flush 或重新排程）：代际加一，旧线程睡醒后不再唤醒。
+        generation.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !woken.load(Ordering::SeqCst),
+            "被取消的唤醒线程不应再调用 Waker::wake"
+        );
+    }
+
+    #[test]
+    fn cancel_wake_clears_schedule_and_bumps_generation() {
+        let mut editor_ui = EditorUi {
+            wake_due: Some(Instant::now() + Duration::from_millis(400)),
+            ..EditorUi::default()
+        };
+        let before = editor_ui.wake_generation.load(Ordering::SeqCst);
+        editor_ui.cancel_wake();
+        assert_eq!(editor_ui.wake_due, None, "取消后不应再有排程标记");
+        assert_eq!(
+            editor_ui.wake_generation.load(Ordering::SeqCst),
+            before + 1,
+            "取消应推进代际，使仍在睡的线程失效"
         );
     }
 }

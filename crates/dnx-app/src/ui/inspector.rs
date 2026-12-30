@@ -65,9 +65,12 @@ pub fn effective_title(doc: &DocMeta, project: &ProjectMeta) -> String {
     }
 }
 
-/// 有效标题是否为空（纯空白也算空；导出时会被拒绝）。
+/// 有效标题是否为空（**空串**）。
+///
+/// 口径与管线层 `dnx_doc::load_meta` 一致：它只拒绝空串标题，纯空白标题照常放行，
+/// 所以界面也不对纯空白标题谎报“导出时会被拒绝”。
 pub fn title_is_empty(doc: &DocMeta, project: &ProjectMeta) -> bool {
-    effective_title(doc, project).trim().is_empty()
+    effective_title(doc, project).is_empty()
 }
 
 /// 不勾选“在本文档中指定”时的说明文字：继承自项目默认的值，项目级也没有时为“未设置”。
@@ -210,6 +213,13 @@ pub fn show_settings_page(
                         .text_color(tokens.text_muted);
                 }
                 Some(attrs) => {
+                    if let Some(reason) = &attrs.load_error {
+                        ui.text(format!(
+                            "项目级属性读取失败，为避免覆盖原文件未写盘：{reason}"
+                        ))
+                        .text_size(TEXT_CAPTION)
+                        .text_color(tokens.error);
+                    }
                     if let SaveState::Failed { reason } = attrs.save_state() {
                         ui.text(format!("保存失败：{reason}"))
                             .text_size(TEXT_CAPTION)
@@ -242,4 +252,55 @@ pub fn show_settings_page(
             }
         });
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc(title: Option<&str>) -> DocMeta {
+        DocMeta {
+            doc_id: "doc-test".to_owned(),
+            title: title.map(str::to_owned),
+            signature: None,
+            date: None,
+        }
+    }
+
+    fn project(title: Option<&str>) -> ProjectMeta {
+        ProjectMeta {
+            title: title.map(str::to_owned),
+            ..ProjectMeta::default()
+        }
+    }
+
+    #[test]
+    fn effective_title_prefers_doc_level_including_blank_and_falls_back_to_project() {
+        assert_eq!(effective_title(&doc(Some("文档标题")), &project(Some("项目标题"))), "文档标题");
+        assert_eq!(
+            effective_title(&doc(Some("")), &project(Some("项目标题"))),
+            "",
+            "文档级显式空串不回落项目级"
+        );
+        assert_eq!(effective_title(&doc(None), &project(Some("项目标题"))), "项目标题");
+        assert_eq!(effective_title(&doc(None), &project(None)), "");
+    }
+
+    #[test]
+    fn title_is_empty_matches_pipeline_blank_only() {
+        assert!(title_is_empty(&doc(Some("")), &project(Some("项目标题"))));
+        assert!(title_is_empty(&doc(None), &project(None)));
+        assert!(!title_is_empty(&doc(None), &project(Some("项目标题"))));
+        assert!(
+            !title_is_empty(&doc(Some("   ")), &project(None)),
+            "纯空白标题管线层不拒绝，界面也不谎报导出被拒"
+        );
+    }
+
+    #[test]
+    fn inherited_caption_names_project_value_or_says_unset() {
+        assert_eq!(inherited_caption(Some("某某办公室")), "继承自项目默认：某某办公室");
+        assert_eq!(inherited_caption(Some("")), "未设置");
+        assert_eq!(inherited_caption(None), "未设置");
+    }
 }

@@ -165,10 +165,15 @@ pub fn create_document_in(
     Ok(id)
 }
 
+/// 有效标题为空时列表行显示的占位文案（条目仍可选中，作者可在属性页把标题补回来）。
+pub const UNTITLED_DOC_LABEL: &str = "（未命名公文）";
+
 /// 一行列表项的显示模型（把借用期的临时字符串先算出来，避免临时值借用）。
 struct RowView {
     label: String,
     is_broken: bool,
+    /// 正常条目但有效标题为空（用占位文案与次要色显示）。
+    placeholder: bool,
     selected: bool,
     broken_reason: Option<String>,
     doc_id: Option<String>,
@@ -178,18 +183,27 @@ fn row_views(documents: &[DocumentEntry], selected_doc: Option<&str>) -> Vec<Row
     documents
         .iter()
         .map(|entry| match entry {
-            DocumentEntry::Normal { doc_id, title } => RowView {
-                label: title.clone(),
-                is_broken: false,
-                selected: selected_doc == Some(doc_id.as_str()),
-                broken_reason: None,
-                doc_id: Some(doc_id.clone()),
-            },
+            DocumentEntry::Normal { doc_id, title } => {
+                let placeholder = title.trim().is_empty();
+                RowView {
+                    label: if placeholder {
+                        UNTITLED_DOC_LABEL.to_owned()
+                    } else {
+                        title.clone()
+                    },
+                    is_broken: false,
+                    placeholder,
+                    selected: selected_doc == Some(doc_id.as_str()),
+                    broken_reason: None,
+                    doc_id: Some(doc_id.clone()),
+                }
+            }
             DocumentEntry::Broken { dir_name, reason } => {
                 let full = format!("{dir_name}：{reason}");
                 RowView {
                     label: format!("{dir_name}（{reason}）"),
                     is_broken: true,
+                    placeholder: false,
                     selected: false,
                     broken_reason: Some(full),
                     doc_id: None,
@@ -326,7 +340,7 @@ pub fn show_sidebar(
                                             .px(SPACE_2)
                                             .rounded(RADIUS_SM)
                                             .bg(bg);
-                                        let color = if view.is_broken {
+                                        let color = if view.is_broken || view.placeholder {
                                             tokens.text_muted
                                         } else {
                                             tokens.text

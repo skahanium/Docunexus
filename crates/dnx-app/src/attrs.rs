@@ -30,6 +30,8 @@ pub struct ProjectAttrs {
     pub date: String,
     /// 项目属性自动保存防抖状态机。
     pub autosave: Debouncer,
+    /// 读取 `project.toml` 失败时的原因；非空时**禁止写盘**——不把默认值写进读不出的原文件。
+    pub load_error: Option<String>,
 }
 
 impl ProjectAttrs {
@@ -43,7 +45,15 @@ impl ProjectAttrs {
             date: meta.date.clone().unwrap_or_default(),
             meta,
             autosave: Debouncer::new(),
+            load_error: None,
         }
+    }
+
+    /// `project.toml` 读不出时的草稿：输入框为空、**写盘被拒绝**（避免覆盖读不出的原文件）。
+    pub fn unreadable(root: &Path, reason: impl Into<String>) -> Self {
+        let mut attrs = Self::new(root, ProjectMeta::default());
+        attrs.load_error = Some(reason.into());
+        attrs
     }
 
     /// `project.toml` 路径。
@@ -95,15 +105,40 @@ impl ProjectAttrs {
     }
 
     /// 到点则写 `project.toml`（写前留 `project.toml.bak`）。
+    ///
+    /// `project.toml` 读不出时（[`ProjectAttrs::unreadable`]）拒绝写盘并把原因记入失败状态，
+    /// 不把默认值写进读不出的原文件。
     pub fn save_if_due(&mut self, now: Instant) -> Option<Result<(), SaveError>> {
+        if !self.autosave.is_due(now) {
+            return None;
+        }
+        if self.load_error.is_some() {
+            return Some(Err(self.refuse_write()));
+        }
         let path = self.project_toml();
         autosave::save_project_meta_if_due(&path, &self.meta, &mut self.autosave, now)
     }
 
     /// 立即同步落盘（`flush()`）：未到期的防抖也立即写；`Clean` 时不写。
     pub fn flush(&mut self) -> Result<bool, SaveError> {
+        if matches!(self.autosave.state(), SaveState::Clean) {
+            return Ok(false);
+        }
+        if self.load_error.is_some() {
+            return Err(self.refuse_write());
+        }
         let path = self.project_toml();
         autosave::flush_project_meta(&path, &self.meta, &mut self.autosave)
+    }
+
+    fn refuse_write(&mut self) -> SaveError {
+        let reason = self.load_error.clone().unwrap_or_default();
+        let err = SaveError {
+            path: self.project_toml(),
+            reason: format!("项目级属性读取失败，为避免覆盖原文件未写盘：{reason}"),
+        };
+        self.autosave.finish_failed(err.to_string());
+        err
     }
 
     /// 当前草稿对应的显示用项目名（`name` 空或纯空白时回落目录名）。
@@ -155,4 +190,70 @@ pub fn flush_all(
         doc_meta_saved,
         project_meta_saved,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn scratch(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "dnx-attrs-test-{}-{seq}-{tag}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn blank_inputs_do_not_write_keys_and_non_blank_keeps_verbatim() {
+        let mut attrs = ProjectAttrs::new(Path::new("项目"), ProjectMeta::default());
+        attrs.name = "  ".to_owned();
+        attrs.title = "默认标题".to_owned();
+        attrs.signature = String::new();
+        attrs.date = " 2026年12月30日 ".to_owned();
+        let meta = attrs.meta_from_inputs();
+        assert_eq!(meta.name, None, "纯空白即该键不写");
+        assert_eq!(meta.title.as_deref(), Some("默认标题"));
+        assert_eq!(meta.signature, None);
+        assert_eq!(
+            meta.date.as_deref(),
+            Some(" 2026年12月30日 "),
+            "非空白值原样保留，不擅自裁剪"
+        );
+    }
+
+    #[test]
+    fn unreadable_project_meta_refuses_to_write_and_keeps_file_untouched() {
+        let root = scratch("unreadable");
+        let project_toml = root.join("project.toml");
+        fs::write(&project_toml, "这不是合法的 TOML = \n").unwrap();
+        let before = fs::read(&project_toml).unwrap();
+
+        let mut attrs = ProjectAttrs::unreadable(&root, "不是合法的 TOML");
+        attrs.name = "新名字".to_owned();
+        assert!(attrs.sync_draft(Instant::now()), "输入框改动仍同步草稿");
+
+        let outcome = attrs.save_if_due(Instant::now() + crate::autosave::DEBOUNCE);
+        let err = match outcome {
+            Some(Err(err)) => err,
+            other => panic!("读不出的项目级属性应拒绝写盘: {other:?}"),
+        };
+        assert!(err.to_string().contains("未写盘"), "{err}");
+        assert!(matches!(attrs.save_state(), SaveState::Failed { .. }));
+        assert_eq!(fs::read(&project_toml).unwrap(), before, "原文件不得被改写");
+        assert_eq!(attrs.save_count(), 0);
+
+        // flush 同样拒绝。
+        attrs.autosave.mark_dirty(Instant::now());
+        assert!(attrs.flush().is_err());
+        assert_eq!(fs::read(&project_toml).unwrap(), before);
+
+        fs::remove_dir_all(&root).ok();
+    }
 }

@@ -14,7 +14,9 @@ use crate::settings::ThemePreference;
 
 use super::editor::{EditorUi, show_editor};
 use super::inspector::{effective_title, show_meta_page, show_settings_page};
-use super::sidebar::{OutlineView, ProjectWorkspace, SidebarState, show_sidebar};
+use super::sidebar::{
+    OutlineView, ProjectWorkspace, SidebarState, UNTITLED_DOC_LABEL, show_sidebar,
+};
 use super::theme::{
     DRAWER_WIDTH, ROW_HEIGHT, SPACE_2, SPACE_3, SPACE_4, TEXT_BODY, TEXT_CAPTION, TEXT_META,
     TEXT_SECTION, TOPBAR_HEIGHT, Tokens,
@@ -157,8 +159,8 @@ pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> Shel
                     let name = state.project_name.as_deref().unwrap_or(EMPTY_PROJECT_LABEL);
                     ui.text(name).text_size(TEXT_BODY).text_color(tokens.text);
                     if let Some(title) = document_title.as_deref() {
-                        let (shown, color) = if title.trim().is_empty() {
-                            ("（未命名公文）", tokens.text_muted)
+                        let (shown, color) = if title.is_empty() {
+                            (UNTITLED_DOC_LABEL, tokens.text_muted)
                         } else {
                             (title, tokens.text)
                         };

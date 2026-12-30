@@ -431,7 +431,7 @@ pub fn create_project(
 /// 列举 `docs/` 下全部条目（含损坏条目，排最后）：
 /// - 必须是目录；
 /// - 目录名必须通过 `dnx_vcs::validate_doc_id`；
-/// - 属性必须能通过 `load_meta` 校验；
+/// - 属性必须能通过 [`load_effective_meta`] 校验（有效标题为空不算损坏，见该函数说明）；
 /// - `属性.toml` 里的 `doc-id` 必须与目录名一致。
 ///
 /// 正常条目按标题排序，损坏条目排在正常条目之后（相互间按目录名排序）。
@@ -500,8 +500,8 @@ pub fn list_documents(root: &Path) -> Vec<DocumentEntry> {
             continue;
         }
 
-        match load_meta(&project_toml, &attr_path) {
-            Ok(meta) => {
+        match load_effective_meta(&project_toml, &attr_path) {
+            Ok((meta, _)) => {
                 if meta.doc_id != dir_name {
                     broken.push((
                         dir_name.clone(),
@@ -624,8 +624,52 @@ fn build_new_document_files(
     Ok(())
 }
 
+/// 按 `load_meta` 的逐字段合并规则，从项目级默认与文档级草稿算出当前生效属性。
+///
+/// 与 `dnx_doc::load_meta` 的唯一差别是有效标题缺失或为空串时不报错而得到空串：
+/// 属性抽屉允许作者把标题留空继续编辑（界面规范 §6.1「字段不完整不阻止保存」），
+/// 应用层需要能打开这样的公文才能让作者把标题补回来；导出仍走管线层的 `load_meta`，
+/// 空标题在那里被拒绝。
+pub fn effective_meta(project: &ProjectMeta, doc: &DocMeta) -> Meta {
+    let pick = |doc_value: &Option<String>, project_value: &Option<String>| match doc_value {
+        Some(value) => Some(value.clone()),
+        None => project_value.clone(),
+    };
+    let optional = |value: Option<String>| value.filter(|text| !text.is_empty());
+    Meta {
+        doc_id: doc.doc_id.clone(),
+        title: pick(&doc.title, &project.title).unwrap_or_default(),
+        signature: optional(pick(&doc.signature, &project.signature)),
+        date: optional(pick(&doc.date, &project.date)),
+    }
+}
+
+/// 读一份公文的生效属性与文档级原始键（`属性.toml` 的键，区分缺键与显式空串）。
+///
+/// 正常路径走 `dnx_doc::load_meta`（与 CLI、导出同一口径）。**只有有效标题缺失或为空串时**
+/// 回落成 [`effective_meta`] 构造的生效属性：属性抽屉允许把标题留空并照常写盘，若应用层
+/// 因此打不开这份公文，作者就没有界面入口把标题补回来。其他错误（读不出、非法 TOML、
+/// 白名单外键、类型错、`doc-id` 不合法）一律原样返回。
+pub fn load_effective_meta(
+    project_toml: &Path,
+    attr_path: &Path,
+) -> Result<(Meta, DocMeta), DocError> {
+    let doc = load_doc_meta(attr_path)?;
+    let meta = match load_meta(project_toml, attr_path) {
+        Ok(meta) => meta,
+        Err(err) => match &err {
+            DocError::Missing { key, .. } | DocError::Blank { key, .. } if key == "title" => {
+                let project = load_project_meta(project_toml)?;
+                effective_meta(&project, &doc)
+            }
+            _ => return Err(err),
+        },
+    };
+    Ok((meta, doc))
+}
+
 /// 读取一份公文：校验 `doc_id` 安全、`正文.md` 存在且为合法 UTF-8（不用替换字符硬读）、
-/// 属性经 `load_meta` 合并，并确认属性里的 `doc-id` 与目录名一致。
+/// 属性经 [`load_effective_meta`] 合并，并确认属性里的 `doc-id` 与目录名一致。
 pub fn load(root: &Path, doc_id: &str) -> Result<LoadedDocument, ProjectError> {
     if let Err(err) = validate_doc_id(doc_id) {
         return Err(ProjectError::InvalidDocId {
@@ -648,9 +692,8 @@ pub fn load(root: &Path, doc_id: &str) -> Result<LoadedDocument, ProjectError> {
         reason: format!("不是合法的 UTF-8（{}）", e.utf8_error()),
     })?;
 
-    let meta = load_meta(&project_toml, &attr_path)
+    let (meta, doc_meta) = load_effective_meta(&project_toml, &attr_path)
         .map_err(|e| doc_err(&attr_path, e))?;
-    let doc_meta = load_doc_meta(&attr_path).map_err(|e| doc_err(&attr_path, e))?;
     if meta.doc_id != doc_id {
         return Err(ProjectError::DocIdMismatch {
             path: attr_path,
@@ -986,5 +1029,40 @@ mod tests {
         assert_eq!(doc.body, "一、总体要求\n正文段落。");
         assert_eq!(doc.meta.title, "标题");
         assert_eq!(doc.doc_dir, root.join("docs").join(&id));
+    }
+
+    #[test]
+    fn blank_or_missing_effective_title_still_opens_and_lists_while_load_meta_still_rejects() {
+        let outer = TempDir::new("blank-title");
+        let root = outer.join("proj");
+        let settings = outer.join("ui.toml");
+        create_project(&root, "项目", &settings).unwrap();
+        let id = create_document(&root, "初始标题", SystemTime::now()).unwrap();
+        let attr = root.join("docs").join(&id).join("属性.toml");
+        let project_toml = root.join("project.toml");
+
+        // 文档级显式空串标题：管线层仍然拒绝（导出时会被拒绝）。
+        fs::write(&attr, format!("doc-id = '{id}'\ntitle = ''\n")).unwrap();
+        assert!(
+            matches!(load_meta(&project_toml, &attr), Err(DocError::Blank { key, .. }) if key == "title"),
+            "管线层仍应拒绝空标题"
+        );
+        // 应用层必须仍能打开与列出这份公文，否则作者无法在界面上把标题补回来。
+        let doc = load(&root, &id).expect("空标题公文应仍能在应用里打开以便修正");
+        assert_eq!(doc.meta.title, "");
+        assert_eq!(doc.doc_meta.title, Some(String::new()));
+        match list_documents(&root).as_slice() {
+            [DocumentEntry::Normal { doc_id, title }] => {
+                assert_eq!(doc_id, &id);
+                assert_eq!(title, "");
+            }
+            other => panic!("应仍是一条正常公文: {other:?}"),
+        }
+
+        // 文档级与项目级都没有标题：同样可打开，标题为空串。
+        fs::write(&attr, format!("doc-id = '{id}'\n")).unwrap();
+        let doc = load(&root, &id).expect("缺标题公文应仍能打开");
+        assert_eq!(doc.meta.title, "");
+        assert_eq!(doc.doc_meta.title, None);
     }
 }

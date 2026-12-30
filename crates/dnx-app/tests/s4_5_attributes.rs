@@ -9,7 +9,7 @@ use cpui::accesskit::Role;
 use cpui::{Context, FontSet, Key, Offscreen, Theme};
 use dnx_app::autosave::SaveState;
 use dnx_app::project;
-use dnx_app::ui::sidebar::OPEN_FOLDER_DIALOG_KEY;
+use dnx_app::ui::sidebar::{OPEN_FOLDER_DIALOG_KEY, UNTITLED_DOC_LABEL};
 use dnx_app::ui::{AppStage, DnxApp};
 use dnx_core::FontRole;
 use dnx_doc::{ProjectMeta, load_doc_meta, save_project_meta};
@@ -75,12 +75,15 @@ fn nodes(ctx: &Context) -> Vec<NodeView> {
         .collect()
 }
 
-fn node_by_label(ctx: &Context, label: &str) -> Option<NodeView> {
-    nodes(ctx).into_iter().find(|node| node.label == label)
+/// 按名字精确找一个节点：按钮 / 复选框 / 输入框的名字在 `label`，纯文本节点的名字在 `value`。
+fn node_by_name(ctx: &Context, name: &str) -> Option<NodeView> {
+    nodes(ctx)
+        .into_iter()
+        .find(|node| node.label == name || node.value == name)
 }
 
 fn find_exact_text_rect(ctx: &Context, exact: &str) -> Option<(f32, f32, f32, f32)> {
-    node_by_label(ctx, exact).map(|node| (node.x, node.y, node.x + node.w, node.y + node.h))
+    node_by_name(ctx, exact).map(|node| (node.x, node.y, node.x + node.w, node.y + node.h))
 }
 
 fn click_at(ctx: &mut Context, target: &mut Offscreen, app: &mut DnxApp, x: f32, y: f32) {
@@ -97,8 +100,14 @@ fn click_at(ctx: &mut Context, target: &mut Offscreen, app: &mut DnxApp, x: f32,
 }
 
 fn click_text(ctx: &mut Context, target: &mut Offscreen, app: &mut DnxApp, exact: &str) {
-    let rect = find_exact_text_rect(ctx, exact)
-        .unwrap_or_else(|| panic!("可访问性树里应能找到 `{exact}`"));
+    let rect = find_exact_text_rect(ctx, exact).unwrap_or_else(|| {
+        let names: Vec<String> = nodes(ctx)
+            .into_iter()
+            .flat_map(|node| [node.label, node.value])
+            .filter(|name| !name.is_empty())
+            .collect();
+        panic!("可访问性树里应能找到 `{exact}`；现有名字：{names:?}");
+    });
     click_at(
         ctx,
         target,
@@ -301,7 +310,7 @@ fn inherited_signature_shows_caption_disabled_input_and_prefills_when_checked() 
         all_text_contains(&fx.ctx, "继承自项目默认：某某办公室"),
         "未勾选署名应显示继承自项目默认的值"
     );
-    let input = node_by_label(&fx.ctx, "署名（文档级）").expect("应能找到署名输入框");
+    let input = node_by_name(&fx.ctx, "署名（文档级）").expect("应能找到署名输入框");
     assert_eq!(input.role, Role::TextInput);
     assert!(input.disabled, "未勾选时署名输入框不可编辑");
     assert_eq!(input.value, "", "未勾选时输入框不显示文档级值");
@@ -317,7 +326,7 @@ fn inherited_signature_shows_caption_disabled_input_and_prefills_when_checked() 
         Some("某某办公室"),
         "勾选后预填当前生效值"
     );
-    let input = node_by_label(&fx.ctx, "署名（文档级）").expect("应能找到署名输入框");
+    let input = node_by_name(&fx.ctx, "署名（文档级）").expect("应能找到署名输入框");
     assert!(!input.disabled, "勾选后输入框可编辑");
     assert_eq!(input.value, "某某办公室", "输入框预填继承的值");
     assert!(
@@ -346,7 +355,7 @@ fn editing_date_saves_after_debounce_and_recomputes_validation_with_missing_char
     let boxes = attribute_checkboxes(&fx.ctx);
     fx.click_node(&boxes[2]);
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
-    let input = node_by_label(&fx.ctx, "成文日期（文档级）").expect("应能找到成文日期输入框");
+    let input = node_by_name(&fx.ctx, "成文日期（文档级）").expect("应能找到成文日期输入框");
     assert!(!input.disabled, "勾选后成文日期输入框可编辑");
     fx.click_node(&input);
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 2);
@@ -420,7 +429,7 @@ fn attribute_save_keeps_editor_undo_history() {
     let boxes = attribute_checkboxes(&fx.ctx);
     fx.click_node(&boxes[2]);
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
-    let input = node_by_label(&fx.ctx, "成文日期（文档级）").expect("应能找到成文日期输入框");
+    let input = node_by_name(&fx.ctx, "成文日期（文档级）").expect("应能找到成文日期输入框");
     fx.click_node(&input);
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 2);
     fx.type_text("2026年1月1日");
@@ -434,7 +443,7 @@ fn attribute_save_keeps_editor_undo_history() {
     assert_eq!(fx.app.editor.as_ref().unwrap().meta_save_state(), &SaveState::Clean);
 
     // 回到编辑器让正文获得焦点，注入 Undo：正文回退到输入之前，撤销历史仍在（C-49）。
-    let textarea = node_by_label(&fx.ctx, "初始正文改动")
+    let textarea = node_by_name(&fx.ctx, "初始正文改动")
         .or_else(|| {
             nodes(&fx.ctx)
                 .into_iter()
@@ -471,7 +480,7 @@ fn settings_project_section_saves_defaults_refreshes_project_name_and_inherited_
     }
 
     // 修改默认署名
-    let signature_input = node_by_label(&fx.ctx, "默认署名").expect("默认署名输入框");
+    let signature_input = node_by_name(&fx.ctx, "默认署名").expect("默认署名输入框");
     assert_eq!(signature_input.role, Role::TextInput);
     fx.click_node(&signature_input);
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 2);
@@ -511,7 +520,7 @@ fn settings_project_section_saves_defaults_refreshes_project_name_and_inherited_
     // 修改项目名称：保存后左导航顶部项目名刷新。
     click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "设置");
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
-    let name_input = node_by_label(&fx.ctx, "项目名称").expect("项目名称输入框");
+    let name_input = node_by_name(&fx.ctx, "项目名称").expect("项目名称输入框");
     fx.click_node(&name_input);
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 2);
     fx.press_key(Key::End);
@@ -562,5 +571,85 @@ fn empty_effective_title_shows_error_caption_but_still_saves_meta() {
     assert!(
         all_text_contains(&fx.ctx, "标题为空，导出时会被拒绝"),
         "保存后错误说明仍在"
+    );
+}
+
+#[test]
+fn cleared_title_stays_openable_and_listed_after_switching_documents() {
+    let dir = TempDir::new("title-reopen");
+    let fonts_toml = write_valid_fonts(&dir);
+    let settings = dir.join("ui.toml");
+    let root = dir.join("项目");
+    project::create_project(&root, "标题项目", &settings).unwrap();
+    save_project_meta(&root.join("project.toml"), &project_defaults()).unwrap();
+    let id_a = project::create_document(&root, "A文档", SystemTime::now()).unwrap();
+    let id_b = project::create_document(&root, "B文档", SystemTime::now()).unwrap();
+    std::fs::write(body_path(&root, &id_a), "甲正文").unwrap();
+    std::fs::write(body_path(&root, &id_b), "乙正文").unwrap();
+
+    let mut app = DnxApp::new(settings, fonts_toml);
+    let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
+    app.handle_folder_dialog_result(OPEN_FOLDER_DIALOG_KEY, &root);
+    frame_n(&mut ctx, &mut target, &mut app, 6);
+    assert_eq!(app.editor.as_ref().unwrap().doc_id, id_a);
+
+    // 清空文档级标题并等自动保存落盘（字段不完整不阻止保存）。
+    {
+        let session = app.editor.as_mut().unwrap();
+        session.doc_meta.title = Some(String::new());
+        session.mark_meta_dirty(Instant::now());
+    }
+    std::thread::sleep(Duration::from_millis(450));
+    frame_n(&mut ctx, &mut target, &mut app, 3);
+    assert!(
+        std::fs::read_to_string(attr_path(&root, &id_a))
+            .unwrap()
+            .contains("title = \"\""),
+        "清空标题应照常写盘"
+    );
+
+    // 切到 B 再切回 A：清空标题的公文必须仍能打开，否则作者没有入口把标题补回来。
+    click_text(&mut ctx, &mut target, &mut app, "B文档");
+    frame_n(&mut ctx, &mut target, &mut app, 6);
+    assert_eq!(app.editor.as_ref().unwrap().doc_id, id_b);
+
+    assert!(
+        all_text_contains(&ctx, UNTITLED_DOC_LABEL),
+        "左导航应把空标题公文显示为占位文案而不是损坏条目"
+    );
+    click_text(&mut ctx, &mut target, &mut app, UNTITLED_DOC_LABEL);
+    frame_n(&mut ctx, &mut target, &mut app, 6);
+    let session = app
+        .editor
+        .as_ref()
+        .expect("清空标题的公文应仍能在应用里打开");
+    assert_eq!(session.doc_id, id_a);
+    assert_eq!(session.meta.title, "");
+    assert_eq!(session.doc_meta.title, Some(String::new()));
+    assert!(
+        !app.sidebar_state.status_bar.contains("打开公文失败"),
+        "不应报打开失败：{}",
+        app.sidebar_state.status_bar
+    );
+
+    // 属性页仍给出错误说明，作者可以在这里把标题补回来。
+    click_text(&mut ctx, &mut target, &mut app, "抽屉");
+    frame_n(&mut ctx, &mut target, &mut app, 4);
+    assert!(all_text_contains(&ctx, "标题为空，导出时会被拒绝"));
+}
+
+#[test]
+fn whitespace_only_title_is_not_reported_as_export_rejected() {
+    let mut fx = open_fixture("whitespace-title", "正文", project_defaults());
+    fx.open_drawer();
+    {
+        let session = fx.app.editor.as_mut().unwrap();
+        session.doc_meta.title = Some("   ".to_owned());
+        session.mark_meta_dirty(Instant::now());
+    }
+    frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
+    assert!(
+        !all_text_contains(&fx.ctx, "标题为空，导出时会被拒绝"),
+        "管线层只拒绝空串标题，纯空白标题不应谎报导出被拒"
     );
 }

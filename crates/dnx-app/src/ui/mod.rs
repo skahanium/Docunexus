@@ -146,6 +146,9 @@ impl DnxApp {
     /// 让项目级属性草稿跟随当前工作区：工作区为空时清空；打开 / 新建 / 切换项目时从
     /// `project.toml` 读入四个字段（`load_project_meta`）。同一项目不重建，保留正在编辑的
     /// 草稿与防抖计时。
+    ///
+    /// `project.toml` 读不出时不静默用默认值顶替（否则下一次保存会把默认值写进原文件）：
+    /// 草稿标记为不可写（[`ProjectAttrs::unreadable`]），并在状态栏说明原因。
     fn sync_project_attrs(&mut self) {
         let root = self.workspace.as_ref().map(|ws| ws.root.clone());
         match root {
@@ -156,22 +159,35 @@ impl DnxApp {
                     .as_ref()
                     .is_some_and(|attrs| attrs.root == root);
                 if !same {
-                    let meta = load_project_meta(&root.join("project.toml")).unwrap_or_default();
-                    self.project_attrs = Some(ProjectAttrs::new(&root, meta));
+                    let project_toml = root.join("project.toml");
+                    self.project_attrs = Some(match load_project_meta(&project_toml) {
+                        Ok(meta) => ProjectAttrs::new(&root, meta),
+                        Err(err) => {
+                            self.sidebar_state.status_bar = format!(
+                                "项目级属性读取失败（{}）：{err}",
+                                project_toml.display()
+                            );
+                            ProjectAttrs::unreadable(&root, err.to_string())
+                        }
+                    });
                 }
             }
         }
     }
 
     /// 统一落盘正文、文档级属性与项目级属性（S4.5 §3.4），并同步保存后需要刷新的界面状态。
+    ///
+    /// 落盘成功后取消仍在睡的到点唤醒线程（S4.4 §3.2：排程标记在 `flush()` 时清除）。
     pub fn flush(&mut self) -> Result<FlushOutcome, SaveError> {
         let outcome = attrs::flush_all(&mut self.editor, &mut self.project_attrs)?;
+        self.editor_ui.cancel_wake();
         self.apply_flush_outcome(outcome);
         Ok(outcome)
     }
 
     /// 属性保存成功后刷新界面：项目名称变化刷新左导航顶部项目名；项目级默认 / 文档级标题
-    /// 变化刷新公文列表；生效属性与校验重算已由会话的 reload 完成。
+    /// 变化刷新公文列表（空标题公文按 [`crate::project::load_effective_meta`] 仍列为正常条目）；
+    /// 生效属性与校验重算已由会话的 reload 完成。
     fn apply_flush_outcome(&mut self, outcome: FlushOutcome) {
         if outcome.project_meta_saved {
             let name = self.project_attrs.as_ref().map(ProjectAttrs::display_name);
@@ -182,14 +198,8 @@ impl DnxApp {
                 }
             }
         } else if outcome.doc_meta_saved {
-            let title_ok = self
-                .editor
-                .as_ref()
-                .is_some_and(|session| !session.meta.title.trim().is_empty());
-            if title_ok {
-                if let Some(workspace) = self.workspace.as_mut() {
-                    workspace.refresh();
-                }
+            if let Some(workspace) = self.workspace.as_mut() {
+                workspace.refresh();
             }
         }
         self.sync_shell_project_name();
