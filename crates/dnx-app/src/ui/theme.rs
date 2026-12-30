@@ -83,6 +83,10 @@ pub const WINDOW_MIN_HEIGHT: f32 = 600.0;
 pub const FONT_LABEL_WIDTH: f32 = 220.0;
 /// 字体表单 face 下拉框宽度。
 pub const FACE_SELECT_WIDTH: f32 = 210.0;
+/// 查找条：查找输入框宽度。
+pub const FIND_QUERY_WIDTH: f32 = 180.0;
+/// 查找条：替换输入框宽度。
+pub const FIND_REPLACE_WIDTH: f32 = 180.0;
 
 /// 16 个颜色角色（《美术设计规范》§3），浅色与深色两套用同一组字段名。
 #[derive(Debug, Clone, Copy, PartialEq)]

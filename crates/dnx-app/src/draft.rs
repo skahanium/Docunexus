@@ -10,6 +10,7 @@
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use dnx_core::{
     Block, Diagnostic, Document, HeadingLevel, Level, Meta, OutputCaps, Span, Spec,
@@ -17,6 +18,7 @@ use dnx_core::{
 use dnx_doc::{number, parse, validate};
 use dnx_font::FontSet;
 
+use crate::autosave::{self, Debouncer, SaveError, SaveState};
 use crate::project::LoadedDocument;
 
 /// 阶段 1 / 阶段 4 前的输出能力：表格与图片都还不支持，由校验期拦下（与 CLI 同一口径）。
@@ -228,6 +230,8 @@ pub struct EditorSession {
     pub pending_replace: Option<(Range<usize>, String)>,
     /// 待下一帧在 textarea 构建后调用 `ui.select_text` 下发的跳转（大纲点击设置）。
     pub pending_jump: Option<Span>,
+    /// 正文自动保存的防抖状态机（S4.4）。
+    pub autosave: Debouncer,
 }
 
 impl EditorSession {
@@ -243,6 +247,7 @@ impl EditorSession {
             selection: None,
             pending_replace: None,
             pending_jump: None,
+            autosave: Debouncer::new(),
         }
     }
 
@@ -250,6 +255,31 @@ impl EditorSession {
     pub fn recompute(&mut self, fonts: &FontSet) -> bool {
         self.draft
             .recompute(&self.meta, fonts, &self.doc_dir)
+    }
+
+    /// 当前正文保存状态。
+    pub fn save_state(&self) -> &SaveState {
+        self.autosave.state()
+    }
+
+    /// 标记正文有改动：刷新防抖到点时刻（S4.4 §3.1）。
+    pub fn mark_dirty(&mut self, now: Instant) {
+        self.autosave.mark_dirty(now);
+    }
+
+    /// 防抖到点时刻（没有待保存时 `None`）。
+    pub fn due(&self) -> Option<Instant> {
+        self.autosave.due()
+    }
+
+    /// 到点则落盘（只写磁盘，不改缓冲区，C-49）。
+    pub fn save_if_due(&mut self, now: Instant) -> Option<Result<(), SaveError>> {
+        autosave::save_if_due(&self.doc_dir, &self.draft.buffer, &mut self.autosave, now)
+    }
+
+    /// 立即同步落盘（`flush()`）：未到期的防抖也取消并写盘；`Clean` 时不写。
+    pub fn flush_body(&mut self) -> Result<bool, SaveError> {
+        autosave::flush_body(&self.doc_dir, &self.draft.buffer, &mut self.autosave)
     }
 
     /// 当前光标所在标题的大纲下标。

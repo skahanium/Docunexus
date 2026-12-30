@@ -1,8 +1,9 @@
 //! 界面层：唯一允许导入 cpui 的模块树（C-56）。
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
-use cpui::{App, FileDialog, Options, Ui};
+use cpui::{App, FileDialog, Options, Ui, Window};
 use dnx_doc::{load_font_config, load_fonts};
 use dnx_font::FontSet;
 
@@ -49,6 +50,8 @@ pub struct DnxApp {
     pub fonts: Option<FontSet>,
     /// 当前公文的编辑会话（`None` 表示未选中或打开失败）。
     pub editor: Option<EditorSession>,
+    /// 编辑器界面侧状态（查找条、到点唤醒排程；用到 cpui `Waker`，故在 UI 层）。
+    pub editor_ui: editor::EditorUi,
     /// 需要弹对话框告知作者的配置损坏原因（`ui.toml` 读不出等）。
     pub config_notice: Option<String>,
     config_notice_dialog_opened: bool,
@@ -113,6 +116,7 @@ impl DnxApp {
             workspace: None,
             fonts,
             editor: None,
+            editor_ui: editor::EditorUi::default(),
             config_notice,
             config_notice_dialog_opened: false,
             pending_folder_request: None,
@@ -132,33 +136,56 @@ impl DnxApp {
         self.sync_editor_with_selection();
     }
 
-    /// 让编辑会话跟随当前选中的公文：选中变化时从磁盘 `project::load` 整体载入正文
-    /// （S4.3 §3.2：换公文时把读到的正文整体赋给缓冲区）；未选中时关闭编辑会话。
+    /// 让编辑会话跟随当前选中的公文：选中变化时先 `flush()` 旧公文正文（S4.4 §3.6：失败则不切换
+    /// 并显示原因），成功后再从磁盘 `project::load` 整体载入新公文（S4.3 §3.2）；未选中时关闭会话。
     pub fn sync_editor_with_selection(&mut self) {
         let Some(workspace) = self.workspace.as_ref() else {
             self.editor = None;
+            self.editor_ui.find.close();
             return;
         };
         let root = workspace.root.clone();
         let Some(doc_id) = self.sidebar_state.selected_doc.clone() else {
             self.editor = None;
+            self.editor_ui.find.close();
             return;
         };
-        if self
-            .editor
-            .as_ref()
-            .is_some_and(|session| session.doc_id == doc_id)
-        {
-            return;
+        if let Some(session) = self.editor.as_mut() {
+            if session.doc_id == doc_id {
+                return;
+            }
+            // 换公文之前先把当前正文未落盘的改动同步落盘；失败则不切换、选中退回旧公文。
+            if let Err(err) = session.flush_body() {
+                let old_id = session.doc_id.clone();
+                self.sidebar_state.selected_doc = Some(old_id);
+                self.sidebar_state.status_bar = format!("保存失败，未切换公文：{err}");
+                return;
+            }
         }
         match project::load(&root, &doc_id) {
             Ok(document) => {
                 self.editor = Some(EditorSession::new(document));
+                self.editor_ui.find.close();
             }
             Err(err) => {
                 self.editor = None;
                 self.sidebar_state.status_bar = format!("打开公文失败：{err}");
             }
+        }
+    }
+
+    /// 每帧渲染前处理到点自动保存与排程标记过期（S4.4 §3.2）。
+    ///
+    /// 放在 `show_shell` 之前：这样到点落盘后同一帧的顶栏就能显示“已保存”/“保存失败”。
+    fn tick_autosave(&mut self) {
+        let now = Instant::now();
+        if let Some(due) = self.editor_ui.wake_due
+            && now >= due
+        {
+            self.editor_ui.wake_due = None;
+        }
+        if let Some(session) = self.editor.as_mut() {
+            let _ = session.save_if_due(now);
         }
     }
 
@@ -262,6 +289,7 @@ impl App for DnxApp {
                 }
             }
             AppStage::Shell => {
+                self.tick_autosave();
                 let outcome = shell::show_shell(
                     ui,
                     shell::ShellArgs {
@@ -271,6 +299,7 @@ impl App for DnxApp {
                         sidebar: &mut self.sidebar_state,
                         fonts: self.fonts.as_ref(),
                         editor: &mut self.editor,
+                        editor_ui: &mut self.editor_ui,
                     },
                     &tokens,
                 );
@@ -314,6 +343,18 @@ impl App for DnxApp {
                 self.sync_editor_with_selection();
             }
         }
+    }
+
+    /// 关窗请求（S4.4 §3.6）：先把正文未落盘的改动同步落盘（S4.5 起还有属性）；
+    /// 失败则记录原因并返回 `false` 不关窗，成功返回 `true`。
+    fn close_requested(&mut self, _window: Window) -> bool {
+        if let Some(session) = self.editor.as_mut() {
+            if let Err(err) = session.flush_body() {
+                self.sidebar_state.status_bar = format!("无法关闭：{err}");
+                return false;
+            }
+        }
+        true
     }
 }
 

@@ -7,10 +7,11 @@
 use cpui::Ui;
 use dnx_font::FontSet;
 
+use crate::autosave::SaveState;
 use crate::draft::{EditorSession, OutlineItem};
 use crate::settings::ThemePreference;
 
-use super::editor::show_editor;
+use super::editor::{EditorUi, show_editor};
 use super::sidebar::{OutlineView, ProjectWorkspace, SidebarState, show_sidebar};
 use super::theme::{
     DRAWER_WIDTH, ROW_HEIGHT, SPACE_2, SPACE_3, SPACE_4, TEXT_BODY, TEXT_CAPTION, TEXT_META,
@@ -74,6 +75,8 @@ pub struct ShellArgs<'a> {
     pub fonts: Option<&'a FontSet>,
     /// 当前公文编辑会话。
     pub editor: &'a mut Option<EditorSession>,
+    /// 编辑器界面侧状态（查找条、唤醒排程）。
+    pub editor_ui: &'a mut EditorUi,
 }
 
 /// 渲染外壳。
@@ -85,8 +88,11 @@ pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> Shel
         sidebar,
         fonts,
         editor,
+        editor_ui,
     } = args;
     let mut outcome = ShellOutcome::default();
+    // 顶栏与底部状态栏显示的保存状态（本帧渲染前快照；编辑器列可能在同一帧落盘）。
+    let save_state = editor.as_ref().map(|session| session.save_state().clone());
 
     ui.column()
         .w_fill()
@@ -104,9 +110,18 @@ pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> Shel
                 .children(|ui| {
                     let name = state.project_name.as_deref().unwrap_or(EMPTY_PROJECT_LABEL);
                     ui.text(name).text_size(TEXT_BODY).text_color(tokens.text);
-                    ui.text("保存状态：未修改")
-                        .text_size(TEXT_CAPTION)
-                        .text_color(tokens.text_muted);
+                    // 保存状态三态（S4.4 §3.3）：保存中…（Pending / Saving）、已保存、保存失败（error 色）
+                    let (save_text, save_color) = match save_state.as_ref() {
+                        None => ("保存状态：未修改", tokens.text_muted),
+                        Some(SaveState::Clean) => ("已保存", tokens.text_muted),
+                        Some(SaveState::Pending { .. } | SaveState::Saving) => {
+                            ("保存中…", tokens.text_muted)
+                        }
+                        Some(SaveState::Failed { .. }) => ("保存失败", tokens.error),
+                    };
+                    ui.text(save_text)
+                        .text_size(TEXT_META)
+                        .text_color(save_color);
                     ui.spacer();
                     if ui.button("抽屉").clicked() {
                         state.drawer_open = !state.drawer_open;
@@ -152,7 +167,7 @@ pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> Shel
                                 if let Some(span) = jump {
                                     session.pending_jump = Some(span);
                                 }
-                                show_editor(ui, session, fonts, tokens);
+                                show_editor(ui, session, fonts, editor_ui, tokens);
                             } else {
                                 // 没有打开公文或无编辑会话时，主区居中给出当前状态说明
                                 // （不重复放按钮：入口都在左栏）。
@@ -233,7 +248,13 @@ pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> Shel
                     }
                 });
 
-            // 底部状态栏 28：显示侧栏反馈（含损坏公文的完整原因）
+            // 底部状态栏 28：保存失败时显示原因（S4.4 §3.1）；否则显示侧栏反馈
+            let save_failure = editor.as_ref().and_then(|session| {
+                match session.save_state() {
+                    SaveState::Failed { reason } => Some(reason.clone()),
+                    _ => None,
+                }
+            });
             ui.row()
                 .w_fill()
                 .h(ROW_HEIGHT)
@@ -241,9 +262,15 @@ pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> Shel
                 .items_center()
                 .bg(tokens.surface_alt)
                 .children(|ui| {
-                    ui.text(sidebar.status_bar.as_str())
-                        .text_size(TEXT_CAPTION)
-                        .text_color(tokens.text_muted);
+                    if let Some(reason) = &save_failure {
+                        ui.text(format!("保存失败：{reason}"))
+                            .text_size(TEXT_CAPTION)
+                            .text_color(tokens.error);
+                    } else {
+                        ui.text(sidebar.status_bar.as_str())
+                            .text_size(TEXT_CAPTION)
+                            .text_color(tokens.text_muted);
+                    }
                 });
         });
 
