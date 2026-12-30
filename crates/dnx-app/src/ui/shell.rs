@@ -111,6 +111,9 @@ pub fn show_shell(
                         .gap(SPACE_2)
                         .bg(tokens.surface)
                         .children(|ui| {
+                            let has_docs = workspace
+                                .as_ref()
+                                .is_some_and(|ws| !ws.documents.is_empty());
                             let selected_title = workspace.as_ref().and_then(|ws| {
                                 let id = sidebar.selected_doc.as_deref()?;
                                 ws.documents.iter().find_map(|e| match e {
@@ -132,12 +135,28 @@ pub fn show_shell(
                                         .text_color(tokens.text_muted);
                                 }
                                 None => {
-                                    ui.text("编辑区")
-                                        .text_size(TEXT_SECTION)
-                                        .text_color(tokens.text);
-                                    ui.text("（未选中公文）Markdown 正文编辑区在 S4.3 接入 TextInput")
-                                        .text_size(TEXT_META)
-                                        .text_color(tokens.text_muted);
+                                    // 主区居中给出当前状态说明（不重复放按钮：入口都在左栏）。
+                                    let (headline, hint) = if workspace.is_none() {
+                                        ("尚未打开项目", "请在左侧打开已有项目，或新建一个项目。")
+                                    } else if !has_docs {
+                                        ("这个项目还没有公文", "请在左侧点击“新建公文”创建第一份公文。")
+                                    } else {
+                                        ("尚未选中公文", "请在左侧文档列表中选择一份公文。")
+                                    };
+                                    ui.column()
+                                        .w_fill()
+                                        .h_fill()
+                                        .gap(SPACE_2)
+                                        .items_center()
+                                        .justify_center()
+                                        .children(|ui| {
+                                            ui.text(headline)
+                                                .text_size(TEXT_SECTION)
+                                                .text_color(tokens.text);
+                                            ui.text(hint)
+                                                .text_size(TEXT_META)
+                                                .text_color(tokens.text_muted);
+                                        });
                                 }
                             }
                         });

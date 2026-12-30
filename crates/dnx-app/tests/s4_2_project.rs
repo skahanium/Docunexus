@@ -277,6 +277,11 @@ fn opening_project_with_three_docs_shows_two_titles_and_broken_entry_with_reason
 
     let ws = app.workspace.as_ref().expect("打开后应有工作区");
     assert_eq!(ws.name, "年度项目");
+    // 项目打开后仍保留切换入口（打开其他项目 / 新建项目）
+    assert!(
+        all_text_contains(&ctx, "新建项目"),
+        "项目打开后仍应有新建项目入口"
+    );
     assert_eq!(ws.documents.len(), 3, "两份正常 + 一份破坏");
     assert!(root.join(".dnx").is_dir(), "打开项目时幂等初始化 .dnx");
     assert_eq!(
@@ -377,6 +382,8 @@ fn new_doc_dialog_rejects_blank_and_creates_selected_document() {
     app.handle_folder_dialog_result(OPEN_FOLDER_DIALOG_KEY, &root);
     frame_n(&mut ctx, &mut target, &mut app, 4);
 
+    // 无公文空态：主区与左栏都给出说明与“新建公文”入口
+    assert!(all_text_contains(&ctx, "这个项目还没有公文"), "无公文空态应说明");
     // 打开新建公文对话框
     click_text(&mut ctx, &mut target, &mut app, "新建公文");
     frame_n(&mut ctx, &mut target, &mut app, 4);

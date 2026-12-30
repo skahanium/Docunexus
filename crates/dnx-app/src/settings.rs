@@ -315,6 +315,18 @@ mod tests {
         assert_eq!(back.theme, ThemePreference::Light);
         assert_eq!(back.default_template, None);
         assert_eq!(back.last_project, None);
+
+        // 深色主题 + 省略可选键：theme 保留，两个可选键不写、读回为 None
+        let dark_only = AppSettings {
+            theme: ThemePreference::Dark,
+            default_template: None,
+            last_project: None,
+        };
+        save_settings(&path, &dark_only).expect("写入深色配置成功");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("default_template"), "{text}");
+        assert!(!text.contains("last_project"), "{text}");
+        assert_eq!(load_settings(&path).unwrap(), dark_only);
     }
 
     #[test]

@@ -217,11 +217,12 @@ impl FontSetupForm {
     }
 
     /// 逐角色打开字体文件验证（每个结果都带角色名与路径），再做一次整套 `load_fonts`
-    /// 确认六个槽组合无误。返回 `(消息列表, 是否全部通过)`，不写任何文件。
-    pub fn verify(&self, config_path: &Path) -> (Vec<String>, bool) {
+    /// 确认六个槽组合无误。返回 `(消息列表, Option<FontConfig>)`：`Some` 表示全部通过
+    /// 且配置可构造；不写任何文件。
+    pub fn verify(&self, config_path: &Path) -> (Vec<String>, Option<FontConfig>) {
         let config = match self.build_config(config_path) {
             Ok(c) => c,
-            Err(errs) => return (errs, false),
+            Err(errs) => return (errs, None),
         };
 
         let mut messages = Vec::new();
@@ -251,34 +252,36 @@ impl FontSetupForm {
             if let Err(diags) = load_fonts(&config) {
                 all_ok = false;
                 for d in diags {
-                    messages.push(format!("字体加载诊断：{}", d.message));
+                    messages.push(format!("字体加载诊断（失败）：{}", d.message));
                 }
             }
         }
-        (messages, all_ok)
+        if all_ok {
+            (messages, Some(config))
+        } else {
+            (messages, None)
+        }
     }
 
     /// 保存按钮逻辑：先 `verify` → 有失败则更新消息、**不写盘**、返回 `None`；
     /// 全部通过才 `save_font_config` 原子写盘，返回 `Some(FontConfig)`。
     pub fn verify_and_save(&mut self, config_path: &Path) -> Option<FontConfig> {
-        let (mut messages, all_ok) = self.verify(config_path);
-        if all_ok {
-            if let Ok(config) = self.build_config(config_path) {
-                if let Err(err) = save_font_config(config_path, &config) {
-                    messages.push(format!("字体配置写盘失败（{}）：{err}", config_path.display()));
-                    self.messages = messages;
-                    self.last_ok = false;
-                    return None;
-                }
-                self.messages = messages;
-                self.last_ok = true;
-                return Some(config);
-            }
+        let (mut messages, config) = self.verify(config_path);
+        let Some(config) = config else {
+            messages.push("存在未通过验证的字体，配置未写盘，仍留在字体配置页。".to_owned());
+            self.messages = messages;
+            self.last_ok = false;
+            return None;
+        };
+        if let Err(err) = save_font_config(config_path, &config) {
+            messages.push(format!("字体配置写盘失败（{}）：{err}", config_path.display()));
+            self.messages = messages;
+            self.last_ok = false;
+            return None;
         }
-        messages.push("存在未通过验证的字体，配置未写盘，仍留在字体配置页。".to_owned());
         self.messages = messages;
-        self.last_ok = false;
-        None
+        self.last_ok = true;
+        Some(config)
     }
 
     fn refresh_face_lists(&mut self, force: bool) {
@@ -302,34 +305,39 @@ impl FontSetupForm {
         }
     }
 
-    /// 渲染完整门禁页（铺满窗口，首屏 800 高内即可看到全部输入与保存按钮）。
+    /// 渲染完整门禁页（铺满窗口可纵向滚动：最小窗口 600 高或验证失败消息较多时仍可看到
+    /// 全部字段与验证结果；800 高首屏即可看到全部输入与保存按钮）。
     pub fn show_gate(&mut self, ui: &mut Ui<'_>, fonts_toml: &Path, tokens: &Tokens) -> bool {
         let mut saved = false;
-        ui.column()
+        ui.scroll()
             .w_fill()
             .h_fill()
-            .p(SPACE_4)
-            .gap(SPACE_2)
             .bg(tokens.bg_window)
             .children(|ui| {
-                ui.text("配置公文字体").text_size(TEXT_TITLE).text_color(tokens.text);
-                ui.text(
-                    "Docunexus 不内置、也不分发公文字体（C-18）。首次使用必须配置五个排版角色对应的本机字体文件，全部验证通过后才能进入项目。",
-                )
-                .text_size(TEXT_META)
-                .text_color(tokens.text);
-                ui.text(
-                    "用途：小标宋—标题；仿宋—正文与落款；黑体—一级标题；楷体—二级标题；宋体—页码；扩展 B 只参与缺字判定。",
-                )
-                .text_size(TEXT_CAPTION)
-                .text_color(tokens.text_muted);
-                ui.text(
-                    "示例提示（GB/T 严格口径，仅作参考、不替你填入）：方正小标宋简体.ttf / 仿宋_GB2312.ttf / simhei.ttf / 楷体_GB2312.ttf / simsun.ttc（系统或当前用户 Fonts 目录）。",
-                )
-                .text_size(TEXT_CAPTION)
-                .text_color(tokens.text_muted);
+                ui.column()
+                    .w_fill()
+                    .p(SPACE_4)
+                    .gap(SPACE_2)
+                    .children(|ui| {
+                        ui.text("配置公文字体").text_size(TEXT_TITLE).text_color(tokens.text);
+                        ui.text(
+                            "Docunexus 不内置、也不分发公文字体（C-18）。首次使用必须配置五个排版角色对应的本机字体文件，全部验证通过后才能进入项目。",
+                        )
+                        .text_size(TEXT_META)
+                        .text_color(tokens.text);
+                        ui.text(
+                            "用途：小标宋—标题；仿宋—正文与落款；黑体—一级标题；楷体—二级标题；宋体—页码；扩展 B 只参与缺字判定。",
+                        )
+                        .text_size(TEXT_CAPTION)
+                        .text_color(tokens.text_muted);
+                        ui.text(
+                            "示例提示（GB/T 严格口径，仅作参考、不替你填入）：方正小标宋简体.ttf / 仿宋_GB2312.ttf / simhei.ttf / 楷体_GB2312.ttf / simsun.ttc（系统或当前用户 Fonts 目录）。",
+                        )
+                        .text_size(TEXT_CAPTION)
+                        .text_color(tokens.text_muted);
 
-                self.show_form(ui, fonts_toml, tokens, "font-gate", "保存并继续", &mut saved);
+                        self.show_form(ui, fonts_toml, tokens, "font-gate", "保存并继续", &mut saved);
+                    });
             });
         saved
     }

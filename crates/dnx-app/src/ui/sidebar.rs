@@ -8,14 +8,14 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use cpui::{Style, Ui};
+use cpui::{Align, Style, Ui};
 
 use crate::project::{self, DocumentEntry};
 use crate::settings::{load_settings, save_settings};
 
 use super::theme::{
-    BORDER_WIDTH, RADIUS_SM, ROW_HEIGHT, SIDEBAR_WIDTH, SPACE_1, SPACE_2, SPACE_3, TEXT_BODY,
-    TEXT_CAPTION, TEXT_SECTION, Tokens,
+    BORDER_WIDTH, RADIUS_SM, ROW_HEIGHT, SIDEBAR_WIDTH, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
+    TEXT_BODY, TEXT_CAPTION, TEXT_SECTION, Tokens,
 };
 
 /// “打开项目”目录选择对话框的 key。
@@ -91,7 +91,10 @@ pub fn restore_last_project(
                 .documents
                 .iter()
                 .find_map(|e| e.doc_id().map(str::to_owned));
-            sidebar.status_bar = format!("已打开上次的项目：{}", workspace.name);
+            sidebar.status_bar = status_with_warning(
+                format!("已打开上次的项目：{}", workspace.name),
+                project.settings_warning.as_deref(),
+            );
             Some(workspace)
         }
         Err(_) => {
@@ -118,8 +121,18 @@ pub fn open_project_dir(
         .documents
         .iter()
         .find_map(|e| e.doc_id().map(str::to_owned));
-    sidebar.status_bar = format!("已打开项目：{}", workspace.name);
+    sidebar.status_bar = status_with_warning(
+        format!("已打开项目：{}", workspace.name),
+        project.settings_warning.as_deref(),
+    );
     Ok(workspace)
+}
+
+fn status_with_warning(message: String, warning: Option<&str>) -> String {
+    match warning {
+        Some(warning) => format!("{message}（注意：{warning}）"),
+        None => message,
+    }
 }
 
 /// 在父目录下按名称新建项目并打开（名称对话框确认时调用）。
@@ -206,21 +219,30 @@ pub fn show_sidebar(
                 .gap(SPACE_2)
                 .children(|ui| match workspace {
                     None => {
-                        ui.text("未打开项目")
-                            .text_size(TEXT_SECTION)
-                            .text_color(tokens.text);
-                        ui.text("打开一个已有项目，或新建一个项目开始写作。")
-                            .text_size(TEXT_CAPTION)
-                            .text_color(tokens.text_muted);
-                        ui.row()
+                        ui.column()
+                            .w_fill()
+                            .pt(SPACE_4)
+                            .gap(SPACE_2)
+                            .items_center()
+                            .children(|ui| {
+                                ui.text("未打开项目")
+                                    .text_size(TEXT_SECTION)
+                                    .text_color(tokens.text)
+                                    .text_align(Align::Center);
+                                ui.text("打开一个已有项目，或新建一个项目开始写作。")
+                                    .text_size(TEXT_CAPTION)
+                                    .text_color(tokens.text_muted)
+                                    .text_align(Align::Center);
+                            });
+                        ui.column()
                             .w_fill()
                             .pt(SPACE_2)
                             .gap(SPACE_2)
                             .children(|ui| {
-                                if ui.button("打开项目").clicked() {
+                                if ui.button("打开项目").w_fill().clicked() {
                                     folder_request = Some(OPEN_FOLDER_DIALOG_KEY);
                                 }
-                                if ui.button("新建项目").clicked() {
+                                if ui.button("新建项目").w_fill().clicked() {
                                     folder_request = Some(NEW_PROJECT_PARENT_DIALOG_KEY);
                                 }
                             });
@@ -233,6 +255,18 @@ pub fn show_sidebar(
                             .text_size(TEXT_SECTION)
                             .text_color(tokens.text)
                             .truncate();
+                        // 项目打开后也可切换：打开另一个项目或新建项目。
+                        ui.row()
+                            .w_fill()
+                            .gap(SPACE_2)
+                            .children(|ui| {
+                                if ui.button("打开项目").small().clicked() {
+                                    folder_request = Some(OPEN_FOLDER_DIALOG_KEY);
+                                }
+                                if ui.button("新建项目").small().clicked() {
+                                    folder_request = Some(NEW_PROJECT_PARENT_DIALOG_KEY);
+                                }
+                            });
                         if ui.button("新建公文").clicked() {
                             sidebar.new_doc_title.clear();
                             sidebar.new_doc_error = None;
@@ -240,12 +274,22 @@ pub fn show_sidebar(
                         }
 
                         if views.is_empty() {
-                            ui.text("这个项目还没有公文")
-                                .text_size(TEXT_CAPTION)
-                                .text_color(tokens.text_muted);
-                            ui.text("点击上方“新建公文”写下第一份公文。")
-                                .text_size(TEXT_CAPTION)
-                                .text_color(tokens.text_muted);
+                            ui.column()
+                                .w_fill()
+                                .pt(SPACE_3)
+                                .gap(SPACE_2)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.text("这个项目还没有公文")
+                                        .text_size(TEXT_CAPTION)
+                                        .text_color(tokens.text_muted)
+                                        .text_align(Align::Center);
+                                    if ui.button("新建公文").primary().w_fill().clicked() {
+                                        sidebar.new_doc_title.clear();
+                                        sidebar.new_doc_error = None;
+                                        ui.open_dialog(NEW_DOC_DIALOG_KEY);
+                                    }
+                                });
                         } else {
                             ui.scroll().w_fill().h_fill().children(|ui| {
                                 ui.column().w_fill().gap(SPACE_1).children(|ui| {

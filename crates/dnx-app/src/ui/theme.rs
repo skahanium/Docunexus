@@ -292,6 +292,17 @@ mod tests {
             assert_eq!(th.muted, t.surface_alt);
             assert_eq!(th.foreground, t.text);
             assert_eq!(th.background, t.bg_window);
+            assert_eq!(th.surface, t.surface);
+            assert_eq!(th.border, t.border);
+            assert_eq!(th.muted_foreground, t.text_muted);
+            assert_eq!(th.danger, t.error);
+            assert_eq!(th.selection, t.selected_bg);
+            assert_eq!(th.is_dark(), pref == ThemePreference::Dark);
+            assert_eq!(th.font_size, TEXT_BODY);
+            assert_eq!(th.control_height, CONTROL_HEIGHT);
+            assert_eq!(th.row_height, ROW_HEIGHT);
+            assert_eq!(th.control_height_sm, ROW_HEIGHT);
+            assert_eq!(th.radius_lg, RADIUS_MD);
             // 焦点环色相对 accent 通道同向（黑白灰），不混进彩色。
             assert!((th.ring.r - th.ring.g).abs() < 0.05);
             assert!((th.ring.g - th.ring.b).abs() < 0.05);

@@ -121,6 +121,8 @@ impl DocumentEntry {
 pub struct LoadedDocument {
     /// 公文 `doc-id`。
     pub doc_id: String,
+    /// 公文目录（`docs/<doc-id>/`）；后续保存正文与资源都经它定位，调用方不自己拼路径。
+    pub doc_dir: PathBuf,
     /// `正文.md` 原始文本（严格 UTF-8）。
     pub body: String,
     /// 合并后的属性。
@@ -328,16 +330,24 @@ pub fn open(root: &Path, settings_path: &Path) -> Result<Project, ProjectError> 
     })?;
 
     let last_project = root.to_string_lossy().into_owned();
-    let mut settings = match load_settings(settings_path) {
-        Ok(s) => s,
-        Err(SettingsError::NotFound { .. }) => crate::settings::AppSettings::default(),
-        // 配置损坏时项目仍要打开；只在重建默认配置时顺带修好这个键。
-        Err(_) => crate::settings::AppSettings::default(),
+    let (mut settings, loaded) = match load_settings(settings_path) {
+        Ok(s) => (s, true),
+        Err(SettingsError::NotFound { .. }) => {
+            (crate::settings::AppSettings::default(), false)
+        }
+        // 配置损坏时项目仍要打开；重建默认配置并写回（顺带修好这个键）。
+        Err(_) => (crate::settings::AppSettings::default(), false),
     };
+    // `last_project` 未变化且配置原本就合法时不重复写盘（启动自动恢复时避免每开一次就重写 ui.toml）。
+    let unchanged = loaded && settings.last_project.as_deref() == Some(last_project.as_str());
     settings.last_project = Some(last_project);
-    let settings_warning = save_settings(settings_path, &settings)
-        .err()
-        .map(|e: SettingsError| e.to_string());
+    let settings_warning = if unchanged {
+        None
+    } else {
+        save_settings(settings_path, &settings)
+            .err()
+            .map(|e: SettingsError| e.to_string())
+    };
 
     Ok(Project {
         root: root.to_path_buf(),
@@ -352,9 +362,9 @@ pub fn open(root: &Path, settings_path: &Path) -> Result<Project, ProjectError> 
 /// `Repository::init` 建 `.dnx/`。非空目录直接报错且不改动其内容。
 pub fn create_project_dir(root: &Path, name: &str) -> Result<(), ProjectError> {
     if name.trim().is_empty() {
-        return Err(ProjectError::TargetNotEmpty {
+        return Err(ProjectError::InvalidProjectName {
             path: root.to_path_buf(),
-            reason: "项目名称不能为空".to_string(),
+            reason: "项目名称不能为空或纯空白".to_string(),
         });
     }
 
@@ -642,6 +652,7 @@ pub fn load(root: &Path, doc_id: &str) -> Result<LoadedDocument, ProjectError> {
 
     Ok(LoadedDocument {
         doc_id: doc_id.to_string(),
+        doc_dir,
         body,
         meta,
     })
@@ -920,6 +931,19 @@ mod tests {
         let p = open(&proj, &settings).expect("应能打开老项目并补建 .dnx");
         assert!(p.repo.project_root().exists());
         assert!(proj.join(".dnx").is_dir(), "打开时应补建 .dnx");
+        for sub in [
+            ".dnx/objects/blob",
+            ".dnx/objects/commit",
+            ".dnx/refs/docs",
+            ".dnx/tags/docs",
+            ".dnx/tmp",
+        ] {
+            assert!(proj.join(sub).is_dir(), "打开应补齐 .dnx 子目录 {sub}");
+        }
+        assert!(
+            list_documents(&proj).is_empty(),
+            "老项目没有 docs/ 目录时应视为没有公文"
+        );
         assert_eq!(
             load_settings(&settings).unwrap().last_project.as_deref(),
             Some(proj.to_string_lossy().as_ref())
@@ -950,5 +974,6 @@ mod tests {
         let doc = load(&root, &id).expect("合法正文应读回");
         assert_eq!(doc.body, "一、总体要求\n正文段落。");
         assert_eq!(doc.meta.title, "标题");
+        assert_eq!(doc.doc_dir, root.join("docs").join(&id));
     }
 }

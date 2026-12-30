@@ -82,7 +82,7 @@ impl DnxApp {
                 }
             },
             Err(err) => {
-                let mut form = FontSetupForm::from_config_file(&fonts_toml_path);
+                let mut form = FontSetupForm::empty();
                 form.last_ok = false;
                 form.messages.push(format!(
                     "字体配置尚未就绪：{err}（配置文件路径：{}）",
@@ -137,7 +137,9 @@ impl DnxApp {
     fn persist_theme(&mut self, next: ThemePreference) {
         self.settings.theme = next;
         if let Err(err) = save_settings(&self.settings_path, &self.settings) {
-            self.config_notice = Some(err.to_string());
+            // 主题已在本次会话生效；偏好写盘失败只在状态栏提示（界面规范 §7：保存失败在状态栏提示），
+            // 不误报成“应用配置损坏”。
+            self.sidebar_state.status_bar = format!("主题偏好保存失败：{err}");
         }
     }
 
@@ -256,10 +258,12 @@ impl App for DnxApp {
 ///
 /// `config_dir` 为 `%APPDATA%\Docunexus`（只在 `main.rs` 解析一次）。
 pub fn run(config_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    let app = DnxApp::new(config_dir.join("ui.toml"), config_dir.join("fonts.toml"));
+    // 初始窗口主题取自应用级配置（与首帧 ui.set_theme 一致）。
     let options = Options::new("Docunexus")
         .size(WINDOW_WIDTH, WINDOW_HEIGHT)
-        .min_size(WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT);
-    let app = DnxApp::new(config_dir.join("ui.toml"), config_dir.join("fonts.toml"));
+        .min_size(WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT)
+        .theme(app.cpui_theme());
     cpui::run(options, app)?;
     Ok(())
 }

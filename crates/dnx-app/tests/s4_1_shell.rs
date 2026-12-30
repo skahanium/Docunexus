@@ -229,7 +229,7 @@ fn valid_fonts_config_renders_shell_directly_without_font_gate() {
     assert!(all_text_contains(&ctx, "打开项目"), "左导航空态入口应在");
     assert!(all_text_contains(&ctx, "新建项目"), "左导航新建项目入口应在");
     assert!(all_text_contains(&ctx, "结构大纲"), "结构大纲容器应在");
-    assert!(all_text_contains(&ctx, "编辑区"), "编辑区应在");
+    assert!(all_text_contains(&ctx, "尚未打开项目"), "主编辑区空态说明应在");
     assert!(!all_text_contains(&ctx, "不内置、也不分发公文字体"));
 }
 
@@ -350,7 +350,7 @@ fn theme_switch_changes_ink_hash_and_text_remains_legible_in_both_themes() {
     assert_ne!(light_hash, dark_hash, "深浅主题整体墨迹哈希应改变");
 
     // 深色主题下各区域文字都能找到且对比清晰（没有深色字配深底色）
-    for label in [EMPTY_PROJECT_LABEL, "打开项目", "结构大纲", "编辑区", "外观主题"] {
+    for label in [EMPTY_PROJECT_LABEL, "打开项目", "结构大纲", "尚未打开项目", "外观主题"] {
         let rect = find_text_rect(&ctx, label)
             .unwrap_or_else(|| panic!("深色主题下应能找到文字 {label}"));
         let spread = max_luminance_spread(&target, rect);
@@ -418,4 +418,39 @@ fn filling_valid_fonts_and_clicking_save_enters_shell_persists_and_reopens_into_
     // 重开应用：直接进外壳
     let reopened = DnxApp::new(settings_path, fonts_toml);
     assert_eq!(reopened.stage, AppStage::Shell, "重开应用应直接进外壳");
+}
+
+#[test]
+fn font_gate_fits_and_scrolls_on_min_window_height_with_many_errors() {
+    let dir = TempDir::new("min-height");
+    let fonts_toml = dir.join("fonts.toml");
+    let mut app = DnxApp::new(dir.join("ui.toml"), fonts_toml.clone());
+    assert_eq!(app.stage, AppStage::FontGate);
+
+    // 五个必填路径都填成不存在的文件 → 产生 5 条带路径的错误消息
+    for slot in [
+        dnx_app::ui::font_gate::Slot::XiaoBiaoSong,
+        dnx_app::ui::font_gate::Slot::FangSong,
+        dnx_app::ui::font_gate::Slot::HeiTi,
+        dnx_app::ui::font_gate::Slot::KaiTi,
+        dnx_app::ui::font_gate::Slot::SongTi,
+    ] {
+        let name = format!("缺失_{}_{}.ttf", slot.key(), "不存在");
+        app.font_form.set_path_text(slot, dir.join(&name).to_string_lossy().into_owned());
+    }
+    assert!(app.font_form.verify_and_save(&fonts_toml).is_none());
+    assert!(app.font_form.messages.len() >= 6, "应有五条角色错误 + 汇总行");
+
+    // 960×600 最小窗口高度下用滚动容器渲染：不 panic，标题与滚动后的保存按钮都在界面树里
+    let fonts = FontSet::default();
+    let mut target = Offscreen::with_fonts(960.0, 600.0, 1.0, &fonts).unwrap();
+    let mut ctx = Context::new(app.cpui_theme());
+    frame_n(&mut ctx, &mut target, &mut app, 4);
+    assert!(app.stage == AppStage::FontGate);
+    assert!(all_text_contains(&ctx, "配置公文字体"));
+    assert!(
+        find_text_rect(&ctx, "保存并继续").is_some(),
+        "最小窗口下保存按钮应仍在可滚动内容中"
+    );
+    assert!(!fonts_toml.exists(), "验证失败不得写出 fonts.toml");
 }
