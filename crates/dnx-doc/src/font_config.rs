@@ -52,6 +52,67 @@ pub fn load_font_config(path: &Path) -> Result<FontConfig, DocError> {
     parse_font_config(path, &text)
 }
 
+/// 写字体配置 TOML（原子写，公文版式规范 §5.1.1）。
+///
+/// - `[fonts]` 下五个角色按固定顺序写出；`ext_b` 为 `None`（或空路径）时不写。
+/// - `[fonts.face_indices]` 只在至少一个槽有 `Some` 时写出；全为 `None` 时不写这个表，
+///   避免把默认的 `0` 固化进配置。
+/// - Windows 路径含反斜杠，默认写成**单引号字面量**（TOML literal string）免转义；
+///   个别含单引号的路径退回标准双引号字符串并转义反斜杠。
+/// - 这里**只负责把配置格式写对，不检查字体文件是否存在、能否加载**——路径有效性由
+///   调用方在保存前调 `load_fonts` 完成（C-19 / C-64）。
+pub fn save_font_config(path: &Path, config: &FontConfig) -> Result<(), DocError> {
+    let mut text = String::from("[fonts]\n");
+    push_font_path(&mut text, "xiao_biao_song", &config.xiao_biao_song);
+    push_font_path(&mut text, "fang_song", &config.fang_song);
+    push_font_path(&mut text, "hei_ti", &config.hei_ti);
+    push_font_path(&mut text, "kai_ti", &config.kai_ti);
+    push_font_path(&mut text, "song_ti", &config.song_ti);
+    if let Some(ext_b) = config.ext_b.as_deref().filter(|p| !p.as_os_str().is_empty()) {
+        push_font_path(&mut text, "ext_b", ext_b);
+    }
+
+    let indices = &config.face_indices;
+    let pairs = [
+        ("xiao_biao_song", indices.xiao_biao_song),
+        ("fang_song", indices.fang_song),
+        ("hei_ti", indices.hei_ti),
+        ("kai_ti", indices.kai_ti),
+        ("song_ti", indices.song_ti),
+        ("ext_b", indices.ext_b),
+    ];
+    if pairs.iter().any(|(_, value)| value.is_some()) {
+        text.push_str("\n[fonts.face_indices]\n");
+        for (key, value) in pairs {
+            if let Some(value) = value {
+                text.push_str(&format!("{key} = {value}\n"));
+            }
+        }
+    }
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|err| DocError::WriteFailed {
+            path: path.to_path_buf(),
+            reason: err.to_string(),
+        })?;
+    }
+    crate::atomic::write_atomically(path, text.as_bytes()).map_err(|err| DocError::WriteFailed {
+        path: path.to_path_buf(),
+        reason: err.to_string(),
+    })
+}
+
+fn push_font_path(out: &mut String, key: &str, value: &Path) {
+    let raw = value.to_string_lossy();
+    let literal = if raw.contains('\'') {
+        let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    } else {
+        format!("'{raw}'")
+    };
+    out.push_str(&format!("{key} = {literal}\n"));
+}
+
 /// 解析字体配置文本。
 ///
 /// 公开 API 只负责读文件，这一段单独拆出来是为了能脱离文件系统测——错误消息里的
@@ -392,5 +453,101 @@ song_ti = "e.ttc"
             assert!(FONT_KEYS.contains(role), "{role} 不在 [fonts] 白名单里");
             assert!(FACE_INDEX_KEYS.contains(role), "{role} 不在 face 索引白名单里");
         }
+    }
+
+    fn temp_font_path(tag: &str) -> PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir()
+            .join(format!("dnx-font-save-{}-{seq}", std::process::id()))
+            .join(tag)
+            .join("fonts.toml")
+    }
+
+    #[test]
+    fn save_round_trips_through_load_font_config() {
+        let config = FontConfig {
+            xiao_biao_song: PathBuf::from(r"C:\fonts\小标宋.ttf"),
+            fang_song: PathBuf::from(r"C:\fonts\仿宋_GB2312.ttf"),
+            hei_ti: PathBuf::from(r"C:\fonts\黑体.ttf"),
+            kai_ti: PathBuf::from(r"C:\fonts\楷体_GB2312.ttf"),
+            song_ti: PathBuf::from(r"C:\fonts\simsun.ttc"),
+            ext_b: Some(PathBuf::from(r"C:\fonts\simsunb.ttf")),
+            face_indices: FontFaceIndices {
+                song_ti: Some(1),
+                ext_b: Some(0),
+                ..FontFaceIndices::default()
+            },
+        };
+        let path = temp_font_path("roundtrip");
+        save_font_config(&path, &config).expect("写入应成功");
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("xiao_biao_song = 'C:\\fonts\\小标宋.ttf'"), "{text}");
+        assert!(text.contains("[fonts.face_indices]"), "{text}");
+
+        let loaded = load_font_config(&path).expect("写出的文件应能读回");
+        assert_eq!(loaded, config);
+        std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn chinese_space_and_single_quote_paths_round_trip() {
+        let config = FontConfig {
+            xiao_biao_song: PathBuf::from("D:/我的 字体/方正 小标宋's.ttf"),
+            fang_song: PathBuf::from("D:/我的 字体/仿宋 GB2312.ttf"),
+            hei_ti: PathBuf::from("D:/我的 字体/simhei.ttf"),
+            kai_ti: PathBuf::from("D:/我的 字体/楷体.ttf"),
+            song_ti: PathBuf::from("D:/我的 字体/宋体 集合.ttc"),
+            ext_b: None,
+            face_indices: FontFaceIndices::default(),
+        };
+        let path = temp_font_path("chinese-space-quote");
+        save_font_config(&path, &config).expect("中文空格路径写入应成功");
+        let loaded = load_font_config(&path).expect("中文与单引号路径应原样读回");
+        assert_eq!(loaded, config);
+        std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn none_fields_and_all_none_face_indices_are_omitted() {
+        let config = FontConfig {
+            xiao_biao_song: PathBuf::from("a.ttf"),
+            fang_song: PathBuf::from("b.ttf"),
+            hei_ti: PathBuf::from("c.ttf"),
+            kai_ti: PathBuf::from("d.ttf"),
+            song_ti: PathBuf::from("e.ttc"),
+            ext_b: None,
+            face_indices: FontFaceIndices::default(),
+        };
+        let path = temp_font_path("omit-none");
+        save_font_config(&path, &config).expect("写入应成功");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("ext_b"), "ext_b 为 None 不应写: {text}");
+        assert!(
+            !text.contains("[fonts.face_indices]"),
+            "全 None 的 face_indices 不应写该表: {text}"
+        );
+        assert_eq!(load_font_config(&path).unwrap(), config);
+        std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn save_does_not_require_font_files_to_exist_and_overwrites_atomically() {
+        let path = temp_font_path("nonexistent-fonts");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "旧内容").unwrap();
+        let config = FontConfig {
+            xiao_biao_song: PathBuf::from(r"Z:\不存在的目录\1.ttf"),
+            fang_song: PathBuf::from(r"Z:\不存在的目录\2.ttf"),
+            hei_ti: PathBuf::from(r"Z:\不存在的目录\3.ttf"),
+            kai_ti: PathBuf::from(r"Z:\不存在的目录\4.ttf"),
+            song_ti: PathBuf::from(r"Z:\不存在的目录\5.ttc"),
+            ext_b: None,
+            face_indices: FontFaceIndices::default(),
+        };
+        save_font_config(&path, &config).expect("不存在的字体路径也应写盘成功");
+        assert_eq!(load_font_config(&path).unwrap(), config);
+        std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).ok();
     }
 }
