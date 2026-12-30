@@ -1,7 +1,8 @@
 //! 左导航文档列表与项目入口（《界面与交互规范》§1、§7，S4.2 §3.3）。
 //!
 //! - 路径拼接、属性解析、版本库初始化全部交给编排层 [`crate::project`]，这里只做显示与转交操作。
-//! - 左侧栏 240：上半区文档列表（项目名、新建公文、列表或空态入口），下半区结构大纲占位。
+//! - 左侧栏 240：上半区文档列表（项目名、新建公文、列表或空态入口），下半区结构大纲
+//!   （S4.3：逐级缩进 12px、自动编号 + 标题、当前光标标题 `selected_bg`、点击跳转）。
 //! - 行高 28；当前公文用 `selected_bg`；损坏条目用 `text_muted` 显示目录名与原因、不可选中，
 //!   点击它时在底部状态栏显示完整原因。
 
@@ -9,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use cpui::{Align, Style, Ui};
+use dnx_core::Span;
 
+use crate::draft::{OutlineItem, current_outline_index, heading_depth};
 use crate::project::{self, DocumentEntry};
 use crate::settings::{load_settings, save_settings};
 
@@ -196,14 +199,32 @@ fn row_views(documents: &[DocumentEntry], selected_doc: Option<&str>) -> Vec<Row
         .collect()
 }
 
-/// 渲染左栏。返回需要顶层打开的目录对话框 key（打开项目 / 选择新建项目的父目录）。
+/// 结构大纲视图数据（由外壳从当前编辑会话抽取，避免与编辑器的可变借用冲突）。
+pub struct OutlineView<'a> {
+    /// 大纲条目（文档顺序）。
+    pub items: &'a [OutlineItem],
+    /// 当前光标字节位置。
+    pub caret: Option<usize>,
+}
+
+/// 左栏一帧的交互结果。
+#[derive(Debug, Default)]
+pub struct SidebarOutcome {
+    /// 请求顶层打开的目录选择对话框 key（打开项目 / 选择新建项目的父目录）。
+    pub folder_request: Option<&'static str>,
+    /// 点击大纲条目请求跳转到的标题字节跨度。
+    pub jump: Option<Span>,
+}
+
+/// 渲染左栏：上半区文档列表，下半区结构大纲。
 pub fn show_sidebar(
     ui: &mut Ui<'_>,
     workspace: Option<&mut ProjectWorkspace>,
+    outline: Option<OutlineView<'_>>,
     sidebar: &mut SidebarState,
     tokens: &Tokens,
-) -> Option<&'static str> {
-    let mut folder_request: Option<&'static str> = None;
+) -> SidebarOutcome {
+    let mut outcome = SidebarOutcome::default();
 
     ui.column()
         .w(SIDEBAR_WIDTH)
@@ -240,10 +261,10 @@ pub fn show_sidebar(
                             .gap(SPACE_2)
                             .children(|ui| {
                                 if ui.button("打开项目").w_fill().clicked() {
-                                    folder_request = Some(OPEN_FOLDER_DIALOG_KEY);
+                                    outcome.folder_request = Some(OPEN_FOLDER_DIALOG_KEY);
                                 }
                                 if ui.button("新建项目").w_fill().clicked() {
-                                    folder_request = Some(NEW_PROJECT_PARENT_DIALOG_KEY);
+                                    outcome.folder_request = Some(NEW_PROJECT_PARENT_DIALOG_KEY);
                                 }
                             });
                     }
@@ -261,10 +282,10 @@ pub fn show_sidebar(
                             .gap(SPACE_2)
                             .children(|ui| {
                                 if ui.button("打开项目").small().clicked() {
-                                    folder_request = Some(OPEN_FOLDER_DIALOG_KEY);
+                                    outcome.folder_request = Some(OPEN_FOLDER_DIALOG_KEY);
                                 }
                                 if ui.button("新建项目").small().clicked() {
-                                    folder_request = Some(NEW_PROJECT_PARENT_DIALOG_KEY);
+                                    outcome.folder_request = Some(NEW_PROJECT_PARENT_DIALOG_KEY);
                                 }
                             });
                         if ui.button("新建公文").clicked() {
@@ -340,8 +361,10 @@ pub fn show_sidebar(
                     }
                 });
 
+            // 下半区：结构大纲（无公文或大纲为空时显示一句 text_muted 说明）
             ui.column()
                 .w_fill()
+                .h_fill()
                 .pt(SPACE_3)
                 .gap(SPACE_1)
                 .border(BORDER_WIDTH, tokens.border)
@@ -349,13 +372,66 @@ pub fn show_sidebar(
                     ui.text("结构大纲")
                         .text_size(TEXT_SECTION)
                         .text_color(tokens.text);
-                    ui.text("（编辑正文后显示标题层级）")
-                        .text_size(TEXT_CAPTION)
-                        .text_color(tokens.text_muted);
+                    match outline {
+                        None => {
+                            ui.text("没有打开公文")
+                                .text_size(TEXT_CAPTION)
+                                .text_color(tokens.text_muted);
+                        }
+                        Some(view) if view.items.is_empty() => {
+                            ui.text("正文中还没有标题（用 # 开头的行写标题）")
+                                .text_size(TEXT_CAPTION)
+                                .text_color(tokens.text_muted);
+                        }
+                        Some(view) => {
+                            let current = view
+                                .caret
+                                .and_then(|caret| current_outline_index(view.items, caret));
+                            ui.scroll().w_fill().h_fill().children(|ui| {
+                                ui.column().w_fill().gap(SPACE_1).children(|ui| {
+                                    for (index, item) in view.items.iter().enumerate() {
+                                        // 每级缩进 12px（美术规范 §6），纯文字不显示图标
+                                        let depth = heading_depth(item.level);
+                                        let indent = SPACE_3 * (depth.saturating_sub(1)) as f32;
+                                        let selected = current == Some(index);
+                                        let bg = if selected {
+                                            tokens.selected_bg
+                                        } else {
+                                            tokens.surface_alt
+                                        };
+                                        let style = Style::row()
+                                            .w_fill()
+                                            .h(ROW_HEIGHT)
+                                            .pl(SPACE_1 + indent)
+                                            .pr(SPACE_2)
+                                            .rounded(RADIUS_SM)
+                                            .bg(bg);
+                                        let label = if item.number.is_empty() {
+                                            item.title.clone()
+                                        } else {
+                                            format!("{}{}", item.number, item.title)
+                                        };
+                                        let (_, response) = ui
+                                            .container(style)
+                                            .items_center()
+                                            .children_with_response(|ui| {
+                                                ui.text(label.as_str())
+                                                    .text_size(TEXT_CAPTION)
+                                                    .text_color(tokens.text)
+                                                    .truncate();
+                                            });
+                                        if response.clicked() {
+                                            outcome.jump = Some(item.span);
+                                        }
+                                    }
+                                });
+                            });
+                        }
+                    }
                 });
         });
 
-    folder_request
+    outcome
 }
 
 /// 渲染左导航相关对话框：新建项目（输入名称）、新建公文（输入标题）。

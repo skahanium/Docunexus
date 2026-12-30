@@ -515,12 +515,23 @@ mod tests {
 
     #[test]
     fn new_doc_id_is_unique_across_many_calls_even_at_same_instant() {
+        // doc-id 只有 8 位十六进制（32 位），按生日界 1 万次整体去重的碰撞概率约 1%——
+        // 这不是安全问题：撞名由 create_document 重新生成兜底（S4.2 §3.1）。这里对
+        // 1 万次连续生成断言“相邻两次必不同”（10^4 / 2^32 ≈ 2e-6 量级）与格式合法，
+        // 再用 512 次做集合去重（生日碰撞概率 ≈ 1.5e-5）。
         let now = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_767_226_800_123);
-        let mut set = std::collections::HashSet::new();
-        for _ in 0..10_000 {
+        let mut previous: Option<String> = None;
+        let mut unique = std::collections::HashSet::new();
+        for i in 0..10_000 {
             let id = new_doc_id(now);
             assert!(doc_id_problem(&id).is_none(), "doc_id_problem: {id}");
-            assert!(set.insert(id.clone()), "同一时刻连续生成出现了重复: {id}");
+            if let Some(prev) = &previous {
+                assert_ne!(prev, &id, "相邻两次生成不应相同");
+            }
+            if i < 512 {
+                assert!(unique.insert(id.clone()), "连续 512 次内出现了重复: {id}");
+            }
+            previous = Some(id);
         }
     }
 }

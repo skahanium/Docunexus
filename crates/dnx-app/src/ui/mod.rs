@@ -4,9 +4,13 @@ use std::path::{Path, PathBuf};
 
 use cpui::{App, FileDialog, Options, Ui};
 use dnx_doc::{load_font_config, load_fonts};
+use dnx_font::FontSet;
 
+use crate::draft::EditorSession;
+use crate::project;
 use crate::settings::{AppSettings, SettingsError, ThemePreference, load_settings, save_settings};
 
+pub mod editor;
 pub mod font_gate;
 pub mod shell;
 pub mod sidebar;
@@ -41,6 +45,10 @@ pub struct DnxApp {
     pub sidebar_state: SidebarState,
     /// 当前打开的项目工作区（`None` 表示空态）。
     pub workspace: Option<ProjectWorkspace>,
+    /// 启动时加载成功的公文字体集（S4.3 起供编辑区校验用；不随公文切换重新读字体文件）。
+    pub fonts: Option<FontSet>,
+    /// 当前公文的编辑会话（`None` 表示未选中或打开失败）。
+    pub editor: Option<EditorSession>,
     /// 需要弹对话框告知作者的配置损坏原因（`ui.toml` 读不出等）。
     pub config_notice: Option<String>,
     config_notice_dialog_opened: bool,
@@ -58,11 +66,13 @@ impl DnxApp {
         };
 
         // 字体门禁（C-64）：load_font_config + load_fonts 任一步失败都进入字体配置页。
-        let (stage, font_form) = match load_font_config(&fonts_toml_path) {
+        // 成功时把 FontSet 留在状态里，S4.3 的编辑区校验直接使用，不随公文切换重新读字体。
+        let (stage, font_form, fonts) = match load_font_config(&fonts_toml_path) {
             Ok(config) => match load_fonts(&config) {
-                Ok(_) => (
+                Ok(set) => (
                     AppStage::Shell,
                     FontSetupForm::from_config_file(&fonts_toml_path),
+                    Some(set),
                 ),
                 Err(diags) => {
                     let mut form = FontSetupForm::load_from_config_form(&config);
@@ -78,7 +88,7 @@ impl DnxApp {
                             fonts_toml_path.display()
                         ),
                     );
-                    (AppStage::FontGate, form)
+                    (AppStage::FontGate, form, None)
                 }
             },
             Err(err) => {
@@ -88,7 +98,7 @@ impl DnxApp {
                     "字体配置尚未就绪：{err}（配置文件路径：{}）",
                     fonts_toml_path.display()
                 ));
-                (AppStage::FontGate, form)
+                (AppStage::FontGate, form, None)
             }
         };
 
@@ -101,6 +111,8 @@ impl DnxApp {
             shell: ShellState::default(),
             sidebar_state: SidebarState::default(),
             workspace: None,
+            fonts,
+            editor: None,
             config_notice,
             config_notice_dialog_opened: false,
             pending_folder_request: None,
@@ -117,6 +129,37 @@ impl DnxApp {
         self.workspace =
             sidebar::restore_last_project(&self.settings_path, &mut self.sidebar_state);
         self.sync_shell_project_name();
+        self.sync_editor_with_selection();
+    }
+
+    /// 让编辑会话跟随当前选中的公文：选中变化时从磁盘 `project::load` 整体载入正文
+    /// （S4.3 §3.2：换公文时把读到的正文整体赋给缓冲区）；未选中时关闭编辑会话。
+    pub fn sync_editor_with_selection(&mut self) {
+        let Some(workspace) = self.workspace.as_ref() else {
+            self.editor = None;
+            return;
+        };
+        let root = workspace.root.clone();
+        let Some(doc_id) = self.sidebar_state.selected_doc.clone() else {
+            self.editor = None;
+            return;
+        };
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|session| session.doc_id == doc_id)
+        {
+            return;
+        }
+        match project::load(&root, &doc_id) {
+            Ok(document) => {
+                self.editor = Some(EditorSession::new(document));
+            }
+            Err(err) => {
+                self.editor = None;
+                self.sidebar_state.status_bar = format!("打开公文失败：{err}");
+            }
+        }
     }
 
     /// 把当前项目名同步到外壳顶栏（空态时为 `None`）。
@@ -165,6 +208,7 @@ impl DnxApp {
             _ => {}
         }
         self.sync_shell_project_name();
+        self.sync_editor_with_selection();
     }
 }
 
@@ -199,17 +243,35 @@ impl App for DnxApp {
         match self.stage {
             AppStage::FontGate => {
                 if self.font_form.show_gate(ui, &self.fonts_toml_path, &tokens) {
-                    self.stage = AppStage::Shell;
-                    self.restore_last_project();
+                    // 门禁通过后重新加载字体集并保存在状态里（C-64；之后只在字体配置保存后重载）。
+                    let loaded = load_font_config(&self.fonts_toml_path)
+                        .ok()
+                        .and_then(|config| load_fonts(&config).ok());
+                    match loaded {
+                        Some(set) => {
+                            self.fonts = Some(set);
+                            self.stage = AppStage::Shell;
+                            self.restore_last_project();
+                        }
+                        None => {
+                            self.font_form.messages.push(
+                                "字体配置已保存，但重新加载字体集失败，请检查配置文件。".to_owned(),
+                            );
+                        }
+                    }
                 }
             }
             AppStage::Shell => {
                 let outcome = shell::show_shell(
                     ui,
-                    &mut self.shell,
-                    self.settings.theme,
-                    &mut self.workspace,
-                    &mut self.sidebar_state,
+                    shell::ShellArgs {
+                        state: &mut self.shell,
+                        theme_pref: self.settings.theme,
+                        workspace: &mut self.workspace,
+                        sidebar: &mut self.sidebar_state,
+                        fonts: self.fonts.as_ref(),
+                        editor: &mut self.editor,
+                    },
                     &tokens,
                 );
                 if let Some(next) = outcome.theme_changed {
@@ -249,6 +311,7 @@ impl App for DnxApp {
                     &tokens,
                 );
                 self.sync_shell_project_name();
+                self.sync_editor_with_selection();
             }
         }
     }

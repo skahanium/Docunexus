@@ -1,14 +1,17 @@
-//! 应用外壳（《界面与交互规范》§1、S4.1 §3.3、S4.2 §3.3）：顶栏 44、左导航 240、编辑区、
-//! 右侧抽屉 360（按需）与底部状态栏 28。
+//! 应用外壳（《界面与交互规范》§1、S4.1 §3.3、S4.2 §3.3、S4.3 §3.3）：顶栏 44、左导航 240、
+//! 编辑区、右侧抽屉 360（按需）与底部状态栏 28。
 //!
 //! 所有尺寸取自 [`super::theme`] 常量，颜色取自 [`Tokens`]。
-//! 左导航的项目与公文列表在 [`super::sidebar`]；编辑区正文在 S4.3 接入 `TextInput`。
+//! 左导航的项目与公文列表及结构大纲在 [`super::sidebar`]；编辑区正文在 [`super::editor`]。
 
 use cpui::Ui;
+use dnx_font::FontSet;
 
+use crate::draft::{EditorSession, OutlineItem};
 use crate::settings::ThemePreference;
 
-use super::sidebar::{ProjectWorkspace, SidebarState, show_sidebar};
+use super::editor::show_editor;
+use super::sidebar::{OutlineView, ProjectWorkspace, SidebarState, show_sidebar};
 use super::theme::{
     DRAWER_WIDTH, ROW_HEIGHT, SPACE_2, SPACE_3, SPACE_4, TEXT_BODY, TEXT_CAPTION, TEXT_META,
     TEXT_SECTION, TOPBAR_HEIGHT, Tokens,
@@ -57,15 +60,32 @@ pub struct ShellOutcome {
     pub folder_dialog_request: Option<&'static str>,
 }
 
+/// 渲染外壳所需的全部可变状态与字体引用（打包成一个结构体，避免参数过多）。
+pub struct ShellArgs<'a> {
+    /// 外壳界面状态（项目名、抽屉开关与标签）。
+    pub state: &'a mut ShellState,
+    /// 当前主题偏好。
+    pub theme_pref: ThemePreference,
+    /// 当前项目工作区。
+    pub workspace: &'a mut Option<ProjectWorkspace>,
+    /// 左导航状态。
+    pub sidebar: &'a mut SidebarState,
+    /// 已加载的公文字体集（编辑区校验用）。
+    pub fonts: Option<&'a FontSet>,
+    /// 当前公文编辑会话。
+    pub editor: &'a mut Option<EditorSession>,
+}
+
 /// 渲染外壳。
-pub fn show_shell(
-    ui: &mut Ui<'_>,
-    state: &mut ShellState,
-    theme_pref: ThemePreference,
-    workspace: &mut Option<ProjectWorkspace>,
-    sidebar: &mut SidebarState,
-    tokens: &Tokens,
-) -> ShellOutcome {
+pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> ShellOutcome {
+    let ShellArgs {
+        state,
+        theme_pref,
+        workspace,
+        sidebar,
+        fonts,
+        editor,
+    } = args;
     let mut outcome = ShellOutcome::default();
 
     ui.column()
@@ -101,8 +121,25 @@ pub fn show_shell(
                 .w_fill()
                 .h_fill()
                 .children(|ui| {
-                    outcome.folder_dialog_request =
-                        show_sidebar(ui, workspace.as_mut(), sidebar, tokens);
+                    // 侧栏先画（左侧布局），需要当前大纲快照；大纲条目很少，克隆一份避免与
+                    // 编辑器的可变借用冲突。
+                    let outline_items: Vec<OutlineItem> = editor
+                        .as_ref()
+                        .map(|session| session.draft.outline.clone())
+                        .unwrap_or_default();
+                    let caret = editor.as_ref().and_then(|session| session.caret);
+                    let outline_view = if editor.is_some() {
+                        Some(OutlineView {
+                            items: &outline_items,
+                            caret,
+                        })
+                    } else {
+                        None
+                    };
+                    let sidebar_outcome =
+                        show_sidebar(ui, workspace.as_mut(), outline_view, sidebar, tokens);
+                    outcome.folder_dialog_request = sidebar_outcome.folder_request;
+                    let jump = sidebar_outcome.jump;
 
                     ui.column()
                         .w_fill()
@@ -111,53 +148,38 @@ pub fn show_shell(
                         .gap(SPACE_2)
                         .bg(tokens.surface)
                         .children(|ui| {
-                            let has_docs = workspace
-                                .as_ref()
-                                .is_some_and(|ws| !ws.documents.is_empty());
-                            let selected_title = workspace.as_ref().and_then(|ws| {
-                                let id = sidebar.selected_doc.as_deref()?;
-                                ws.documents.iter().find_map(|e| match e {
-                                    crate::project::DocumentEntry::Normal { doc_id, title }
-                                        if doc_id == id =>
-                                    {
-                                        Some(title.clone())
-                                    }
-                                    _ => None,
-                                })
-                            });
-                            match selected_title {
-                                Some(title) => {
-                                    ui.text(title.as_str())
-                                        .text_size(TEXT_SECTION)
-                                        .text_color(tokens.text);
-                                    ui.text("当前公文已选中；Markdown 正文编辑区在 S4.3 接入 TextInput")
-                                        .text_size(TEXT_META)
-                                        .text_color(tokens.text_muted);
+                            if let (Some(session), Some(fonts)) = (editor.as_mut(), fonts) {
+                                if let Some(span) = jump {
+                                    session.pending_jump = Some(span);
                                 }
-                                None => {
-                                    // 主区居中给出当前状态说明（不重复放按钮：入口都在左栏）。
-                                    let (headline, hint) = if workspace.is_none() {
-                                        ("尚未打开项目", "请在左侧打开已有项目，或新建一个项目。")
-                                    } else if !has_docs {
-                                        ("这个项目还没有公文", "请在左侧点击“新建公文”创建第一份公文。")
-                                    } else {
-                                        ("尚未选中公文", "请在左侧文档列表中选择一份公文。")
-                                    };
-                                    ui.column()
-                                        .w_fill()
-                                        .h_fill()
-                                        .gap(SPACE_2)
-                                        .items_center()
-                                        .justify_center()
-                                        .children(|ui| {
-                                            ui.text(headline)
-                                                .text_size(TEXT_SECTION)
-                                                .text_color(tokens.text);
-                                            ui.text(hint)
-                                                .text_size(TEXT_META)
-                                                .text_color(tokens.text_muted);
-                                        });
-                                }
+                                show_editor(ui, session, fonts, tokens);
+                            } else {
+                                // 没有打开公文或无编辑会话时，主区居中给出当前状态说明
+                                // （不重复放按钮：入口都在左栏）。
+                                let has_docs = workspace
+                                    .as_ref()
+                                    .is_some_and(|ws| !ws.documents.is_empty());
+                                let (headline, hint) = if workspace.is_none() {
+                                    ("尚未打开项目", "请在左侧打开已有项目，或新建一个项目。")
+                                } else if !has_docs {
+                                    ("这个项目还没有公文", "请在左侧点击“新建公文”创建第一份公文。")
+                                } else {
+                                    ("尚未选中公文", "请在左侧文档列表中选择一份公文。")
+                                };
+                                ui.column()
+                                    .w_fill()
+                                    .h_fill()
+                                    .gap(SPACE_2)
+                                    .items_center()
+                                    .justify_center()
+                                    .children(|ui| {
+                                        ui.text(headline)
+                                            .text_size(TEXT_SECTION)
+                                            .text_color(tokens.text);
+                                        ui.text(hint)
+                                            .text_size(TEXT_META)
+                                            .text_color(tokens.text_muted);
+                                    });
                             }
                         });
 
