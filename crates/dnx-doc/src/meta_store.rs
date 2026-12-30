@@ -117,6 +117,38 @@ pub fn save_project_meta(path: &Path, meta: &ProjectMeta) -> Result<(), DocError
     save_with_backup(path, &render(&table))
 }
 
+/// 只读项目级 `project.toml` 并解析成 [`ProjectMeta`]（`load_meta` 必须同时给两份文件，
+/// 界面“打开项目 / 列举项目”只需要读项目级时使用）。
+///
+/// 规则与 `load_meta` 的项目级部分完全一致：文件读不出 / 不是合法 TOML / 值不是字符串 /
+/// 白名单外的键都报错；`doc-id` 出现在项目级报 [`DocError::DocIdInProject`]。
+/// **缺键为 `None`、显式空串保留为 `Some("")`**（与 [`save_project_meta`] 对应，不混同）。
+pub fn load_project_meta(path: &Path) -> Result<ProjectMeta, DocError> {
+    let text = std::fs::read_to_string(path).map_err(|err| DocError::Unreadable {
+        path: path.to_path_buf(),
+        reason: err.to_string(),
+    })?;
+    let table = parse_table(path, &text)?;
+    if table.contains_key("doc-id") {
+        return Err(DocError::DocIdInProject {
+            path: path.to_path_buf(),
+        });
+    }
+    check_keys(path, &table, PROJECT_KEYS)?;
+    let get = |key: &str| {
+        table
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    Ok(ProjectMeta {
+        name: get("name"),
+        title: get("title"),
+        signature: get("signature"),
+        date: get("date"),
+    })
+}
+
 /// 保存文档级 `属性.toml`。原文件已存在时先留底为 `属性.toml.bak`。
 ///
 /// `doc_id` 为空或不能当目录名用时拒绝，既不写目标文件也不写 `.bak`。
@@ -780,5 +812,87 @@ mod tests {
             "只建属性，不造正文"
         );
         assert!(!root.join("docs/通知-乙/资源").exists());
+    }
+
+    #[test]
+    fn load_project_meta_round_trips_saved_meta_and_leaves_no_bak_on_read() {
+        let root = scratch("load-proj-roundtrip");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("project.toml");
+        let meta = ProjectMeta {
+            name: Some("年度发文".to_string()),
+            title: Some("默认标题".to_string()),
+            signature: Some("某某办公室".to_string()),
+            date: Some("2026年12月30日".to_string()),
+        };
+        save_project_meta(&path, &meta).unwrap();
+        assert_eq!(load_project_meta(&path).unwrap(), meta);
+        assert!(!path.with_extension("toml.bak").exists(), "只读不应产生 .bak");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn load_project_meta_distinguishes_missing_from_blank() {
+        let root = scratch("load-proj-blank");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("project.toml");
+        std::fs::write(&path, "name = \"\"
+").unwrap();
+        let meta = load_project_meta(&path).unwrap();
+        assert_eq!(meta.name, Some(String::new()), "显式空串保留为 Some(\"\")");
+        assert_eq!(meta.title, None, "缺键保留为 None");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn load_project_meta_rejects_unknown_key() {
+        let root = scratch("load-proj-unknown");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("project.toml");
+        std::fs::write(&path, "author = \"张三\"
+").unwrap();
+        assert!(matches!(
+            load_project_meta(&path),
+            Err(DocError::UnknownKey { key, .. }) if key == "author"
+        ));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn load_project_meta_rejects_wrong_type() {
+        let root = scratch("load-proj-type");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("project.toml");
+        std::fs::write(&path, "name = 123
+").unwrap();
+        assert!(matches!(
+            load_project_meta(&path),
+            Err(DocError::WrongType { key, .. }) if key == "name"
+        ));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn load_project_meta_rejects_doc_id_in_project() {
+        let root = scratch("load-proj-docid");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("project.toml");
+        std::fs::write(&path, "doc-id = \"abc\"
+").unwrap();
+        assert!(matches!(
+            load_project_meta(&path),
+            Err(DocError::DocIdInProject { .. })
+        ));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn load_project_meta_missing_file_is_unreadable_error() {
+        let root = scratch("load-proj-missing");
+        let path = root.join("不存在").join("project.toml");
+        assert!(matches!(
+            load_project_meta(&path),
+            Err(DocError::Unreadable { .. })
+        ));
     }
 }

@@ -219,6 +219,7 @@ pub fn cpui_theme(preference: ThemePreference) -> Theme {
         radius: RADIUS_SM,
         radius_lg: RADIUS_MD,
         control_height: CONTROL_HEIGHT,
+        control_height_sm: ROW_HEIGHT,
         row_height: ROW_HEIGHT,
         ..base
     }

@@ -8,6 +8,7 @@
 //! `toml::Table` / `Value` 取值。
 
 use std::path::Path;
+use std::time::SystemTime;
 
 use dnx_core::Meta;
 use toml::{Table, Value};
@@ -214,6 +215,55 @@ pub(crate) fn type_name(value: &Value) -> &'static str {
         Value::Array(_) => "数组",
         Value::Table(_) => "表",
     }
+}
+
+/// 进程内单调计数器：给 `new_doc_id` 的哈希混合提供同纳秒内也不重复的种子。
+static DOC_ID_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// 生成新公文的 `doc-id`：`doc-<YYYYMMDD>-<8 位小写十六进制>`（核心管线 §5.2、界面规范 §7）。
+///
+/// - 日期部分取 `now` 对应的 **UTC** 日期（只用 `std` 的时间差与公历算法换算，不引 chrono）。
+/// - 十六进制部分取“Unix 纳秒 + 进程号 + 进程内计数器”混合后的 64 位值的**高 32 位**；
+///   只用于分散命名防撞名，不承担安全职能。
+/// - 结果满足 [版本管理设计 §3] 与 `dnx_vcs::validate_doc_id` 的全部文件名规则。
+///
+/// [版本管理设计 §3]: ../../docs/长期/版本管理设计.md
+pub fn new_doc_id(now: SystemTime) -> String {
+    use std::sync::atomic::Ordering;
+
+    let nanos: u128 = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let secs = (nanos / 1_000_000_000) as i64;
+    let days = secs.div_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+
+    let counter = DOC_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = u64::from(std::process::id());
+    // splitmix64 风格的雪崩混合（纯 std，非密码学用途）。
+    let mut h = (nanos as u64) ^ (pid.wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ counter.rotate_left(29);
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    let high32 = (h >> 32) as u32;
+
+    format!("doc-{year:04}{month:02}{day:02}-{high32:08x}")
+}
+
+/// 由“自 1970-01-01 起的天数”换算 UTC 公历（Howard Hinnant 的 civil_from_days 算法）。
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m as u32, d as u32)
 }
 
 #[cfg(test)]
@@ -445,5 +495,32 @@ mod tests {
         assert_eq!(meta.title, "关于做好2026年度工作总结的通知");
         assert_eq!(meta.signature.as_deref(), Some("某某市人民政府办公室"));
         assert_eq!(meta.date.as_deref(), Some("2026年12月22日"));
+    }
+
+    #[test]
+    fn new_doc_id_format_and_utc_date_for_known_timestamp() {
+        // 2026-01-01T00:00:00Z = 1767225600 秒
+        let id = new_doc_id(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_767_225_600));
+        assert!(id.starts_with("doc-20260101-"), "UTC 日期应为 20260101: {id}");
+        assert!(id.len() == 4 + 8 + 1 + 8, "长度固定: {id}");
+        let hex = &id[14..];
+        assert!(hex.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()), "应为小写十六进制: {hex}");
+
+        // 2026-12-31T23:59:59Z 与 2027-01-01T00:00:00Z 跨日边界
+        let eoy = new_doc_id(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_798_761_599));
+        assert!(eoy.starts_with("doc-20261231-"), "{eoy}");
+        let ny = new_doc_id(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_798_761_600));
+        assert!(ny.starts_with("doc-20270101-"), "{ny}");
+    }
+
+    #[test]
+    fn new_doc_id_is_unique_across_many_calls_even_at_same_instant() {
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_767_226_800_123);
+        let mut set = std::collections::HashSet::new();
+        for _ in 0..10_000 {
+            let id = new_doc_id(now);
+            assert!(doc_id_problem(&id).is_none(), "doc_id_problem: {id}");
+            assert!(set.insert(id.clone()), "同一时刻连续生成出现了重复: {id}");
+        }
     }
 }

@@ -44,10 +44,10 @@ mod test_fonts;
 pub use atomic::write_atomically;
 pub use error::DocError;
 pub use font_config::{load_font_config, save_font_config};
-pub use meta::load_meta;
+pub use meta::{load_meta, new_doc_id};
 pub use meta_store::{
     BACKUP_FORMAT_VERSION, BackupSummary, DocMeta, ProjectMeta, RestoreSummary, export_meta_backup,
-    restore_meta_backup, save_doc_meta, save_project_meta,
+    load_project_meta, restore_meta_backup, save_doc_meta, save_project_meta,
 };
 pub use number::number;
 pub use parse::parse;

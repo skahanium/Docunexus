@@ -226,7 +226,8 @@ fn valid_fonts_config_renders_shell_directly_without_font_gate() {
     frame_n(&mut ctx, &mut target, &mut app, 4);
 
     assert!(all_text_contains(&ctx, EMPTY_PROJECT_LABEL), "外壳顶栏应在");
-    assert!(all_text_contains(&ctx, "文档列表"), "左导航应在");
+    assert!(all_text_contains(&ctx, "打开项目"), "左导航空态入口应在");
+    assert!(all_text_contains(&ctx, "新建项目"), "左导航新建项目入口应在");
     assert!(all_text_contains(&ctx, "结构大纲"), "结构大纲容器应在");
     assert!(all_text_contains(&ctx, "编辑区"), "编辑区应在");
     assert!(!all_text_contains(&ctx, "不内置、也不分发公文字体"));
@@ -349,7 +350,7 @@ fn theme_switch_changes_ink_hash_and_text_remains_legible_in_both_themes() {
     assert_ne!(light_hash, dark_hash, "深浅主题整体墨迹哈希应改变");
 
     // 深色主题下各区域文字都能找到且对比清晰（没有深色字配深底色）
-    for label in [EMPTY_PROJECT_LABEL, "文档列表", "结构大纲", "编辑区", "外观主题"] {
+    for label in [EMPTY_PROJECT_LABEL, "打开项目", "结构大纲", "编辑区", "外观主题"] {
         let rect = find_text_rect(&ctx, label)
             .unwrap_or_else(|| panic!("深色主题下应能找到文字 {label}"));
         let spread = max_luminance_spread(&target, rect);

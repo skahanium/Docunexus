@@ -1,15 +1,17 @@
-//! 应用外壳（《界面与交互规范》§1、S4.1 §3.3）：顶栏 44、左导航 240、编辑区、右侧抽屉 360。
+//! 应用外壳（《界面与交互规范》§1、S4.1 §3.3、S4.2 §3.3）：顶栏 44、左导航 240、编辑区、
+//! 右侧抽屉 360（按需）与底部状态栏 28。
 //!
 //! 所有尺寸取自 [`super::theme`] 常量，颜色取自 [`Tokens`]。
-//! S4.1 只放占位文字与"打开 / 关闭抽屉"、三个标签页及设置页主题切换，不接业务数据。
+//! 左导航的项目与公文列表在 [`super::sidebar`]；编辑区正文在 S4.3 接入 `TextInput`。
 
 use cpui::Ui;
 
 use crate::settings::ThemePreference;
 
+use super::sidebar::{ProjectWorkspace, SidebarState, show_sidebar};
 use super::theme::{
-    DRAWER_WIDTH, SIDEBAR_WIDTH, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TEXT_BODY, TEXT_CAPTION,
-    TEXT_META, TEXT_SECTION, TOPBAR_HEIGHT, Tokens,
+    DRAWER_WIDTH, ROW_HEIGHT, SPACE_2, SPACE_3, SPACE_4, TEXT_BODY, TEXT_CAPTION, TEXT_META,
+    TEXT_SECTION, TOPBAR_HEIGHT, Tokens,
 };
 
 /// 右侧抽屉的三个标签页。
@@ -23,7 +25,7 @@ pub enum DrawerTab {
     Settings,
 }
 
-/// 外壳界面状态（S4.1 起累积字段，S4.2 填入项目名与文档列表）。
+/// 外壳界面状态。
 pub struct ShellState {
     /// 当前项目名；`None` 时显示空态占位。
     pub project_name: Option<String>,
@@ -43,24 +45,35 @@ impl Default for ShellState {
     }
 }
 
-/// 顶栏左侧的项目名文本（空态占位固定文案，便于离屏测试定位顶栏）。
+/// 顶栏左侧的空态项目名占位文案。
 pub const EMPTY_PROJECT_LABEL: &str = "未打开项目";
 
-/// 渲染外壳。返回 `(是否切换了主题, 切换后的主题)`，由调用方负责持久化。
+/// 一帧外壳交互的结果：主题切换与目录对话框请求由顶层 `DnxApp` 处理。
+#[derive(Debug, Default)]
+pub struct ShellOutcome {
+    /// 切换主题请求。
+    pub theme_changed: Option<ThemePreference>,
+    /// 侧栏请求的目录选择对话框 key。
+    pub folder_dialog_request: Option<&'static str>,
+}
+
+/// 渲染外壳。
 pub fn show_shell(
     ui: &mut Ui<'_>,
     state: &mut ShellState,
     theme_pref: ThemePreference,
+    workspace: &mut Option<ProjectWorkspace>,
+    sidebar: &mut SidebarState,
     tokens: &Tokens,
-) -> Option<ThemePreference> {
-    let mut next_theme = None;
+) -> ShellOutcome {
+    let mut outcome = ShellOutcome::default();
 
     ui.column()
         .w_fill()
         .h_fill()
         .bg(tokens.bg_window)
         .children(|ui| {
-            // 顶栏 44：项目名 + 保存状态占位 + 抽屉开关
+            // 顶栏 44
             ui.row()
                 .w_fill()
                 .h(TOPBAR_HEIGHT)
@@ -68,14 +81,10 @@ pub fn show_shell(
                 .gap(SPACE_3)
                 .items_center()
                 .bg(tokens.surface)
-                .border(1.0, tokens.border)
                 .children(|ui| {
-                    let name = state
-                        .project_name
-                        .as_deref()
-                        .unwrap_or(EMPTY_PROJECT_LABEL);
+                    let name = state.project_name.as_deref().unwrap_or(EMPTY_PROJECT_LABEL);
                     ui.text(name).text_size(TEXT_BODY).text_color(tokens.text);
-                    ui.text("保存状态：占位")
+                    ui.text("保存状态：未修改")
                         .text_size(TEXT_CAPTION)
                         .text_color(tokens.text_muted);
                     ui.spacer();
@@ -92,36 +101,8 @@ pub fn show_shell(
                 .w_fill()
                 .h_fill()
                 .children(|ui| {
-                    ui.column()
-                        .w(SIDEBAR_WIDTH)
-                        .h_fill()
-                        .p(SPACE_3)
-                        .gap(SPACE_4)
-                        .bg(tokens.surface_alt)
-                        .children(|ui| {
-                            ui.column()
-                                .w_fill()
-                                .gap(SPACE_1)
-                                .children(|ui| {
-                                    ui.text("文档列表")
-                                        .text_size(TEXT_SECTION)
-                                        .text_color(tokens.text);
-                                    ui.text("（无项目或无公文时显示入口）")
-                                        .text_size(TEXT_CAPTION)
-                                        .text_color(tokens.text_muted);
-                                });
-                            ui.column()
-                                .w_fill()
-                                .gap(SPACE_1)
-                                .children(|ui| {
-                                    ui.text("结构大纲")
-                                        .text_size(TEXT_SECTION)
-                                        .text_color(tokens.text);
-                                    ui.text("（编辑正文后显示标题层级）")
-                                        .text_size(TEXT_CAPTION)
-                                        .text_color(tokens.text_muted);
-                                });
-                        });
+                    outcome.folder_dialog_request =
+                        show_sidebar(ui, workspace.as_mut(), sidebar, tokens);
 
                     ui.column()
                         .w_fill()
@@ -130,12 +111,35 @@ pub fn show_shell(
                         .gap(SPACE_2)
                         .bg(tokens.surface)
                         .children(|ui| {
-                            ui.text("编辑区")
-                                .text_size(TEXT_SECTION)
-                                .text_color(tokens.text);
-                            ui.text("Markdown 正文编辑区（S4.3 接入 TextInput）")
-                                .text_size(TEXT_META)
-                                .text_color(tokens.text_muted);
+                            let selected_title = workspace.as_ref().and_then(|ws| {
+                                let id = sidebar.selected_doc.as_deref()?;
+                                ws.documents.iter().find_map(|e| match e {
+                                    crate::project::DocumentEntry::Normal { doc_id, title }
+                                        if doc_id == id =>
+                                    {
+                                        Some(title.clone())
+                                    }
+                                    _ => None,
+                                })
+                            });
+                            match selected_title {
+                                Some(title) => {
+                                    ui.text(title.as_str())
+                                        .text_size(TEXT_SECTION)
+                                        .text_color(tokens.text);
+                                    ui.text("当前公文已选中；Markdown 正文编辑区在 S4.3 接入 TextInput")
+                                        .text_size(TEXT_META)
+                                        .text_color(tokens.text_muted);
+                                }
+                                None => {
+                                    ui.text("编辑区")
+                                        .text_size(TEXT_SECTION)
+                                        .text_color(tokens.text);
+                                    ui.text("（未选中公文）Markdown 正文编辑区在 S4.3 接入 TextInput")
+                                        .text_size(TEXT_META)
+                                        .text_color(tokens.text_muted);
+                                }
+                            }
                         });
 
                     if state.drawer_open {
@@ -166,7 +170,9 @@ pub fn show_shell(
                                             .text_color(tokens.text_muted);
                                     }
                                     DrawerTab::Settings => {
-                                        ui.text("外观主题").text_size(TEXT_SECTION).text_color(tokens.text);
+                                        ui.text("外观主题")
+                                            .text_size(TEXT_SECTION)
+                                            .text_color(tokens.text);
                                         let mut current = theme_pref;
                                         if ui
                                             .select(
@@ -178,14 +184,27 @@ pub fn show_shell(
                                             )
                                             .changed()
                                         {
-                                            next_theme = Some(current);
+                                            outcome.theme_changed = Some(current);
                                         }
                                     }
                                 }
                             });
                     }
                 });
+
+            // 底部状态栏 28：显示侧栏反馈（含损坏公文的完整原因）
+            ui.row()
+                .w_fill()
+                .h(ROW_HEIGHT)
+                .px(SPACE_3)
+                .items_center()
+                .bg(tokens.surface_alt)
+                .children(|ui| {
+                    ui.text(sidebar.status_bar.as_str())
+                        .text_size(TEXT_CAPTION)
+                        .text_color(tokens.text_muted);
+                });
         });
 
-    next_theme
+    outcome
 }

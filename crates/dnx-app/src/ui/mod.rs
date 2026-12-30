@@ -1,18 +1,20 @@
 //! 界面层：唯一允许导入 cpui 的模块树（C-56）。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use cpui::{App, Options, Ui};
+use cpui::{App, FileDialog, Options, Ui};
 use dnx_doc::{load_font_config, load_fonts};
 
 use crate::settings::{AppSettings, SettingsError, ThemePreference, load_settings, save_settings};
 
 pub mod font_gate;
 pub mod shell;
+pub mod sidebar;
 pub mod theme;
 
 use font_gate::FontSetupForm;
 use shell::ShellState;
+use sidebar::{ProjectWorkspace, SidebarState};
 use theme::{cpui_theme, WINDOW_HEIGHT, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH, WINDOW_WIDTH};
 
 /// 当前启动阶段：字体门禁页或应用外壳。
@@ -35,9 +37,15 @@ pub struct DnxApp {
     pub font_form: FontSetupForm,
     /// 应用外壳状态。
     pub shell: ShellState,
+    /// 左导航状态（当前选中公文与状态栏）。
+    pub sidebar_state: SidebarState,
+    /// 当前打开的项目工作区（`None` 表示空态）。
+    pub workspace: Option<ProjectWorkspace>,
     /// 需要弹对话框告知作者的配置损坏原因（`ui.toml` 读不出等）。
     pub config_notice: Option<String>,
     config_notice_dialog_opened: bool,
+    /// 侧栏请求在本帧打开的目录选择对话框 key。
+    pending_folder_request: Option<&'static str>,
 }
 
 impl DnxApp {
@@ -52,7 +60,10 @@ impl DnxApp {
         // 字体门禁（C-64）：load_font_config + load_fonts 任一步失败都进入字体配置页。
         let (stage, font_form) = match load_font_config(&fonts_toml_path) {
             Ok(config) => match load_fonts(&config) {
-                Ok(_) => (AppStage::Shell, FontSetupForm::from_config_file(&fonts_toml_path)),
+                Ok(_) => (
+                    AppStage::Shell,
+                    FontSetupForm::from_config_file(&fonts_toml_path),
+                ),
                 Err(diags) => {
                     let mut form = FontSetupForm::load_from_config_form(&config);
                     form.last_ok = false;
@@ -62,7 +73,10 @@ impl DnxApp {
                         .collect();
                     form.messages.insert(
                         0,
-                        format!("字体配置 {} 未通过验证，请检查路径与字体文件：", fonts_toml_path.display()),
+                        format!(
+                            "字体配置 {} 未通过验证，请检查路径与字体文件：",
+                            fonts_toml_path.display()
+                        ),
                     );
                     (AppStage::FontGate, form)
                 }
@@ -78,16 +92,36 @@ impl DnxApp {
             }
         };
 
-        Self {
+        let mut app = Self {
             settings_path,
             fonts_toml_path,
             settings,
             stage,
             font_form,
             shell: ShellState::default(),
+            sidebar_state: SidebarState::default(),
+            workspace: None,
             config_notice,
             config_notice_dialog_opened: false,
+            pending_folder_request: None,
+        };
+
+        // 字体门禁通过后处理 last_project：目录已不存在或不再是项目时清键显示空态，不报错。
+        if app.stage == AppStage::Shell {
+            app.restore_last_project();
         }
+        app
+    }
+
+    fn restore_last_project(&mut self) {
+        self.workspace =
+            sidebar::restore_last_project(&self.settings_path, &mut self.sidebar_state);
+        self.sync_shell_project_name();
+    }
+
+    /// 把当前项目名同步到外壳顶栏（空态时为 `None`）。
+    pub fn sync_shell_project_name(&mut self) {
+        self.shell.project_name = self.workspace.as_ref().map(|w| w.name.clone());
     }
 
     /// 当前生效的 `cpui` 主题（每次从 `settings.theme` 推导，切换后自动对齐）。
@@ -105,6 +139,30 @@ impl DnxApp {
         if let Err(err) = save_settings(&self.settings_path, &self.settings) {
             self.config_notice = Some(err.to_string());
         }
+    }
+
+    /// 处理目录选择对话框的结果：`key` 为 [`sidebar::OPEN_FOLDER_DIALOG_KEY`] 或
+    /// [`sidebar::NEW_PROJECT_PARENT_DIALOG_KEY`]，`dir` 为选中的目录。
+    ///
+    /// 界面层文件对话框回调与离屏测试都走这一条路径。
+    pub fn handle_folder_dialog_result(&mut self, key: &str, dir: &Path) {
+        match key {
+            sidebar::OPEN_FOLDER_DIALOG_KEY => {
+                match sidebar::open_project_dir(dir, &self.settings_path, &mut self.sidebar_state)
+                {
+                    Ok(ws) => self.workspace = Some(ws),
+                    Err(msg) => self.sidebar_state.status_bar = msg,
+                }
+            }
+            sidebar::NEW_PROJECT_PARENT_DIALOG_KEY => {
+                self.sidebar_state.pending_new_project_parent = Some(dir.to_path_buf());
+                self.sidebar_state.new_project_name.clear();
+                self.sidebar_state.new_project_error = None;
+                self.sidebar_state.open_new_project_dialog = true;
+            }
+            _ => {}
+        }
+        self.sync_shell_project_name();
     }
 }
 
@@ -140,12 +198,55 @@ impl App for DnxApp {
             AppStage::FontGate => {
                 if self.font_form.show_gate(ui, &self.fonts_toml_path, &tokens) {
                     self.stage = AppStage::Shell;
+                    self.restore_last_project();
                 }
             }
             AppStage::Shell => {
-                if let Some(next) = shell::show_shell(ui, &mut self.shell, self.settings.theme, &tokens) {
+                let outcome = shell::show_shell(
+                    ui,
+                    &mut self.shell,
+                    self.settings.theme,
+                    &mut self.workspace,
+                    &mut self.sidebar_state,
+                    &tokens,
+                );
+                if let Some(next) = outcome.theme_changed {
                     self.persist_theme(next);
                 }
+                if let Some(req) = outcome.folder_dialog_request {
+                    self.pending_folder_request = Some(req);
+                }
+                if let Some(req) = self.pending_folder_request.take() {
+                    let title = match req {
+                        sidebar::OPEN_FOLDER_DIALOG_KEY => "打开项目目录",
+                        sidebar::NEW_PROJECT_PARENT_DIALOG_KEY => "选择新建项目的父目录",
+                        _ => "选择目录",
+                    };
+                    ui.show_file_dialog(req, FileDialog::open_folder().title(title));
+                }
+
+                if let Some(paths) = ui.file_dialog_result(sidebar::OPEN_FOLDER_DIALOG_KEY) {
+                    if let Some(dir) = paths.first() {
+                        self.handle_folder_dialog_result(sidebar::OPEN_FOLDER_DIALOG_KEY, dir);
+                    }
+                }
+                if let Some(paths) = ui.file_dialog_result(sidebar::NEW_PROJECT_PARENT_DIALOG_KEY) {
+                    if let Some(dir) = paths.first() {
+                        self.handle_folder_dialog_result(
+                            sidebar::NEW_PROJECT_PARENT_DIALOG_KEY,
+                            dir,
+                        );
+                    }
+                }
+
+                sidebar::show_project_dialogs(
+                    ui,
+                    &mut self.workspace,
+                    &mut self.sidebar_state,
+                    &self.settings_path,
+                    &tokens,
+                );
+                self.sync_shell_project_name();
             }
         }
     }
