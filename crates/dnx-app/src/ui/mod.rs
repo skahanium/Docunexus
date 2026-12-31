@@ -11,17 +11,22 @@ use dnx_vcs::{ObjectId, Repository};
 use crate::attrs::{self, FlushOutcome, ProjectAttrs};
 use crate::autosave::SaveError;
 use crate::draft::EditorSession;
+use crate::export::{ExportError, ExportInputs, ExportOutcome, TemplateChoice, VersionExportInputs};
 use crate::history::{self, HistoryError, HistoryRequest, HistorySnapshot, PendingOp};
 use crate::project;
 use crate::settings::{AppSettings, SettingsError, ThemePreference, load_settings, save_settings};
 
 pub mod editor;
+// 界面层的导出对话框（`export`）与编排层的导出（`crate::export`）同名不同层：
+// 本模块里的 `export::` 指界面层，编排层一律写全路径 `crate::export::`。
+pub mod export;
 pub mod font_gate;
 pub mod inspector;
 pub mod shell;
 pub mod sidebar;
 pub mod theme;
 
+use export::{ExportRequest, ExportUi, TemplateOption};
 use font_gate::FontSetupForm;
 use shell::ShellState;
 use sidebar::{ProjectWorkspace, SidebarState};
@@ -40,6 +45,8 @@ pub enum AppStage {
 pub struct DnxApp {
     settings_path: PathBuf,
     fonts_toml_path: PathBuf,
+    /// 模板库目录（`%APPDATA%\Docunexus\templates`）。
+    template_dir: PathBuf,
     settings: AppSettings,
     /// 当前阶段。
     pub stage: AppStage,
@@ -71,6 +78,14 @@ pub struct DnxApp {
     pub workspace_changes_error: Option<String>,
     /// 历史抽屉界面状态（列表选中、diff、对话框与待执行请求）。
     pub history_ui: inspector::HistoryUi,
+    /// 导出对话框界面状态（模板下拉、校验结果、待补要素清单）。
+    pub export_ui: ExportUi,
+    /// 本帧要弹“导出”保存路径对话框（当前公文）。
+    pending_export_save: bool,
+    /// 本帧要弹“历史版本另存”保存路径对话框（等作者选路径的那个提交）。
+    pending_version_save: Option<ObjectId>,
+    /// 已弹保存路径对话框、等待结果的历史版本。
+    awaiting_version_export: Option<ObjectId>,
     /// 历史列表与提交可用态需要刷新（进入外壳时读一次盘）。
     history_dirty: bool,
     /// 需要弹对话框告知作者的配置损坏原因（`ui.toml` 读不出等）。
@@ -82,7 +97,7 @@ pub struct DnxApp {
 
 impl DnxApp {
     /// 用显式路径构造应用状态并执行启动门禁（`main.rs` 与离屏测试共用同一条路径）。
-    pub fn new(settings_path: PathBuf, fonts_toml_path: PathBuf) -> Self {
+    pub fn new(settings_path: PathBuf, fonts_toml_path: PathBuf, template_dir: PathBuf) -> Self {
         let (settings, config_notice) = match load_settings(&settings_path) {
             Ok(s) => (s, None),
             Err(SettingsError::NotFound { .. }) => (AppSettings::default(), None),
@@ -129,6 +144,7 @@ impl DnxApp {
         let mut app = Self {
             settings_path,
             fonts_toml_path,
+            template_dir,
             settings,
             stage,
             font_form,
@@ -145,6 +161,10 @@ impl DnxApp {
             workspace_changes: None,
             workspace_changes_error: None,
             history_ui: inspector::HistoryUi::default(),
+            export_ui: ExportUi::default(),
+            pending_export_save: false,
+            pending_version_save: None,
+            awaiting_version_export: None,
             history_dirty: false,
             config_notice,
             config_notice_dialog_opened: false,
@@ -458,6 +478,10 @@ impl DnxApp {
             HistoryRequest::DeleteTag { name } => self.do_delete_tag(name),
             HistoryRequest::Rollback { commit, force } => self.do_rollback(commit, force),
             HistoryRequest::Purge { delete_workspace } => self.do_purge(delete_workspace),
+            HistoryRequest::ExportVersion { commit } => {
+                // 先弹保存路径对话框；选好之后才检出历史版本并导出（S4.7 §3.4）。
+                self.pending_version_save = Some(commit);
+            }
             HistoryRequest::RemoveLockAndRetry => self.do_remove_lock_and_retry(),
             HistoryRequest::Refresh => self.history_dirty = true,
         }
@@ -709,6 +733,244 @@ impl DnxApp {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // 导出（S4.7）
+    // -----------------------------------------------------------------------
+
+    /// 当前生效的公文标题（文档级优先，否则项目级默认）。
+    fn effective_title(&self) -> String {
+        let project_meta = self
+            .project_attrs
+            .as_ref()
+            .map(|attrs| attrs.meta.clone())
+            .unwrap_or_default();
+        self.editor
+            .as_ref()
+            .map(|session| inspector::effective_title(&session.doc_meta, &project_meta))
+            .unwrap_or_default()
+    }
+
+    /// 当前公文导出的输入（全部来自磁盘；没有选中公文时为 `None`）。
+    fn export_inputs(&self) -> Option<ExportInputs> {
+        let session = self.editor.as_ref()?;
+        Some(ExportInputs {
+            body: crate::autosave::body_path(&session.doc_dir),
+            doc_meta: crate::autosave::doc_meta_path(&session.doc_dir),
+            project_toml: session.project_toml.clone(),
+            fonts_toml: self.fonts_toml_path.clone(),
+            doc_dir: session.doc_dir.clone(),
+            template: self.export_ui.selected.clone(),
+            template_dir: self.template_dir.clone(),
+        })
+    }
+
+    /// 列出模板库并按 §3.1 的规则选默认模板：内置默认模板在前，通过校验的自定义模板
+    /// 紧随其后，不合法的列在末尾且不可选；`ui.toml` 的 `default_template` 指向的模板
+    /// 存在但不合法时**不悄悄换回默认**（选中它，由校验按 C-73 拒绝并说明原因）。
+    fn refresh_export_templates(&mut self) {
+        let mut options = vec![TemplateOption {
+            choice: TemplateChoice::Builtin,
+            label: TemplateChoice::Builtin.label(),
+            selectable: true,
+        }];
+        let entries = crate::export::list_templates(&self.template_dir);
+        let (valid, invalid): (Vec<_>, Vec<_>) =
+            entries.into_iter().partition(|entry| entry.is_valid());
+        options.extend(valid.into_iter().map(|entry| TemplateOption {
+            choice: entry.choice.clone(),
+            label: entry.label(),
+            selectable: true,
+        }));
+        options.extend(invalid.into_iter().map(|entry| TemplateOption {
+            choice: entry.choice.clone(),
+            label: entry.label(),
+            selectable: false,
+        }));
+        self.export_ui.options = options;
+        self.export_ui.selected = crate::export::resolve_template(
+            self.settings.default_template.as_deref(),
+            &self.template_dir,
+        );
+    }
+
+    /// 跑一次只读校验（不落盘、不写任何文件），结果放进导出对话框。
+    fn refresh_export_check(&mut self) {
+        let Some(inputs) = self.export_inputs() else {
+            self.export_ui.check = None;
+            self.export_ui.check_error = Some("尚未选中公文".to_owned());
+            return;
+        };
+        match crate::export::check(&inputs) {
+            Ok(check) => {
+                self.export_ui.check = Some(check);
+                self.export_ui.check_error = None;
+            }
+            Err(err) => {
+                self.export_ui.check = None;
+                self.export_ui.check_error = Some(err.to_string());
+            }
+        }
+    }
+
+    /// 打开导出对话框：列模板、按规则选默认模板，并立即跑一次校验显示计数。
+    fn open_export_dialog(&mut self) {
+        self.export_ui.message = None;
+        self.refresh_export_templates();
+        self.refresh_export_check();
+    }
+
+    /// 执行导出对话框一帧收集到的请求。
+    fn handle_export_request(&mut self, request: ExportRequest) {
+        match request {
+            ExportRequest::SelectTemplate(choice) => {
+                self.export_ui.selected = choice;
+                self.refresh_export_check();
+            }
+            ExportRequest::Export => {
+                // 再跑一次校验（对话框开着时正文可能又变了）：先落盘再校验，通过才选路径。
+                let Some(inputs) = self.export_inputs() else {
+                    self.export_ui.check = None;
+                    self.export_ui.check_error = Some("尚未选中公文".to_owned());
+                    return;
+                };
+                let result = {
+                    let mut flush = || self.flush().map(|_| ());
+                    crate::export::check_flushed(&mut flush, &inputs)
+                };
+                match result {
+                    Ok(check) if check.can_export => {
+                        self.export_ui.check = Some(check);
+                        self.export_ui.check_error = None;
+                        self.export_ui.message = None;
+                        self.pending_export_save = true;
+                    }
+                    Ok(check) => {
+                        self.export_ui.check = Some(check);
+                        self.export_ui.check_error = None;
+                        self.export_ui.message =
+                            Some("校验未通过，已刷新清单；没有写出任何文件。".to_owned());
+                    }
+                    Err(err) => {
+                        self.export_ui.check = None;
+                        self.export_ui.check_error = Some(err.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    /// 当前公文导出到作者选好的路径（界面层文件对话框回调与离屏测试都走这一条）。
+    pub fn handle_export_save_result(&mut self, target: &Path) {
+        let Some(inputs) = self.export_inputs() else {
+            self.export_ui.message = Some("尚未选中公文".to_owned());
+            return;
+        };
+        let result = {
+            let mut flush = || self.flush().map(|_| ());
+            crate::export::export(&mut flush, &inputs)
+        };
+        self.finish_export(result, target, false);
+    }
+
+    /// 历史版本另存到作者选好的路径（S4.7 §3.4）。
+    pub fn handle_version_save_result(&mut self, target: &Path) {
+        let Some(commit) = self.awaiting_version_export.take() else {
+            return;
+        };
+        let Some(repo) = self.repo.clone() else {
+            self.history_ui.message = Some("版本库不可用，无法另存历史版本".to_owned());
+            return;
+        };
+        let Some(project_toml) = self
+            .workspace
+            .as_ref()
+            .map(|ws| ws.root.join("project.toml"))
+        else {
+            self.history_ui.message = Some("尚未打开项目".to_owned());
+            return;
+        };
+        // 历史版本导出用的是**当前**的 `project.toml`：先把未落盘的改动落盘。
+        if let Err(err) = self.flush() {
+            let reason = format!("保存失败，未另存历史版本：{err}");
+            self.history_ui.message = Some(reason.clone());
+            self.sidebar_state.status_bar = reason;
+            return;
+        }
+        let inputs = VersionExportInputs {
+            commit,
+            target: target.to_path_buf(),
+            project_toml,
+            fonts_toml: self.fonts_toml_path.clone(),
+            // 历史版本按**当前选中的模板**导出（模板不进快照，C-74）。
+            template: crate::export::resolve_template(
+                self.settings.default_template.as_deref(),
+                &self.template_dir,
+            ),
+            template_dir: self.template_dir.clone(),
+        };
+        let result = crate::export::export_version(&repo, &inputs);
+        self.finish_export(result, target, true);
+    }
+
+    /// 导出结果的统一收尾：写盘（原子写）、成功提示与待补要素清单、失败原因。
+    fn finish_export(
+        &mut self,
+        result: Result<ExportOutcome, ExportError>,
+        target: &Path,
+        mirror_to_history: bool,
+    ) {
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let reason = err.to_string();
+                self.export_ui.check_error = Some(reason.clone());
+                self.report_export_message(reason, mirror_to_history);
+                return;
+            }
+        };
+        let (docx, template) = match outcome {
+            ExportOutcome::Ready { docx, template, .. } => (docx, template),
+            ExportOutcome::Refused { .. } => {
+                // 校验未通过（对话框开着时正文又变了）：刷新清单并拒绝，不写任何文件。
+                self.refresh_export_check();
+                self.report_export_message(
+                    "校验未通过，已刷新清单；没有写出任何文件。".to_owned(),
+                    mirror_to_history,
+                );
+                return;
+            }
+        };
+        match dnx_doc::write_atomically(target, &docx) {
+            Ok(()) => {
+                let path = target.display().to_string();
+                self.report_export_message(
+                    format!("已导出 {path}（模板：{template}）"),
+                    mirror_to_history,
+                );
+                self.export_ui.exported_path = Some(path);
+                self.export_ui.close_requested = true;
+                // 待补要素清单每次导出都出现，不提供“不再提示”（C-67、D-11）。
+                self.export_ui.missing_items_open = true;
+            }
+            Err(err) => {
+                // 原子写不留半截文件；作者可以直接再试。
+                self.report_export_message(
+                    format!("写盘失败（不留半截文件）：{err}"),
+                    mirror_to_history,
+                );
+            }
+        }
+    }
+
+    /// 把导出结果或失败原因写到导出对话框、状态栏（历史版本另存时也写历史页）。
+    fn report_export_message(&mut self, message: String, mirror_to_history: bool) {
+        self.export_ui.message = Some(message.clone());
+        self.sidebar_state.status_bar = message.clone();
+        if mirror_to_history {
+            self.history_ui.message = Some(message);
+        }
+    }
+
     /// 把当前项目名同步到外壳顶栏（空态时为 `None`）。
     pub fn sync_shell_project_name(&mut self) {
         self.shell.project_name = self.workspace.as_ref().map(|w| w.name.clone());
@@ -824,6 +1086,7 @@ impl App for DnxApp {
                 }
                 let (commit_enabled, commit_blocked_reason) = self.commit_button_state();
                 let workspace_dirty = self.workspace_dirty();
+                let export_enabled = self.editor.is_some();
                 let outcome = shell::show_shell(
                     ui,
                     shell::ShellArgs {
@@ -840,6 +1103,7 @@ impl App for DnxApp {
                         commit_enabled,
                         commit_blocked_reason: commit_blocked_reason.clone(),
                         workspace_dirty,
+                        export_enabled,
                     },
                     &tokens,
                 );
@@ -848,6 +1112,11 @@ impl App for DnxApp {
                 }
                 if outcome.commit_clicked {
                     ui.open_dialog(inspector::COMMIT_DIALOG_KEY);
+                }
+                if outcome.export_clicked {
+                    // 打开导出对话框：列模板、选默认模板、立即跑一次校验（S4.7 §3.2）。
+                    self.open_export_dialog();
+                    ui.open_dialog(export::EXPORT_DIALOG_KEY);
                 }
                 if let Some(req) = outcome.folder_dialog_request {
                     self.pending_folder_request = Some(req);
@@ -916,6 +1185,53 @@ impl App for DnxApp {
                     ui.close_dialog(inspector::LOCK_DIALOG_KEY);
                 }
 
+                // 导出对话框与待补要素清单（S4.7 §3.2 §3.3）。
+                export::show_export_dialog(ui, &mut self.export_ui, &tokens);
+                export::show_missing_items_dialog(ui, &mut self.export_ui, &tokens);
+                for request in std::mem::take(&mut self.export_ui.requests) {
+                    self.handle_export_request(request);
+                }
+                if self.export_ui.close_requested {
+                    self.export_ui.close_requested = false;
+                    ui.close_dialog(export::EXPORT_DIALOG_KEY);
+                }
+                if self.pending_export_save {
+                    self.pending_export_save = false;
+                    let name = crate::export::default_file_name(&self.effective_title());
+                    ui.show_file_dialog(
+                        export::EXPORT_SAVE_KEY,
+                        FileDialog::save_file()
+                            .title("导出 docx")
+                            .file_name(name)
+                            .filter("Word 文档", &["docx"]),
+                    );
+                }
+                if let Some(commit) = self.pending_version_save.take() {
+                    self.awaiting_version_export = Some(commit);
+                    let name = crate::export::default_file_name(&format!(
+                        "{}-{}",
+                        self.effective_title(),
+                        &commit.to_hex()[..8]
+                    ));
+                    ui.show_file_dialog(
+                        export::VERSION_SAVE_KEY,
+                        FileDialog::save_file()
+                            .title("把历史版本另存为 docx")
+                            .file_name(name)
+                            .filter("Word 文档", &["docx"]),
+                    );
+                }
+                if let Some(paths) = ui.file_dialog_result(export::EXPORT_SAVE_KEY) {
+                    if let Some(target) = paths.first() {
+                        self.handle_export_save_result(target);
+                    }
+                }
+                if let Some(paths) = ui.file_dialog_result(export::VERSION_SAVE_KEY) {
+                    if let Some(target) = paths.first() {
+                        self.handle_version_save_result(target);
+                    }
+                }
+
                 // Ctrl+S（S4.4 §3.4）：统一落盘正文与两类属性。
                 if self.editor_ui.flush_requested {
                     self.editor_ui.flush_requested = false;
@@ -961,7 +1277,11 @@ impl App for DnxApp {
 ///
 /// `config_dir` 为 `%APPDATA%\Docunexus`（只在 `main.rs` 解析一次）。
 pub fn run(config_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
-    let app = DnxApp::new(config_dir.join("ui.toml"), config_dir.join("fonts.toml"));
+    let app = DnxApp::new(
+        config_dir.join("ui.toml"),
+        config_dir.join("fonts.toml"),
+        config_dir.join("templates"),
+    );
     // 初始窗口主题取自应用级配置（与首帧 ui.set_theme 一致）。
     let options = Options::new("Docunexus")
         .size(WINDOW_WIDTH, WINDOW_HEIGHT)

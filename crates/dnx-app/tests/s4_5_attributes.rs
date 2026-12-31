@@ -234,7 +234,7 @@ fn open_fixture(tag: &str, body: &str, project_meta: ProjectMeta) -> Fixture {
     let doc_id = project::create_document(&root, "测试公文", SystemTime::now()).expect("建公文");
     std::fs::write(body_path(&root, &doc_id), body).unwrap();
 
-    let mut app = DnxApp::new(settings, fonts_toml);
+    let mut app = DnxApp::new(settings, fonts_toml, dir.join("templates"));
     assert_eq!(app.stage, AppStage::Shell);
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
     app.handle_folder_dialog_result(OPEN_FOLDER_DIALOG_KEY, &root);
@@ -587,7 +587,7 @@ fn cleared_title_stays_openable_and_listed_after_switching_documents() {
     std::fs::write(body_path(&root, &id_a), "甲正文").unwrap();
     std::fs::write(body_path(&root, &id_b), "乙正文").unwrap();
 
-    let mut app = DnxApp::new(settings, fonts_toml);
+    let mut app = DnxApp::new(settings, fonts_toml, dir.join("templates"));
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
     app.handle_folder_dialog_result(OPEN_FOLDER_DIALOG_KEY, &root);
     frame_n(&mut ctx, &mut target, &mut app, 6);

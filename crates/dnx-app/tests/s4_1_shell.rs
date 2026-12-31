@@ -184,7 +184,7 @@ fn click_at(ctx: &mut Context, target: &mut Offscreen, app: &mut DnxApp, x: f32,
 #[test]
 fn missing_fonts_config_renders_font_gate_with_five_role_labels_and_no_topbar() {
     let dir = TempDir::new("no-fonts");
-    let mut app = DnxApp::new(dir.join("ui.toml"), dir.join("fonts.toml"));
+    let mut app = DnxApp::new(dir.join("ui.toml"), dir.join("fonts.toml"), dir.join("templates"));
     assert_eq!(app.stage, AppStage::FontGate);
 
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
@@ -219,7 +219,7 @@ fn valid_fonts_config_renders_shell_directly_without_font_gate() {
     let font_path = pick_system_cjk_font();
     let (fonts_toml, _) = valid_fonts_config(&dir, &font_path);
 
-    let mut app = DnxApp::new(dir.join("ui.toml"), fonts_toml);
+    let mut app = DnxApp::new(dir.join("ui.toml"), fonts_toml, dir.join("templates"));
     assert_eq!(app.stage, AppStage::Shell, "有效字体配置应直接进外壳");
 
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
@@ -240,7 +240,7 @@ fn nonexistent_font_paths_stay_on_gate_and_show_error_with_paths_and_do_not_over
     let (fonts_toml, _) = valid_fonts_config(&dir, &missing_path);
     let before_bytes = std::fs::read(&fonts_toml).unwrap();
 
-    let mut app = DnxApp::new(dir.join("ui.toml"), fonts_toml.clone());
+    let mut app = DnxApp::new(dir.join("ui.toml"), fonts_toml.clone(), dir.join("templates"));
     assert_eq!(app.stage, AppStage::FontGate, "不存在字体文件不得进入外壳");
 
     // 路径文本框 + 验证按钮：通过组件 API 触发保存尝试，校验不写盘。
@@ -286,7 +286,7 @@ fn theme_switch_changes_ink_hash_and_text_remains_legible_in_both_themes() {
     let (fonts_toml, _) = valid_fonts_config(&dir, &font_path);
     let settings_path = dir.join("ui.toml");
 
-    let mut app = DnxApp::new(settings_path.clone(), fonts_toml);
+    let mut app = DnxApp::new(settings_path.clone(), fonts_toml, dir.join("templates"));
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
     frame_n(&mut ctx, &mut target, &mut app, 4);
     let light_hash = ink_hash(&target);
@@ -389,7 +389,7 @@ fn filling_valid_fonts_and_clicking_save_enters_shell_persists_and_reopens_into_
     let fonts_toml = dir.join("fonts.toml");
     assert!(!fonts_toml.exists());
 
-    let mut app = DnxApp::new(settings_path.clone(), fonts_toml.clone());
+    let mut app = DnxApp::new(settings_path.clone(), fonts_toml.clone(), dir.join("templates"));
     assert_eq!(app.stage, AppStage::FontGate);
 
     for slot in [Slot::XiaoBiaoSong, Slot::FangSong, Slot::HeiTi, Slot::KaiTi, Slot::SongTi] {
@@ -416,7 +416,7 @@ fn filling_valid_fonts_and_clicking_save_enters_shell_persists_and_reopens_into_
     assert!(!all_text_contains(&ctx, "不内置、也不分发公文字体"), "不应再显示字体页");
 
     // 重开应用：直接进外壳
-    let reopened = DnxApp::new(settings_path, fonts_toml);
+    let reopened = DnxApp::new(settings_path, fonts_toml, dir.join("templates"));
     assert_eq!(reopened.stage, AppStage::Shell, "重开应用应直接进外壳");
 }
 
@@ -424,7 +424,7 @@ fn filling_valid_fonts_and_clicking_save_enters_shell_persists_and_reopens_into_
 fn font_gate_fits_and_scrolls_on_min_window_height_with_many_errors() {
     let dir = TempDir::new("min-height");
     let fonts_toml = dir.join("fonts.toml");
-    let mut app = DnxApp::new(dir.join("ui.toml"), fonts_toml.clone());
+    let mut app = DnxApp::new(dir.join("ui.toml"), fonts_toml.clone(), dir.join("templates"));
     assert_eq!(app.stage, AppStage::FontGate);
 
     // 五个必填路径都填成不存在的文件 → 产生 5 条带路径的错误消息

@@ -249,7 +249,7 @@ fn open_fixture(tag: &str, body: &str) -> Fixture {
     let doc_id = project::create_document(&root, "测试公文", SystemTime::now()).expect("建公文");
     std::fs::write(body_path(&root, &doc_id), body).unwrap();
 
-    let mut app = DnxApp::new(settings, fonts_toml);
+    let mut app = DnxApp::new(settings, fonts_toml, dir.join("templates"));
     assert_eq!(app.stage, AppStage::Shell);
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
     app.handle_folder_dialog_result(OPEN_FOLDER_DIALOG_KEY, &root);

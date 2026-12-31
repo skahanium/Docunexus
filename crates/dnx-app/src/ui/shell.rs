@@ -69,6 +69,8 @@ pub struct ShellOutcome {
     pub folder_dialog_request: Option<&'static str>,
     /// 顶栏“提交”按钮被点击（顶层据此打开提交说明对话框）。
     pub commit_clicked: bool,
+    /// 顶栏“导出”按钮被点击（顶层据此打开导出对话框）。
+    pub export_clicked: bool,
 }
 
 /// 渲染外壳所需的全部可变状态与字体引用（打包成一个结构体，避免参数过多）。
@@ -99,6 +101,8 @@ pub struct ShellArgs<'a> {
     pub commit_blocked_reason: Option<String>,
     /// 工作区与最新提交不同（有未提交改动）：回滚前需要确认。
     pub workspace_dirty: bool,
+    /// 顶栏“导出”按钮是否可用（没有打开公文时不可用）。
+    pub export_enabled: bool,
 }
 
 /// 合并正文、文档属性与项目属性的保存状态：任一失败即显示失败（取第一条原因）；
@@ -148,6 +152,7 @@ pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> Shel
         commit_enabled,
         commit_blocked_reason,
         workspace_dirty,
+        export_enabled,
     } = args;
     let mut outcome = ShellOutcome::default();
     // 顶栏与底部状态栏显示的保存状态（本帧渲染前快照；编辑器列可能在同一帧落盘）。
@@ -207,6 +212,10 @@ pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> Shel
                     // 提交（S4.6 §3.2）：工作区与最新提交不同时可用；无改动或版本库读不出时禁用。
                     if ui.button("提交").disabled(!commit_enabled).clicked() {
                         outcome.commit_clicked = true;
+                    }
+                    // 导出（S4.7 §3.2）：打开导出对话框（先选模板、校验通过才另存）。
+                    if ui.button("导出").disabled(!export_enabled).clicked() {
+                        outcome.export_clicked = true;
                     }
                     ui.spacer();
                     if ui.button("抽屉").clicked() {

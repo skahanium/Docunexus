@@ -383,7 +383,6 @@ mod tests {
     use dnx_doc::{
         DocMeta, ProjectMeta, load_doc_meta, load_meta, save_doc_meta, save_project_meta,
     };
-    use dnx_font::{FontConfig, FontFaceIndices, LoadedFont, registered_names};
 
     use crate::attrs::{self, ProjectAttrs};
     use crate::autosave::{DEBOUNCE, SaveState};
@@ -394,52 +393,8 @@ mod tests {
     fn test_fonts() -> &'static FontSet {
         static FONTS: OnceLock<FontSet> = OnceLock::new();
         FONTS.get_or_init(|| {
-            let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
-            let dir = Path::new(&windir).join("Fonts");
-            let registered = registered_names().expect("GDI 字体枚举应可用");
-            let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
-                .unwrap_or_else(|e| panic!("读不到系统字体目录 {}：{e}", dir.display()))
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| {
-                    matches!(
-                        p.extension()
-                            .and_then(|s| s.to_str())
-                            .map(str::to_ascii_lowercase)
-                            .as_deref(),
-                        Some("ttf" | "ttc" | "otf")
-                    )
-                })
-                .collect();
-            files.sort();
-            for path in files {
-                let Ok(font) = LoadedFont::open(&path) else {
-                    continue;
-                };
-                if !"公文标题正文".chars().all(|c| font.covers(c)) {
-                    continue;
-                }
-                let has_registered = font.family_names().iter().any(|candidate| {
-                    registered
-                        .iter()
-                        .any(|name| name.eq_ignore_ascii_case(candidate))
-                });
-                if !has_registered {
-                    continue;
-                }
-                let config = FontConfig {
-                    xiao_biao_song: path.clone(),
-                    fang_song: path.clone(),
-                    hei_ti: path.clone(),
-                    kai_ti: path.clone(),
-                    song_ti: path.clone(),
-                    ext_b: None,
-                    face_indices: FontFaceIndices::default(),
-                };
-                if let Ok(set) = dnx_doc::load_fonts(&config) {
-                    return set;
-                }
-            }
-            panic!("系统字体目录中找不到覆盖中文且注册名匹配的字体（字体测试环境契约要求明确失败）");
+            dnx_doc::load_fonts(&crate::test_support::font_config())
+                .unwrap_or_else(|errors| panic!("字体应能加载：{errors:?}"))
         })
     }
 

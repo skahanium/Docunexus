@@ -181,7 +181,7 @@ fn project_with_document(
 fn open_app_with_document(body: &str, title: &str) -> (TempDir, DnxApp, Context, Offscreen, String) {
     let dir = TempDir::new("editor");
     let (root, settings, doc_id, fonts_toml) = project_with_document(&dir, title, body);
-    let mut app = DnxApp::new(settings, fonts_toml);
+    let mut app = DnxApp::new(settings, fonts_toml, dir.join("templates"));
     assert_eq!(app.stage, AppStage::Shell);
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
     app.handle_folder_dialog_result(OPEN_FOLDER_DIALOG_KEY, &root);
@@ -466,7 +466,7 @@ fn selecting_another_document_loads_its_body_into_editor() {
     )
     .unwrap();
 
-    let mut app = DnxApp::new(settings, fonts_toml);
+    let mut app = DnxApp::new(settings, fonts_toml, outer.join("templates"));
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
     app.handle_folder_dialog_result(OPEN_FOLDER_DIALOG_KEY, &root);
     frame_n(&mut ctx, &mut target, &mut app, 6);

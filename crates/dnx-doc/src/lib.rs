@@ -8,7 +8,9 @@
 //! - [`load_fonts`] / [`validate`]：按配置加载字体、校验（一次报全）
 //! - [`number`]：自动编号
 //! - [`load_template`] / [`validate_template`] / [`to_spec`] / [`save_template`]：
-//!   导出模板（C-70 ~ C-74、[ADR-0018]）；模板校验**不属于**正文校验，也不产出 `Diagnostic`
+//!   导出模板（C-70 ~ C-74、[ADR-0018]）；模板校验**不属于**正文校验，也不产出 `Diagnostic`；
+//!   [`template_path`] / [`template_name_problem`] 把模板名拼成 `<目录>/<名字>.toml` 并拒绝
+//!   越出模板目录的名字，[`BUILTIN_TEMPLATE_NAME`] 是内置默认模板 `标准公文` 的名字
 //! - [`write_atomically`]：原子写（临时文件 + fsync + rename），模板保存与 docx 导出共用
 //!
 //! 调用方自己串：`parse → load_fonts → validate →（无 error 时）number`；导出时再
@@ -51,6 +53,9 @@ pub use meta_store::{
 };
 pub use number::number;
 pub use parse::parse;
-pub use template::{load_template, parse_template, save_template, to_spec, validate_template};
+pub use template::{
+    BUILTIN_TEMPLATE_NAME, load_template, parse_template, save_template, template_name_problem,
+    template_path, to_spec, validate_template,
+};
 pub use template_error::TemplateError;
 pub use validate::{load_fonts, validate};

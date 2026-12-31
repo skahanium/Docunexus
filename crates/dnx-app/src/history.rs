@@ -135,6 +135,12 @@ pub enum HistoryRequest {
         /// 是否同时删除工作区里的公文目录。
         delete_workspace: bool,
     },
+    /// 把某个历史版本另存为 docx（S4.7 §3.4）：先弹保存路径对话框，再按**当前**的
+    /// 项目属性、字体配置与选中的模板导出（C-74）。
+    ExportVersion {
+        /// 要另存的提交。
+        commit: ObjectId,
+    },
     /// 移除遗留的锁并重做刚才被锁打断的操作（已二次确认）。
     RemoveLockAndRetry,
     /// 重新读取历史列表。

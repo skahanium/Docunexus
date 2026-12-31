@@ -1,10 +1,14 @@
-//! 模板名 → 模板文件路径。
+//! 模板目录的默认位置。
 //!
-//! `load_template` 只吃**显式路径**（核心管线 §4.3），名字到路径的拼接与**路径安全
-//! 由调用方负责**（技术债务 D-08：管线层不查长度上限、Windows 保留名与非法字符）。
-//! 这里只做"名字不能越出模板目录"这一件事——不多发明规则。
+//! 模板名 → 模板文件路径的规则只有一份，在 `dnx-doc`（[`dnx_doc::template_path`] /
+//! [`dnx_doc::template_name_problem`]）：`load_template` 只吃**显式路径**（核心管线 §4.3），
+//! 名字到路径的拼接与**路径安全由调用方负责**（技术债务 D-08：管线层不查长度上限、
+//! Windows 保留名与非法字符），所以这条规则放在管线层的模板模块里，命令行与界面层共用。
+//! 这里只补"默认模板目录在哪"这一件命令行自己的事。
 
 use std::path::{Path, PathBuf};
+
+pub use dnx_doc::template_path;
 
 /// 默认模板目录：`%APPDATA%\Docunexus\templates\`（公文版式规范 §11.1）。
 pub fn default_template_dir() -> PathBuf {
@@ -12,43 +16,10 @@ pub fn default_template_dir() -> PathBuf {
     Path::new(&appdata).join("Docunexus").join("templates")
 }
 
-/// 模板名不能越出模板目录。
-///
-/// 拒绝：空串、路径分隔符、`..`、盘符冒号、控制字符、带 `.toml` 后缀（名字里不带
-/// 扩展名）。Windows 保留名（`CON`、`PRN`…）不查——那是界面层建文件时的事（D-08）。
-pub fn template_name_problem(name: &str) -> Option<&'static str> {
-    if name.is_empty() {
-        return Some("是空串");
-    }
-    if name.contains('/') || name.contains('\\') {
-        return Some("含路径分隔符");
-    }
-    if name.contains(':') {
-        return Some("含盘符冒号");
-    }
-    if name == "." || name == ".." {
-        return Some("是 `.` 或 `..`");
-    }
-    if name.chars().any(char::is_control) {
-        return Some("含控制字符");
-    }
-    if name.to_ascii_lowercase().ends_with(".toml") {
-        return Some("带 `.toml` 后缀（模板名不含扩展名）");
-    }
-    None
-}
-
-/// 模板名 → `<目录>/<名字>.toml`。
-pub fn template_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
-    match template_name_problem(name) {
-        Some(reason) => Err(format!("模板名「{name}」不能用：{reason}")),
-        None => Ok(dir.join(format!("{name}.toml"))),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dnx_doc::template_name_problem;
 
     #[test]
     fn a_plain_name_becomes_a_toml_path() {

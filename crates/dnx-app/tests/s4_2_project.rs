@@ -204,7 +204,7 @@ fn make_project(outer: &TempDir, name: &str) -> (PathBuf, PathBuf) {
 fn no_project_renders_empty_state_with_two_entry_buttons() {
     let dir = TempDir::new("empty-state");
     let fonts_toml = write_valid_fonts(&dir);
-    let mut app = DnxApp::new(dir.join("ui.toml"), fonts_toml);
+    let mut app = DnxApp::new(dir.join("ui.toml"), fonts_toml, dir.join("templates"));
     assert_eq!(app.stage, AppStage::Shell);
     assert!(app.workspace.is_none(), "无 last_project 时工作区为空");
 
@@ -243,7 +243,7 @@ fn opening_project_with_three_docs_shows_two_titles_and_broken_entry_with_reason
     let bad_attr = root.join("docs").join(&id3).join("属性.toml");
     std::fs::write(&bad_attr, "doc-id = \n").unwrap();
 
-    let mut app = DnxApp::new(settings.clone(), fonts_toml);
+    let mut app = DnxApp::new(settings.clone(), fonts_toml, outer.join("templates"));
     assert_eq!(app.stage, AppStage::Shell);
     assert!(app.workspace.is_none());
 
@@ -340,7 +340,7 @@ fn last_project_pointing_to_missing_dir_shows_empty_state_without_crash() {
     };
     save_settings(&settings_path, &settings).unwrap();
 
-    let mut app = DnxApp::new(settings_path.clone(), fonts_toml);
+    let mut app = DnxApp::new(settings_path.clone(), fonts_toml, dir.join("templates"));
     assert_eq!(app.stage, AppStage::Shell);
     assert!(app.workspace.is_none(), "失效 last_project 应回落空态");
     assert!(
@@ -376,7 +376,7 @@ fn new_doc_dialog_rejects_blank_and_creates_selected_document() {
     let (root, _) = make_project(&outer, "对话框项目");
     let settings = outer.join("app-ui.toml");
 
-    let mut app = DnxApp::new(settings, fonts_toml);
+    let mut app = DnxApp::new(settings, fonts_toml, outer.join("templates"));
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
     frame_n(&mut ctx, &mut target, &mut app, 4);
     app.handle_folder_dialog_result(OPEN_FOLDER_DIALOG_KEY, &root);
@@ -446,7 +446,7 @@ fn new_project_dialog_creates_project_under_chosen_parent() {
     std::fs::create_dir_all(&parent).unwrap();
     let settings = outer.join("app-ui.toml");
 
-    let mut app = DnxApp::new(settings.clone(), fonts_toml);
+    let mut app = DnxApp::new(settings.clone(), fonts_toml, outer.join("templates"));
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
     frame_n(&mut ctx, &mut target, &mut app, 4);
 

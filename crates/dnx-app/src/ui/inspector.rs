@@ -396,6 +396,11 @@ fn commit_row(
                 .text_color(tokens.text_muted);
         }
         ui.spacer();
+        if ui.button("另存为 docx").small().clicked() {
+            state.requests.push(HistoryRequest::ExportVersion {
+                commit: record.id,
+            });
+        }
         if ui.button("回滚到此版本").small().clicked() {
             if workspace_dirty {
                 state.pending_rollback = Some(record.id);
