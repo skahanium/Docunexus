@@ -76,6 +76,22 @@ pub struct DnxApp {
     pub editor: Option<EditorSession>,
     /// 当前项目的项目级属性草稿与自动保存（S4.5；`None` 表示未打开项目）。
     pub project_attrs: Option<ProjectAttrs>,
+    /// 设置页顶部的字体验证状态文字（每次打开常规设置子页或用“重新检查字体”时经 `load_fonts` 更新）。
+    pub font_validation_status: String,
+    /// 当前字体验证状态是否通过。
+    pub font_validation_ok: bool,
+    /// 主题切换写 `ui.toml` 失败时显示的提示（“主题选择未能保存…”）。
+    pub theme_save_warning: Option<String>,
+    /// 最近一次属性备份导出 / 恢复成功的提示。
+    pub backup_message: Option<String>,
+    /// 最近一次属性备份导出 / 恢复失败的原因（原样显示库层 `DocError`）。
+    pub backup_error: Option<String>,
+    /// 待确认恢复的备份文件路径（已选好文件，等待确认对话框）。
+    pub pending_restore_backup: Option<PathBuf>,
+    /// 下一帧弹出“从备份恢复”确认对话框。
+    pending_backup_restore_confirm: bool,
+    /// 上一帧是否停在“设置 → 常规”子页（进入时刷新字体状态与表单，不每帧读字体文件）。
+    last_settings_general_open: Option<bool>,
     /// 编辑器界面侧状态（查找条、到点唤醒排程；用到 cpui `Waker`，故在 UI 层）。
     pub editor_ui: editor::EditorUi,
     /// 当前项目的版本库句柄（S4.6；`None` 表示未打开项目或版本库读不出）。
@@ -157,6 +173,16 @@ impl DnxApp {
             settings.default_template.as_deref(),
             &template_dir,
         );
+        let font_check: Result<(), String> = match load_font_config(&fonts_toml_path) {
+            Ok(cfg) => load_fonts(&cfg)
+                .map(|_| ())
+                .map_err(|diags| diags.into_iter().next().map(|d| d.message).unwrap_or_else(|| "字体加载失败".to_owned())),
+            Err(err) => Err(err.to_string()),
+        };
+        let (font_validation_status, font_validation_ok) = match font_check {
+            Ok(()) => ("通过（当前字体配置与字体文件均可加载）".to_owned(), true),
+            Err(reason) => (reason, false),
+        };
         let mut app = Self {
             settings_path,
             fonts_toml_path,
@@ -174,6 +200,14 @@ impl DnxApp {
             fonts,
             editor: None,
             project_attrs: None,
+            font_validation_status,
+            font_validation_ok,
+            theme_save_warning: None,
+            backup_message: None,
+            backup_error: None,
+            pending_restore_backup: None,
+            pending_backup_restore_confirm: false,
+            last_settings_general_open: None,
             editor_ui: editor::EditorUi::default(),
             repo: None,
             repo_error: None,
@@ -1302,12 +1336,159 @@ impl DnxApp {
         self.settings.theme
     }
 
+    /// 重新检查当前 `fonts.toml` 与字体文件是否仍可加载（S4.9 §3.1 顶部状态）。
+    pub fn recheck_fonts_status(&mut self) {
+        let result: Result<(), String> = match load_font_config(&self.fonts_toml_path) {
+            Ok(cfg) => load_fonts(&cfg)
+                .map(|_| ())
+                .map_err(|diags| {
+                    diags
+                        .into_iter()
+                        .map(|d| d.message)
+                        .collect::<Vec<_>>()
+                        .join("；")
+                }),
+            Err(err) => Err(err.to_string()),
+        };
+        match result {
+            Ok(()) => {
+                self.font_validation_status = "通过（当前字体配置与字体文件均可加载）".to_owned();
+                self.font_validation_ok = true;
+            }
+            Err(reason) => {
+                self.font_validation_status = reason;
+                self.font_validation_ok = false;
+            }
+        }
+    }
+
+    /// 设置抽屉字体表单保存成功后（S4.9 §3.1）：从磁盘重读 `FontSet`、刷新有效字体重叠缓存，
+    /// 并强制编辑器草稿重算（缺字检查依赖字体集），已打开的公文无需重开。
+    pub fn reload_fonts_after_settings_save(&mut self) {
+        let loaded = load_font_config(&self.fonts_toml_path)
+            .ok()
+            .and_then(|cfg| load_fonts(&cfg).ok());
+        match loaded {
+            Some(set) => {
+                self.fonts = Some(set);
+                self.apply_template_selection();
+                if let Some(session) = self.editor.as_mut() {
+                    session.draft.invalidate();
+                }
+                self.recheck_fonts_status();
+                self.sidebar_state.status_bar =
+                    "字体配置已保存并生效（已打开的公文实时重算校验）".to_owned();
+            }
+            None => {
+                self.recheck_fonts_status();
+                self.sidebar_state.status_bar =
+                    "字体配置已写盘，但重新加载字体集失败，请检查配置。".to_owned();
+            }
+        }
+    }
+
+    /// 处理设置页发起的导出备份文件对话框回调：`export_meta_backup`（C-65）。
+    pub fn handle_backup_export_save_result(&mut self, target: &Path) {
+        let Some(root) = self.workspace.as_ref().map(|ws| ws.root.clone()) else {
+            self.backup_error = Some("尚未打开项目，无法导出属性备份".to_owned());
+            return;
+        };
+        match attrs::export_project_meta_backup(&root, target) {
+            Ok(summary) => {
+                self.backup_error = None;
+                self.backup_message = Some(format!(
+                    "已导出 {} 份公文的属性到 {}（正文与版本历史不在备份内）。",
+                    summary.documents,
+                    target.display()
+                ));
+            }
+            Err(err) => {
+                self.backup_message = None;
+                self.backup_error = Some(err.to_string());
+            }
+        }
+    }
+
+    /// 处理设置页发起的“选择备份文件”回调：先弹确认对话框，确认后才真正恢复。
+    pub fn handle_backup_open_result(&mut self, selected: &Path) {
+        self.pending_restore_backup = Some(selected.to_path_buf());
+        self.pending_backup_restore_confirm = true;
+    }
+
+    /// 确认后执行属性备份恢复（S4.9 §3.2）：库层整体校验，失败一个字节都不写并原样显示原因；
+    /// 成功后重读项目与文档属性草稿、取消防抖、强制重算、刷新文档列表与历史工作区脏标记。
+    pub fn confirm_restore_backup(&mut self) {
+        let Some(backup) = self.pending_restore_backup.take() else {
+            return;
+        };
+        let Some(root) = self.workspace.as_ref().map(|ws| ws.root.clone()) else {
+            self.backup_error = Some("尚未打开项目，无法恢复属性备份".to_owned());
+            return;
+        };
+        // 恢复只覆盖属性文件，不先 flush 未保存的属性草稿（规格：丢弃未保存的属性草稿）；
+        // 正文缓冲与正文防抖不动（正文不属于恢复范围）。
+        match attrs::restore_project_meta_and_reload(
+            &root,
+            &backup,
+            &mut self.project_attrs,
+            self.editor.as_mut(),
+        ) {
+            Ok(restored) => {
+                self.backup_error = None;
+                let name = self
+                    .project_attrs
+                    .as_ref()
+                    .map(ProjectAttrs::display_name)
+                    .unwrap_or_else(|| {
+                        root.file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    });
+                if let Some(ws) = self.workspace.as_mut() {
+                    ws.name = name;
+                    ws.refresh();
+                    if self.sidebar_state.selected_doc.is_none() {
+                        self.sidebar_state.selected_doc = ws
+                            .documents
+                            .first()
+                            .and_then(|e| e.doc_id().map(str::to_owned));
+                    }
+                }
+                self.sync_editor_with_selection();
+                if let Some(session) = self.editor.as_mut() {
+                    session.meta_autosave.cancel();
+                    session.draft.set_spec(self.editor_spec.clone());
+                    session.draft.invalidate();
+                }
+                self.sync_shell_project_name();
+                self.history_dirty = true;
+                self.refresh_templates_library();
+                self.backup_message = Some(format!(
+                    "已从备份恢复 {} 份公文的属性；项目默认与当前公文属性已重新读取。",
+                    restored.summary.restored_documents
+                ));
+                self.sidebar_state.status_bar = self.backup_message.clone().unwrap_or_default();
+            }
+            Err(err) => {
+                self.backup_message = None;
+                self.backup_error = Some(err.to_string());
+            }
+        }
+    }
+
     fn persist_theme(&mut self, next: ThemePreference) {
         self.settings.theme = next;
+        // 写盘前合并磁盘上最新的 default_template / last_project，避免用内存快照覆盖刚写入的其它键。
+        if let Ok(disk) = load_settings(&self.settings_path) {
+            self.settings.default_template = disk.default_template;
+            self.settings.last_project = disk.last_project;
+        }
         if let Err(err) = save_settings(&self.settings_path, &self.settings) {
-            // 主题已在本次会话生效；偏好写盘失败只在状态栏提示（界面规范 §7：保存失败在状态栏提示），
-            // 不误报成“应用配置损坏”。
-            self.sidebar_state.status_bar = format!("主题偏好保存失败：{err}");
+            // 主题已在本次会话生效（S4.9 §3.3）；写盘失败显示“主题选择未能保存”提示。
+            self.theme_save_warning = Some(format!("主题选择未能保存：{err}"));
+            self.sidebar_state.status_bar = format!("主题选择未能保存：{err}");
+        } else {
+            self.theme_save_warning = None;
         }
     }
 
@@ -1397,6 +1578,21 @@ impl App for DnxApp {
                 }
             }
             AppStage::Shell => {
+                if self.shell.drawer_open
+                    && self.shell.drawer_tab == shell::DrawerTab::Settings
+                    && self.shell.settings_subtab == shell::SettingsSubtab::General
+                    && self.last_settings_general_open != Some(true)
+                {
+                    self.recheck_fonts_status();
+                    self.templates_ui.refreshed_once = true;
+                    self.refresh_templates_library();
+                    self.font_form = FontSetupForm::from_config_file(&self.fonts_toml_path);
+                }
+                self.last_settings_general_open = Some(
+                    self.shell.drawer_open
+                        && self.shell.drawer_tab == shell::DrawerTab::Settings
+                        && self.shell.settings_subtab == shell::SettingsSubtab::General,
+                );
                 self.tick_autosave();
                 if self.history_dirty {
                     self.refresh_history();
@@ -1404,6 +1600,13 @@ impl App for DnxApp {
                 let (commit_enabled, commit_blocked_reason) = self.commit_button_state();
                 let workspace_dirty = self.workspace_dirty();
                 let export_enabled = self.editor.is_some();
+                let has_project = self.workspace.is_some();
+                let custom_template_count = self
+                    .templates_ui
+                    .items
+                    .iter()
+                    .filter(|i| !i.choice.is_builtin())
+                    .count();
                 let outcome = shell::show_shell(
                     ui,
                     shell::ShellArgs {
@@ -1422,16 +1625,92 @@ impl App for DnxApp {
                         commit_blocked_reason: commit_blocked_reason.clone(),
                         workspace_dirty,
                         export_enabled,
+                        font_form: &mut self.font_form,
+                        fonts_toml: &self.fonts_toml_path,
+                        font_status: &self.font_validation_status,
+                        font_status_ok: self.font_validation_ok,
+                        theme_save_warning: self.theme_save_warning.as_deref(),
+                        backup_message: self.backup_message.as_deref(),
+                        backup_error: self.backup_error.as_deref(),
+                        has_project,
+                        custom_template_count,
                     },
                     &tokens,
                 );
                 if let Some(next) = outcome.theme_changed {
                     self.persist_theme(next);
                 }
+                if outcome.font_saved {
+                    self.reload_fonts_after_settings_save();
+                }
+                if outcome.recheck_fonts_clicked {
+                    self.recheck_fonts_status();
+                }
+                if outcome.backup_export_clicked {
+                    self.backup_message = None;
+                    self.backup_error = None;
+                    ui.show_file_dialog(
+                        inspector::BACKUP_EXPORT_SAVE_KEY,
+                        FileDialog::save_file()
+                            .title("导出项目属性备份")
+                            .file_name("属性备份.toml")
+                            .filter("TOML 属性备份", &["toml"]),
+                    );
+                }
+                if outcome.backup_restore_clicked {
+                    self.backup_message = None;
+                    self.backup_error = None;
+                    ui.show_file_dialog(
+                        inspector::BACKUP_OPEN_FILE_KEY,
+                        FileDialog::open_file()
+                            .title("选择要恢复的属性备份")
+                            .filter("TOML 属性备份", &["toml"]),
+                    );
+                }
+                if let Some(paths) = ui.file_dialog_result(inspector::BACKUP_EXPORT_SAVE_KEY)
+                    && let Some(target) = paths.first()
+                {
+                    self.handle_backup_export_save_result(target);
+                }
+                if let Some(paths) = ui.file_dialog_result(inspector::BACKUP_OPEN_FILE_KEY)
+                    && let Some(selected) = paths.first()
+                {
+                    self.handle_backup_open_result(selected);
+                }
                 for request in std::mem::take(&mut self.templates_ui.requests) {
                     self.handle_template_request(request);
                 }
                 inspector::show_template_dialogs(ui, &mut self.templates_ui, &tokens);
+
+                if self.pending_backup_restore_confirm {
+                    self.pending_backup_restore_confirm = false;
+                    ui.open_dialog(inspector::BACKUP_RESTORE_CONFIRM_KEY);
+                }
+                if let Some(pending) = self.pending_restore_backup.clone()
+                    && ui.is_dialog_open(inspector::BACKUP_RESTORE_CONFIRM_KEY)
+                {
+                    let confirmed = ui
+                        .alert_dialog(
+                            inspector::BACKUP_RESTORE_CONFIRM_KEY,
+                            "从备份恢复项目属性？",
+                        )
+                        .description(
+                            "将覆盖项目属性与全部公文的属性；正文、资源与版本历史不受影响。未保存的属性草稿会被丢弃。",
+                        )
+                        .confirm("确认恢复")
+                        .cancel("取消")
+                        .danger()
+                        .confirmed();
+                    if confirmed {
+                        self.confirm_restore_backup();
+                    }
+                    if !ui.is_dialog_open(inspector::BACKUP_RESTORE_CONFIRM_KEY) {
+                        self.pending_restore_backup = None;
+                    }
+                    let _ = pending;
+                } else if self.pending_restore_backup.is_some() {
+                    self.pending_restore_backup = None;
+                }
                 if outcome.commit_clicked {
                     ui.open_dialog(inspector::COMMIT_DIALOG_KEY);
                 }

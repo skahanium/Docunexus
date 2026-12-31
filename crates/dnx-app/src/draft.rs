@@ -367,6 +367,20 @@ impl EditorSession {
         self.draft.invalidate();
     }
 
+    /// 从磁盘重新读取文档级属性草稿与生效属性（丢弃内存里的旧草稿并取消未到期防抖）。
+    ///
+    /// 属性备份恢复、回滚后从磁盘重建草稿时调用：正文缓冲不动。读不出时返回原因，
+    /// 调用方决定如何呈现；成功时 `doc_meta`、`meta` 与 `draft` 缓存同步刷新。
+    pub fn reload_meta_from_disk(&mut self) -> Result<(), String> {
+        let (meta, doc_meta) = crate::project::load_effective_meta(&self.project_toml, &self.doc_meta_path())
+            .map_err(|err| err.to_string())?;
+        self.doc_meta = doc_meta;
+        self.meta = meta;
+        self.meta_autosave.cancel();
+        self.draft.invalidate();
+        Ok(())
+    }
+
     /// 取消正文与文档级属性上未到期的防抖（不写盘）。
     ///
     /// 回滚 / 彻底清除历史改写了磁盘之后调用：迟到的保存会把旧缓冲区或旧属性草稿写回去，

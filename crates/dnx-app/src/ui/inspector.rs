@@ -178,18 +178,63 @@ pub fn show_meta_page(
         });
 }
 
+/// 备份恢复确认对话框的 key（S4.9 §3.2）。
+pub const BACKUP_RESTORE_CONFIRM_KEY: &str = "settings-backup-restore-confirm";
+/// 导出属性备份保存文件对话框 key。
+pub const BACKUP_EXPORT_SAVE_KEY: &str = "settings-backup-export-save";
+/// 选择备份文件对话框 key。
+pub const BACKUP_OPEN_FILE_KEY: &str = "settings-backup-open-file";
+
 /// 设置页一帧的交互结果。
 #[derive(Debug, Default)]
 pub struct SettingsOutcome {
     /// 切换主题请求。
     pub theme_changed: Option<ThemePreference>,
+    /// 字体表单保存并写盘成功（顶层需重新加载字体集并强制编辑器重算）。
+    pub font_saved: bool,
+    /// 点“重新检查”当前 `fonts.toml` 与字体文件状态。
+    pub recheck_fonts_requested: bool,
+    /// 点“导出备份”。
+    pub export_backup_clicked: bool,
+    /// 点“从备份恢复”。
+    pub restore_backup_clicked: bool,
+    /// 点模板分区的“管理模板库…”（切换到专门模板库子页）。
+    pub open_templates_subpage_clicked: bool,
 }
 
-/// 渲染设置页（抽屉“设置”标签）：外观主题 + 项目分区（项目级默认四项）。
+/// 设置页渲染参数（字体表单由顶层传入同一个 `FontSetupForm` 实例复用）。
+pub struct SettingsPageArgs<'a> {
+    /// 当前主题偏好。
+    pub theme_pref: ThemePreference,
+    /// 项目级默认四项草稿。
+    pub project_attrs: Option<&'a mut ProjectAttrs>,
+    /// 共享的 S4.1 字体配置表单。
+    pub font_form: &'a mut super::font_gate::FontSetupForm,
+    /// `fonts.toml` 路径。
+    pub fonts_toml: &'a std::path::Path,
+    /// 设置页顶部显示的字体当前验证状态文字。
+    pub font_status: &'a str,
+    /// 该验证状态是否通过。
+    pub font_status_ok: bool,
+    /// 主题写 `ui.toml` 失败时的提示（“主题选择未能保存…”）。
+    pub theme_save_warning: Option<&'a str>,
+    /// 最近一次备份导出 / 恢复成功提示。
+    pub backup_message: Option<&'a str>,
+    /// 最近一次备份导出 / 恢复失败原因。
+    pub backup_error: Option<&'a str>,
+    /// 是否已打开项目（属性备份操作可用前提）。
+    pub has_project: bool,
+    /// 当前自定义模板数量（模板分区摘要）。
+    pub custom_template_count: usize,
+}
+
+/// 渲染设置抽屉常规子页：主题、项目、备份、模板、字体五个分区（S4.5 §3.3、S4.8 §6.3.1、S4.9 §3）。
+///
+/// 顺序保证既有 S4.1 / S4.5 测试在首屏可见且可点：顶部是字体当前验证状态（S4.9 §3.1），
+/// 紧接“主题（外观主题）”与“项目”，再依次是“备份”“模板”“字体”。
 pub fn show_settings_page(
     ui: &mut Ui<'_>,
-    theme_pref: ThemePreference,
-    project_attrs: Option<&mut ProjectAttrs>,
+    mut args: SettingsPageArgs<'_>,
     tokens: &Tokens,
 ) -> SettingsOutcome {
     let mut outcome = SettingsOutcome::default();
@@ -197,27 +242,50 @@ pub fn show_settings_page(
         .w_fill()
         .gap(SPACE_3)
         .children(|ui| {
-            ui.text("外观主题")
-                .text_size(TEXT_SECTION)
-                .text_color(tokens.text);
-            let mut current = theme_pref;
-            if ui
-                .select(
-                    &mut current,
-                    &[
-                        (ThemePreference::Light, "浅色"),
-                        (ThemePreference::Dark, "深色"),
-                    ],
-                )
-                .changed()
+            // 顶部当前字体验证状态（字体文件运行期被删或替换后，重新检查会用 load_fonts 报出来）。
+            ui.text(format!("字体验证状态：{}", args.font_status))
+                .text_size(TEXT_CAPTION)
+                .text_color(if args.font_status_ok {
+                    tokens.text_muted
+                } else {
+                    tokens.error
+                });
+            if ui.button("重新检查字体").clicked()
             {
-                outcome.theme_changed = Some(current);
+                outcome.recheck_fonts_requested = true;
             }
 
+            // 1. 主题（S4.1 的“外观主题”下拉保留，兼容既有交互与测试）。
+            ui.text("主题")
+                .text_size(TEXT_SECTION)
+                .text_color(tokens.text);
+            let mut current = args.theme_pref;
+            ui.field("外观主题").children(|ui| {
+                if ui
+                    .select(
+                        &mut current,
+                        &[
+                            (ThemePreference::Light, "浅色"),
+                            (ThemePreference::Dark, "深色"),
+                        ],
+                    )
+                    .aria_label("外观主题")
+                    .changed()
+                {
+                    outcome.theme_changed = Some(current);
+                }
+            });
+            if let Some(warning) = args.theme_save_warning {
+                ui.text(warning)
+                    .text_size(TEXT_CAPTION)
+                    .text_color(tokens.error);
+            }
+
+            // 2. 项目（S4.5 原有分区）。
             ui.text("项目")
                 .text_size(TEXT_SECTION)
                 .text_color(tokens.text);
-            match project_attrs {
+            match args.project_attrs.as_deref_mut() {
                 None => {
                     ui.text("尚未打开项目")
                         .text_size(TEXT_CAPTION)
@@ -248,6 +316,7 @@ pub fn show_settings_page(
                         ui.field(label).children(|ui| {
                             if ui
                                 .text_input(value)
+                                .aria_label(label)
                                 .w_fill()
                                 .h(CONTROL_HEIGHT)
                                 .changed()
@@ -261,6 +330,71 @@ pub fn show_settings_page(
                     }
                 }
             }
+
+            // 3. 备份（C-65 属性备份导出与恢复）。
+            ui.text("备份")
+                .text_size(TEXT_SECTION)
+                .text_color(tokens.text);
+            ui.text("导出与恢复项目属性及各公文属性，正文与历史不受影响（C-65）。")
+                .text_size(TEXT_CAPTION)
+                .text_color(tokens.text_muted);
+            ui.row().w_fill().gap(SPACE_2).children(|ui| {
+                if ui
+                    .button("导出备份")
+                    .disabled(!args.has_project)
+                    .clicked()
+                {
+                    outcome.export_backup_clicked = true;
+                }
+                if ui
+                    .button("从备份恢复")
+                    .disabled(!args.has_project)
+                    .clicked()
+                {
+                    outcome.restore_backup_clicked = true;
+                }
+            });
+            if let Some(err) = args.backup_error {
+                ui.text(err)
+                    .text_size(TEXT_CAPTION)
+                    .text_color(tokens.error);
+            } else if let Some(msg) = args.backup_message {
+                ui.text(msg)
+                    .text_size(TEXT_CAPTION)
+                    .text_color(tokens.success);
+            }
+
+            // 4. 模板（S4.8 的专门子页入口）。
+            ui.text("模板")
+                .text_size(TEXT_SECTION)
+                .text_color(tokens.text);
+            ui.text(format!(
+                "全局导出模板库（当前 {} 个自定义模板）；模板库在专门子页中管理。",
+                args.custom_template_count
+            ))
+            .text_size(TEXT_CAPTION)
+            .text_color(tokens.text_muted);
+            if ui.button("管理模板库…").clicked() {
+                outcome.open_templates_subpage_clicked = true;
+            }
+
+            // 5. 字体（原样复用 S4.1 表单实例，按钮文字“保存”）。
+            ui.text("字体")
+                .text_size(TEXT_SECTION)
+                .text_color(tokens.text);
+            ui.text("与首次启动共用同一验证流程：全部通过才写 fonts.toml（C-62 / C-64）。")
+                .text_size(TEXT_CAPTION)
+                .text_color(tokens.text_muted);
+            let mut font_saved = false;
+            args.font_form.show_compact_form(
+                ui,
+                args.fonts_toml,
+                tokens,
+                "settings-font",
+                "保存",
+                &mut font_saved,
+            );
+            outcome.font_saved = font_saved;
         });
     outcome
 }

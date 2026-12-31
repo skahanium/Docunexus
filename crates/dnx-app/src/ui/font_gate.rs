@@ -342,7 +342,7 @@ impl FontSetupForm {
         saved
     }
 
-    /// 可复用的表单主体（S4.9 设置抽屉直接调用此函数，按钮文字可传“保存”）。
+    /// 可复用的表单主体（S4.1 门禁页原样调用，按钮文字传“保存并继续”）。
     pub fn show_form(
         &mut self,
         ui: &mut Ui<'_>,
@@ -352,10 +352,85 @@ impl FontSetupForm {
         button_label: &str,
         saved_out: &mut bool,
     ) {
+        self.show_form_inner(ui, fonts_toml, tokens, (key_prefix, button_label, saved_out), false);
+    }
+
+    /// 设置抽屉窄栏用的紧凑版式（S4.9 §3.1）：与门禁页**同一个 `FontSetupForm` 实例**、
+    /// 同一套 `verify_and_save` / `load_fonts` 验证与消息，只把标签列改为上下排布以适配 360px 抽屉。
+    pub fn show_compact_form(
+        &mut self,
+        ui: &mut Ui<'_>,
+        fonts_toml: &Path,
+        tokens: &Tokens,
+        key_prefix: &str,
+        button_label: &str,
+        saved_out: &mut bool,
+    ) {
+        self.show_form_inner(ui, fonts_toml, tokens, (key_prefix, button_label, saved_out), true);
+    }
+
+    fn show_form_inner(
+        &mut self,
+        ui: &mut Ui<'_>,
+        fonts_toml: &Path,
+        tokens: &Tokens,
+        action: (&str, &str, &mut bool),
+        compact: bool,
+    ) {
+        let (key_prefix, button_label, saved_out) = action;
         self.refresh_face_lists(false);
 
         for slot in Slot::ALL {
             let i = slot_index(slot);
+            if compact {
+                // 固定两行：第一行是角色名与用途，第二行是路径输入框（有 face 下拉时并排右侧）。
+                ui.column().w_fill().gap(SPACE_1).children(|ui| {
+                    ui.row().w_fill().items_center().gap(SPACE_2).children(|ui| {
+                        ui.text(slot.label()).text_size(TEXT_BODY).text_color(tokens.text);
+                        ui.text(slot.usage()).text_size(TEXT_CAPTION).text_color(tokens.text_muted);
+                    });
+                    ui.row().w_fill().gap(SPACE_2).children(|ui| {
+                        let aria = if slot == Slot::ExtB {
+                            "扩展 B 字体路径".to_owned()
+                        } else {
+                            format!("{}字体路径", slot.label())
+                        };
+                        ui.text_input(&mut self.paths[i])
+                            .aria_label(aria)
+                            .placeholder(slot.usage())
+                            .w_fill()
+                            .h(CONTROL_HEIGHT);
+                        if ui.button("浏览…").w(76.0).clicked() {
+                            ui.show_file_dialog(
+                                format!("{key_prefix}-browse-{}", slot.key()),
+                                FileDialog::open_file()
+                                    .title(format!("选择{}字体文件", slot.label()))
+                                    .filter("字体文件", &["ttf", "ttc", "otf", "otc"]),
+                            );
+                        }
+                    });
+                    // 集合文件（多于一个 face）才显示 face 索引下拉，与输入框错行但限宽避免拥挤。
+                    if self.face_lists[i].len() > 1 {
+                        let options: Vec<(u32, String)> = self.face_lists[i]
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, name)| {
+                                (u32::try_from(idx).unwrap_or(0), format!("{idx}：{name}"))
+                            })
+                            .collect();
+                        ui.select(&mut self.selected_face[i], &options).w(220.0);
+                    }
+                });
+
+                let dialog_key = format!("{key_prefix}-browse-{}", slot.key());
+                if let Some(paths) = ui.file_dialog_result(dialog_key.as_str())
+                    && let Some(first) = paths.first()
+                {
+                    self.paths[i] = first.to_string_lossy().into_owned();
+                }
+                continue;
+            }
+
             ui.row()
                 .w_fill()
                 .p(SPACE_2)

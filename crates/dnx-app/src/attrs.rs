@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use dnx_doc::ProjectMeta;
+use dnx_doc::{BackupSummary, ProjectMeta, RestoreSummary, export_meta_backup, load_project_meta, restore_meta_backup};
 
 use crate::autosave::{self, Debouncer, SaveError, SaveState};
 use crate::draft::EditorSession;
@@ -147,6 +147,70 @@ impl ProjectAttrs {
     }
 }
 
+// ------------// ---------------------------------------------------------------------------
+// 属性备份导出与恢复（S4.9 §3.2、C-65；编排层，不依赖 cpui）
+// ---------------------------------------------------------------------------
+
+/// 导出项目属性备份：经 `dnx_doc::export_meta_backup` 先整体校验再原子写目标文件。
+/// 任一 `属性.toml` 不合法时库层不写目标，原样返回 `DocError`。
+pub fn export_project_meta_backup(
+    project_root: &Path,
+    target: &Path,
+) -> Result<BackupSummary, dnx_doc::DocError> {
+    export_meta_backup(project_root, target)
+}
+
+/// 恢复属性备份后的内存刷新结果。
+#[derive(Debug)]
+pub struct RestoredAttrs {
+    /// 备份恢复摘要（含恢复的公文数）。
+    pub summary: RestoreSummary,
+    /// 当前公文属性草稿是否已按新文件重读成功。
+    pub doc_meta_reloaded: bool,
+    /// 当前公文重读失败时的原因（恢复文件本身已落盘，不因此回滚文件）。
+    pub doc_meta_error: Option<String>,
+}
+
+/// 从 `backup` 恢复项目属性并刷新内存草稿（S4.9 §3.2）：
+///
+/// - 库层先整体校验再落盘；校验失败原样返回 `DocError`，内存草稿与文件都不动；
+/// - 成功后：项目级草稿从磁盘重读（`ProjectAttrs::new` 自带干净防抖）；
+///   当前公文立即 `meta_autosave.cancel()` 并经 `reload_meta_from_disk` 从磁盘重读
+///   `doc_meta` 与合并后的 `meta`、作废草稿缓存强制重算（读盘失败也只取消防抖并标错，不写旧草稿）。
+/// - 正文缓冲、`资源/` 与 `.dnx/` 不被触碰；备份里有而工作区没有的公文目录由库层建出。
+pub fn restore_project_meta_and_reload(
+    project_root: &Path,
+    backup: &Path,
+    project_attrs: &mut Option<ProjectAttrs>,
+    session: Option<&mut EditorSession>,
+) -> Result<RestoredAttrs, dnx_doc::DocError> {
+    let summary = restore_meta_backup(project_root, backup)?;
+
+    match load_project_meta(&project_root.join("project.toml")) {
+        Ok(meta) => *project_attrs = Some(ProjectAttrs::new(project_root, meta)),
+        Err(err) => *project_attrs = Some(ProjectAttrs::unreadable(project_root, err.to_string())),
+    }
+
+    let mut doc_meta_reloaded = false;
+    let mut doc_meta_error = None;
+    if let Some(session) = session {
+        session.meta_autosave.cancel();
+        match session.reload_meta_from_disk() {
+            Ok(()) => doc_meta_reloaded = true,
+            Err(err) => {
+                session.reload_effective_meta();
+                doc_meta_error = Some(err);
+            }
+        }
+    }
+
+    Ok(RestoredAttrs {
+        summary,
+        doc_meta_reloaded,
+        doc_meta_error,
+    })
+}
+
 /// 一次统一 `flush()` 的结果：哪些目标真正写了盘（`Clean` 的目标不写）。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct FlushOutcome {
@@ -255,5 +319,251 @@ mod tests {
         assert_eq!(fs::read(&project_toml).unwrap(), before);
 
         fs::remove_dir_all(&root).ok();
+    }
+
+    fn backup_scratch(tag: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "dnx-backup-test-{}-{}-{tag}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_backup_project(root: &Path) {
+        std::fs::create_dir_all(root.join("docs/doc-one")).unwrap();
+        std::fs::create_dir_all(root.join("docs/doc-two")).unwrap();
+        dnx_doc::save_project_meta(
+            &root.join("project.toml"),
+            &ProjectMeta {
+                name: Some("备份项目".to_owned()),
+                title: None, // 显式缺键
+                signature: Some(String::new()), // 显式空串（不回落）
+                date: Some("2026年12月31日".to_owned()),
+            },
+        )
+        .unwrap();
+        dnx_doc::save_doc_meta(
+            &root.join("docs/doc-one/属性.toml"),
+            &dnx_doc::DocMeta {
+                doc_id: "doc-one".to_owned(),
+                title: Some(String::new()), // 显式空串
+                signature: None, // 缺键回落项目默认
+                date: None,
+            },
+        )
+        .unwrap();
+        dnx_doc::save_doc_meta(
+            &root.join("docs/doc-two/属性.toml"),
+            &dnx_doc::DocMeta {
+                doc_id: "doc-two".to_owned(),
+                title: Some("第二份标题".to_owned()),
+                signature: Some("第二署名".to_owned()),
+                date: Some("2026年12月1日".to_owned()),
+            },
+        )
+        .unwrap();
+        std::fs::write(root.join("docs/doc-one/正文.md"), "一".repeat(20)).unwrap();
+        std::fs::write(root.join("docs/doc-two/正文.md"), "二、正文保持不动".repeat(5)).unwrap();
+    }
+
+    #[test]
+    fn export_then_restore_to_empty_dir_matches_files_byte_for_byte_and_keeps_none_vs_empty() {
+        let dir = backup_scratch("roundtrip");
+        let src = dir.join("src");
+        make_backup_project(&src);
+        let backup = dir.join("backup.toml");
+        let summary = export_project_meta_backup(&src, &backup).expect("导出成功");
+        assert_eq!(summary.documents, 2);
+
+        // 恢复到空目录（目录尚无 project.toml / docs）。
+        let dst = dir.join("dst-empty");
+        std::fs::create_dir_all(&dst).unwrap();
+        let restored = restore_meta_backup(&dst, &backup).expect("恢复到空目录成功");
+        assert_eq!(restored.restored_documents, 2);
+
+        assert_eq!(
+            std::fs::read(dst.join("project.toml")).unwrap(),
+            std::fs::read(src.join("project.toml")).unwrap(),
+            "project.toml 逐字节一致"
+        );
+        for doc in ["doc-one", "doc-two"] {
+            assert_eq!(
+                std::fs::read(dst.join(format!("docs/{doc}/属性.toml"))).unwrap(),
+                std::fs::read(src.join(format!("docs/{doc}/属性.toml"))).unwrap(),
+                "{doc} 属性.toml 逐字节一致"
+            );
+        }
+        let pm = load_project_meta(&dst.join("project.toml")).unwrap();
+        assert_eq!(pm.title, None, "缺键保持 None");
+        assert_eq!(pm.signature.as_deref(), Some(""), "显式空串保持 Some(\"\")");
+        let d1 = dnx_doc::load_doc_meta(&dst.join("docs/doc-one/属性.toml")).unwrap();
+        assert_eq!(d1.title.as_deref(), Some(""));
+        assert_eq!(d1.signature, None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn export_with_invalid_doc_meta_fails_and_leaves_no_target_file() {
+        let dir = backup_scratch("export-bad");
+        let src = dir.join("src");
+        make_backup_project(&src);
+        std::fs::write(
+            src.join("docs/doc-two/属性.toml"),
+            "doc-id = 'doc-other'\ntitle = '不一致'\n",
+        )
+        .unwrap();
+        let target = dir.join("out/backup-should-not-exist.toml");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let err = export_project_meta_backup(&src, &target).expect_err("doc-id 不一致应导出失败");
+        assert!(err.to_string().contains("doc"), "{err}");
+        assert!(!target.exists(), "导出失败时目标文件必须不存在");
+
+        std::fs::write(src.join("docs/doc-two/属性.toml"), "title = [broken").unwrap();
+        let err2 = export_project_meta_backup(&src, &target).expect_err("坏 TOML 也应失败");
+        assert!(!err2.to_string().is_empty());
+        assert!(!target.exists(), "第二次导出失败也不生成目标文件");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn restore_bad_backup_version_or_doc_id_mismatch_leaves_workspace_bytes_untouched() {
+        let dir = backup_scratch("restore-bad");
+        let root = dir.join("ws");
+        make_backup_project(&root);
+        let snapshot = |root: &Path| -> Vec<(String, Vec<u8>)> {
+            let mut out = Vec::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(d) = stack.pop() {
+                for e in std::fs::read_dir(&d).unwrap().flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else {
+                        out.push((
+                            p.strip_prefix(root)
+                                .unwrap()
+                                .to_string_lossy()
+                                .into_owned(),
+                            std::fs::read(&p).unwrap(),
+                        ));
+                    }
+                }
+            }
+            out.sort();
+            out
+        };
+        let before = snapshot(&root);
+
+        let bad_version = dir.join("bad-version.toml");
+        std::fs::write(
+            &bad_version,
+            "format_version = 99\n[project]\nname = '坏版本'\n[docs]\n",
+        )
+        .unwrap();
+        let mut project_attrs = Some(ProjectAttrs::new(
+            &root,
+            load_project_meta(&root.join("project.toml")).unwrap(),
+        ));
+        assert!(
+            restore_project_meta_and_reload(&root, &bad_version, &mut project_attrs, None).is_err()
+        );
+        assert_eq!(snapshot(&root), before, "格式版本不对时工作区文件逐字节不变");
+
+        let bad_doc_id = dir.join("bad-docid.toml");
+        std::fs::write(
+            &bad_doc_id,
+            "format_version = 1\n[project]\nname = '名字'\n[docs.doc-one]\ndoc-id = 'doc-two'\ntitle = '错配'\n",
+        )
+        .unwrap();
+        assert!(
+            restore_project_meta_and_reload(&root, &bad_doc_id, &mut project_attrs, None).is_err()
+        );
+        assert_eq!(snapshot(&root), before, "doc-id 与表名不一致时工作区文件逐字节不变");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn restore_reloads_doc_and_project_drafts_and_cancels_pending_attribute_autosave() {
+        use crate::project;
+        use std::time::{Duration, Instant};
+
+        let dir = backup_scratch("restore-draft");
+        let root = dir.join("ws");
+        make_backup_project(&root);
+        let backup_dir = dir.join("src-good");
+        make_backup_project(&backup_dir);
+        dnx_doc::save_project_meta(
+            &backup_dir.join("project.toml"),
+            &ProjectMeta {
+                name: Some("备份里的新项目名".to_owned()),
+                title: Some("备份里的默认标题".to_owned()),
+                signature: Some("备份署名".to_owned()),
+                date: None,
+            },
+        )
+        .unwrap();
+        dnx_doc::save_doc_meta(
+            &backup_dir.join("docs/doc-one/属性.toml"),
+            &dnx_doc::DocMeta {
+                doc_id: "doc-one".to_owned(),
+                title: Some("备份恢复后的标题".to_owned()),
+                signature: Some(String::new()),
+                date: Some("2026年11月11日".to_owned()),
+            },
+        )
+        .unwrap();
+        let backup = dir.join("good-backup.toml");
+        export_project_meta_backup(&backup_dir, &backup).unwrap();
+
+        let doc_loaded = project::load(&root, "doc-one").unwrap();
+        let mut session = EditorSession::new(doc_loaded);
+        let mut project_attrs = Some(ProjectAttrs::new(
+            &root,
+            load_project_meta(&root.join("project.toml")).unwrap(),
+        ));
+        let now = Instant::now();
+        {
+            let pa = project_attrs.as_mut().unwrap();
+            pa.name = "尚未保存的项目草稿".to_owned();
+            assert!(pa.sync_draft(now));
+            assert!(pa.due().is_some());
+            session.doc_meta.title = Some("尚未保存的文档草稿".to_owned());
+            session.mark_meta_dirty(now);
+            assert!(session.meta_due().is_some());
+        }
+
+        let restored =
+            restore_project_meta_and_reload(&root, &backup, &mut project_attrs, Some(&mut session))
+                .expect("合法备份恢复成功");
+        assert_eq!(restored.summary.restored_documents, 2);
+        assert!(restored.doc_meta_reloaded);
+
+        assert_eq!(session.doc_meta.title.as_deref(), Some("备份恢复后的标题"));
+        assert_eq!(session.doc_meta.signature.as_deref(), Some(""));
+        assert_eq!(session.meta.title, "备份恢复后的标题", "生效 meta 同步刷新");
+        assert!(session.meta_due().is_none(), "文档属性未到期防抖已取消");
+        assert!(matches!(session.meta_save_state(), SaveState::Clean));
+
+        let pa = project_attrs.as_mut().unwrap();
+        assert_eq!(pa.name, "备份里的新项目名", "项目草稿已从恢复后的文件重读");
+        assert_eq!(pa.title, "备份里的默认标题");
+        assert!(pa.due().is_none(), "项目属性不再有未到期防抖");
+        assert!(matches!(pa.save_state(), SaveState::Clean));
+
+        // 快进 10 秒：旧防抖不到点写盘，恢复出来的内容保持原样。
+        let later = now + Duration::from_secs(10);
+        assert!(pa.save_if_due(later).is_none());
+        assert!(session.save_meta_if_due(later).is_none());
+        let d1 = dnx_doc::load_doc_meta(&root.join("docs/doc-one/属性.toml")).unwrap();
+        assert_eq!(d1.title.as_deref(), Some("备份恢复后的标题"));
+        assert_eq!(
+            std::fs::read_to_string(root.join("docs/doc-one/正文.md")).unwrap(),
+            "一".repeat(20),
+            "正文不受恢复影响"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

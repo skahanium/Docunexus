@@ -8,6 +8,7 @@ use cpui::Ui;
 use dnx_font::FontSet;
 
 use crate::attrs::ProjectAttrs;
+use super::font_gate::FontSetupForm;
 use crate::autosave::SaveState;
 use crate::draft::{EditorSession, OutlineItem};
 use crate::history::HistorySnapshot;
@@ -15,8 +16,8 @@ use crate::settings::ThemePreference;
 
 use super::editor::{EditorUi, show_editor};
 use super::inspector::{
-    HistoryPageArgs, HistoryUi, TemplatesUi, effective_title, show_history_page, show_meta_page,
-    show_settings_page, show_templates_page,
+    HistoryPageArgs, HistoryUi, SettingsPageArgs, TemplatesUi, effective_title, show_history_page,
+    show_meta_page, show_settings_page, show_templates_page,
 };
 use super::sidebar::{
     OutlineView, ProjectWorkspace, SidebarState, UNTITLED_DOC_LABEL, show_sidebar,
@@ -84,6 +85,14 @@ pub struct ShellOutcome {
     pub commit_clicked: bool,
     /// 顶栏“导出”按钮被点击（顶层据此打开导出对话框）。
     pub export_clicked: bool,
+    /// 设置页字体表单保存成功（顶层重载字体集并强制重算编辑器）。
+    pub font_saved: bool,
+    /// 请求重新检查当前字体状态。
+    pub recheck_fonts_clicked: bool,
+    /// 设置页点“导出备份”。
+    pub backup_export_clicked: bool,
+    /// 设置页点“从备份恢复”。
+    pub backup_restore_clicked: bool,
 }
 
 /// 渲染外壳所需的全部可变状态与字体引用（打包成一个结构体，避免参数过多）。
@@ -118,6 +127,24 @@ pub struct ShellArgs<'a> {
     pub export_enabled: bool,
     /// 模板库子页的界面状态。
     pub templates: &'a mut TemplatesUi,
+    /// S4.1 字体配置表单实例（设置抽屉“字体”分区复用）。
+    pub font_form: &'a mut FontSetupForm,
+    /// `fonts.toml` 路径。
+    pub fonts_toml: &'a std::path::Path,
+    /// 设置页顶部的字体当前验证状态文字。
+    pub font_status: &'a str,
+    /// 字体验证状态是否通过。
+    pub font_status_ok: bool,
+    /// 主题保存失败提示。
+    pub theme_save_warning: Option<&'a str>,
+    /// 备份操作成功消息。
+    pub backup_message: Option<&'a str>,
+    /// 备份操作失败原因。
+    pub backup_error: Option<&'a str>,
+    /// 是否已打开项目。
+    pub has_project: bool,
+    /// 自定义模板数量（用于模板分区摘要）。
+    pub custom_template_count: usize,
 }
 
 /// 合并正文、文档属性与项目属性的保存状态：任一失败即显示失败（取第一条原因）；
@@ -169,6 +196,15 @@ pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> Shel
         workspace_dirty,
         export_enabled,
         templates,
+        font_form,
+        fonts_toml,
+        font_status,
+        font_status_ok,
+        theme_save_warning,
+        backup_message,
+        backup_error,
+        has_project,
+        custom_template_count,
     } = args;
     let mut outcome = ShellOutcome::default();
     // 顶栏与底部状态栏显示的保存状态（本帧渲染前快照；编辑器列可能在同一帧落盘）。
@@ -375,15 +411,38 @@ pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> Shel
                                         });
                                         match state.settings_subtab {
                                             SettingsSubtab::General => {
-                                                let settings = show_settings_page(
-                                                    ui,
-                                                    theme_pref,
-                                                    project_attrs.as_mut(),
-                                                    tokens,
-                                                );
-                                                if settings.theme_changed.is_some() {
-                                                    outcome.theme_changed = settings.theme_changed;
-                                                }
+                                                ui.scroll().w_fill().h_fill().children(|ui| {
+                                                    let settings = show_settings_page(
+                                                        ui,
+                                                        SettingsPageArgs {
+                                                            theme_pref,
+                                                            project_attrs: project_attrs.as_mut(),
+                                                            font_form,
+                                                            fonts_toml,
+                                                            font_status,
+                                                            font_status_ok,
+                                                            theme_save_warning,
+                                                            backup_message,
+                                                            backup_error,
+                                                            has_project,
+                                                            custom_template_count,
+                                                        },
+                                                        tokens,
+                                                    );
+                                                    if settings.theme_changed.is_some() {
+                                                        outcome.theme_changed = settings.theme_changed;
+                                                    }
+                                                    outcome.font_saved |= settings.font_saved;
+                                                    outcome.recheck_fonts_clicked |= settings.recheck_fonts_requested;
+                                                    outcome.backup_export_clicked |= settings.export_backup_clicked;
+                                                    outcome.backup_restore_clicked |= settings.restore_backup_clicked;
+                                                    if settings.open_templates_subpage_clicked {
+                                                        state.settings_subtab = SettingsSubtab::Templates;
+                                                        templates.requests.push(
+                                                            super::inspector::TemplateRequest::OpenSubpage,
+                                                        );
+                                                    }
+                                                });
                                             }
                                             SettingsSubtab::Templates => {
                                                 ui.scroll().w_fill().h_fill().children(|ui| {
