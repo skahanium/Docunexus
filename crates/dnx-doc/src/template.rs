@@ -15,7 +15,7 @@
 //!
 //! [ADR-0018]: ../../../docs/长期/ADR/0018-导出模板全局库只影响docx.md
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use dnx_core::{
     Align, ElementStyle, FontFamilies, Spec, Template, TemplateFonts, TemplatePage,
@@ -33,43 +33,6 @@ const BUILTIN_TEMPLATE: &str = "标准公文";
 
 /// 内置默认模板的名字（公开：调用方据此判断"这个名字指的是内置默认模板"）。
 pub const BUILTIN_TEMPLATE_NAME: &str = BUILTIN_TEMPLATE;
-
-/// 模板名不能越出模板目录。
-///
-/// [`load_template`] 只吃**显式路径**（核心管线 §4.3），名字到路径的拼接与路径安全由
-/// 调用方负责（技术债务 D-08：管线层不查长度上限、Windows 保留名与非法字符）。这里只做
-/// "名字不能越出模板目录"这一件事——不多发明规则。
-///
-/// 拒绝：空串、路径分隔符、`..`、盘符冒号、控制字符、带 `.toml` 后缀（名字里不带扩展名）。
-pub fn template_name_problem(name: &str) -> Option<&'static str> {
-    if name.is_empty() {
-        return Some("是空串");
-    }
-    if name.contains('/') || name.contains('\\') {
-        return Some("含路径分隔符");
-    }
-    if name.contains(':') {
-        return Some("含盘符冒号");
-    }
-    if name == "." || name == ".." {
-        return Some("是 `.` 或 `..`");
-    }
-    if name.chars().any(char::is_control) {
-        return Some("含控制字符");
-    }
-    if name.to_ascii_lowercase().ends_with(".toml") {
-        return Some("带 `.toml` 后缀（模板名不含扩展名）");
-    }
-    None
-}
-
-/// 模板名 → `<目录>/<名字>.toml`；名字越界时返回给用户看的原因。
-pub fn template_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
-    match template_name_problem(name) {
-        Some(reason) => Err(format!("模板名「{name}」不能用：{reason}")),
-        None => Ok(dir.join(format!("{name}.toml"))),
-    }
-}
 
 /// 顶层允许的节。
 const TOP_KEYS: &[&str] = &["page", "fonts", "styles", "page_number"];
@@ -116,13 +79,81 @@ const PAGE_NUMBER_KEYS: &[&str] = &[
 ];
 
 /// 页边距与页脚距的区间（毫米，闭区间）。
-const MM_RANGE: (f64, f64) = (0.0, 100.0);
+pub const MM_RANGE: (f64, f64) = (0.0, 100.0);
 /// 行距的区间（磅，闭区间）。
-const LINE_PT_RANGE: (f64, f64) = (10.0, 60.0);
+pub const LINE_PT_RANGE: (f64, f64) = (10.0, 60.0);
 /// 字号的区间（磅，闭区间）。
-const SIZE_PT_RANGE: (f64, f64) = (6.0, 72.0);
+pub const SIZE_PT_RANGE: (f64, f64) = (6.0, 72.0);
 /// 缩进与"空一字"的区间（字符数，闭区间）。
-const CHARS_RANGE: (f64, f64) = (0.0, 10.0);
+pub const CHARS_RANGE: (f64, f64) = (0.0, 10.0);
+
+/// 一个可调数值字段的允许范围（闭区间）——与 `validate_template` 用同一组数字。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TemplateRangeSpec {
+    /// 字段标识（如 `margin_top_mm`、`styles.title.size_pt`）。
+    pub key: &'static str,
+    /// 中文名（如"上边距"）。
+    pub label: &'static str,
+    /// 单位文字（毫米 / 磅 / 字符）。
+    pub unit: &'static str,
+    /// 闭区间下限。
+    pub min: f64,
+    /// 闭区间上限。
+    pub max: f64,
+}
+
+/// 白名单全部 17 个数值字段的范围表（公文版式规范 §11.3；顺序按 §11.1 键名表）。
+/// 界面显示的范围与默认值取自这里，`validate_template` 的上下限也取自同一张表。
+pub const TEMPLATE_RANGES: &[TemplateRangeSpec] = &[
+    TemplateRangeSpec { key: "margin_top_mm", label: "上边距", unit: "毫米", min: MM_RANGE.0, max: MM_RANGE.1 },
+    TemplateRangeSpec { key: "margin_bottom_mm", label: "下边距", unit: "毫米", min: MM_RANGE.0, max: MM_RANGE.1 },
+    TemplateRangeSpec { key: "margin_left_mm", label: "左边距", unit: "毫米", min: MM_RANGE.0, max: MM_RANGE.1 },
+    TemplateRangeSpec { key: "margin_right_mm", label: "右边距", unit: "毫米", min: MM_RANGE.0, max: MM_RANGE.1 },
+    TemplateRangeSpec { key: "footer_mm", label: "页脚距", unit: "毫米", min: MM_RANGE.0, max: MM_RANGE.1 },
+    TemplateRangeSpec { key: "line_pt", label: "行距", unit: "磅", min: LINE_PT_RANGE.0, max: LINE_PT_RANGE.1 },
+    TemplateRangeSpec { key: "styles.title.size_pt", label: "标题字号", unit: "磅", min: SIZE_PT_RANGE.0, max: SIZE_PT_RANGE.1 },
+    TemplateRangeSpec { key: "styles.body.size_pt", label: "正文字号", unit: "磅", min: SIZE_PT_RANGE.0, max: SIZE_PT_RANGE.1 },
+    TemplateRangeSpec { key: "styles.body.indent_chars", label: "正文首行缩进", unit: "字符", min: CHARS_RANGE.0, max: CHARS_RANGE.1 },
+    TemplateRangeSpec { key: "styles.heading1.size_pt", label: "一级标题字号", unit: "磅", min: SIZE_PT_RANGE.0, max: SIZE_PT_RANGE.1 },
+    TemplateRangeSpec { key: "styles.heading2.size_pt", label: "二级标题字号", unit: "磅", min: SIZE_PT_RANGE.0, max: SIZE_PT_RANGE.1 },
+    TemplateRangeSpec { key: "styles.heading3.size_pt", label: "三级标题字号", unit: "磅", min: SIZE_PT_RANGE.0, max: SIZE_PT_RANGE.1 },
+    TemplateRangeSpec { key: "styles.heading4.size_pt", label: "四级标题字号", unit: "磅", min: SIZE_PT_RANGE.0, max: SIZE_PT_RANGE.1 },
+    TemplateRangeSpec { key: "styles.signature.size_pt", label: "署名字号", unit: "磅", min: SIZE_PT_RANGE.0, max: SIZE_PT_RANGE.1 },
+    TemplateRangeSpec { key: "styles.date.size_pt", label: "成文日期字号", unit: "磅", min: SIZE_PT_RANGE.0, max: SIZE_PT_RANGE.1 },
+    TemplateRangeSpec { key: "page_number.size_pt", label: "页码字号", unit: "磅", min: SIZE_PT_RANGE.0, max: SIZE_PT_RANGE.1 },
+    TemplateRangeSpec { key: "page_number.inset_chars", label: "页码空一字", unit: "字符", min: CHARS_RANGE.0, max: CHARS_RANGE.1 },
+];
+
+/// 按字段标识查范围表。
+pub fn template_range(key: &str) -> Option<&'static TemplateRangeSpec> {
+    TEMPLATE_RANGES.iter().find(|entry| entry.key == key)
+}
+
+/// 按字段标识取默认取值（来自 `Spec::standard()`，与内置默认模板同源）。
+pub fn template_range_default(key: &str) -> Option<f64> {
+    let spec = Spec::standard();
+    let value = match key {
+        "margin_top_mm" => spec.page.margin_top_mm,
+        "margin_bottom_mm" => spec.page.margin_bottom_mm,
+        "margin_left_mm" => spec.page.margin_left_mm,
+        "margin_right_mm" => spec.page.margin_right_mm,
+        "footer_mm" => spec.page.footer_mm,
+        "line_pt" => spec.line_pt,
+        "styles.title.size_pt" => spec.styles.title.size_pt,
+        "styles.body.size_pt" => spec.styles.body.size_pt,
+        "styles.body.indent_chars" => spec.styles.body.first_line_indent_chars,
+        "styles.heading1.size_pt" => spec.styles.heading1.size_pt,
+        "styles.heading2.size_pt" => spec.styles.heading2.size_pt,
+        "styles.heading3.size_pt" => spec.styles.heading3.size_pt,
+        "styles.heading4.size_pt" => spec.styles.heading4.size_pt,
+        "styles.signature.size_pt" => spec.styles.signature.size_pt,
+        "styles.date.size_pt" => spec.styles.date.size_pt,
+        "page_number.size_pt" => spec.styles.page_number.size_pt,
+        "page_number.inset_chars" => spec.page_number.inset_chars,
+        _ => return None,
+    };
+    Some(value)
+}
 
 /// 解析模板 TOML：结构层 + 值层校验一起跑，**一次报全**。
 ///
@@ -169,47 +200,46 @@ pub fn load_template(path: &Path) -> Result<Template, Vec<TemplateError>> {
 pub fn validate_template(template: &Template) -> Vec<TemplateError> {
     let mut errors = Vec::new();
     let standard = Spec::standard();
-
     if let Some(page) = &template.page {
-        check_range("[page] margin_top_mm", page.margin_top_mm, MM_RANGE, &mut errors);
+        check_range("[page] margin_top_mm", "margin_top_mm", page.margin_top_mm, &mut errors);
         check_range(
             "[page] margin_bottom_mm",
+            "margin_bottom_mm",
             page.margin_bottom_mm,
-            MM_RANGE,
             &mut errors,
         );
         check_range(
             "[page] margin_left_mm",
+            "margin_left_mm",
             page.margin_left_mm,
-            MM_RANGE,
             &mut errors,
         );
         check_range(
             "[page] margin_right_mm",
+            "margin_right_mm",
             page.margin_right_mm,
-            MM_RANGE,
             &mut errors,
         );
-        check_range("[page] footer_mm", page.footer_mm, MM_RANGE, &mut errors);
-        check_range("[page] line_pt", page.line_pt, LINE_PT_RANGE, &mut errors);
+        check_range("[page] footer_mm", "footer_mm", page.footer_mm, &mut errors);
+        check_range("[page] line_pt", "line_pt", page.line_pt, &mut errors);
     }
 
     if let Some(styles) = &template.styles {
-        for (label, style) in [
-            ("[styles.title]", &styles.title),
-            ("[styles.body]", &styles.body),
-            ("[styles.heading1]", &styles.heading1),
-            ("[styles.heading2]", &styles.heading2),
-            ("[styles.heading3]", &styles.heading3),
-            ("[styles.heading4]", &styles.heading4),
-            ("[styles.signature]", &styles.signature),
-            ("[styles.date]", &styles.date),
+        for (range_prefix, label, style) in [
+            ("styles.title", "[styles.title]", &styles.title),
+            ("styles.body", "[styles.body]", &styles.body),
+            ("styles.heading1", "[styles.heading1]", &styles.heading1),
+            ("styles.heading2", "[styles.heading2]", &styles.heading2),
+            ("styles.heading3", "[styles.heading3]", &styles.heading3),
+            ("styles.heading4", "[styles.heading4]", &styles.heading4),
+            ("styles.signature", "[styles.signature]", &styles.signature),
+            ("styles.date", "[styles.date]", &styles.date),
         ] {
             if let Some(style) = style {
                 check_range(
                     &format!("{label} size_pt"),
+                    &format!("{range_prefix}.size_pt"),
                     style.size_pt,
-                    SIZE_PT_RANGE,
                     &mut errors,
                 );
             }
@@ -217,8 +247,8 @@ pub fn validate_template(template: &Template) -> Vec<TemplateError> {
         if let Some(body) = &styles.body {
             check_range(
                 "[styles.body] indent_chars",
+                "styles.body.indent_chars",
                 body.indent_chars,
-                CHARS_RANGE,
                 &mut errors,
             );
         }
@@ -227,14 +257,14 @@ pub fn validate_template(template: &Template) -> Vec<TemplateError> {
     if let Some(page_number) = &template.page_number {
         check_range(
             "[page_number] size_pt",
+            "page_number.size_pt",
             page_number.size_pt,
-            SIZE_PT_RANGE,
             &mut errors,
         );
         check_range(
             "[page_number] inset_chars",
+            "page_number.inset_chars",
             page_number.inset_chars,
-            CHARS_RANGE,
             &mut errors,
         );
         if let Some(format) = &page_number.format {
@@ -646,12 +676,9 @@ fn align(path: &Path, key: &str, value: &Value, errors: &mut Vec<TemplateError>)
 }
 
 /// 区间校验。用 `>=` / `<=` 判通过：NaN 与无穷大两边都不成立，自然判越界。
-fn check_range(
-    key: &str,
-    value: Option<f64>,
-    (min, max): (f64, f64),
-    errors: &mut Vec<TemplateError>,
-) {
+fn check_range(label: &str, key: &str, value: Option<f64>, errors: &mut Vec<TemplateError>) {
+    let spec = template_range(key).expect("范围表里应有该字段");
+    let (min, max) = (spec.min, spec.max);
     let Some(value) = value else {
         return;
     };
@@ -659,7 +686,7 @@ fn check_range(
         return;
     }
     errors.push(TemplateError::OutOfRange {
-        key: key.to_string(),
+        key: label.to_string(),
         value,
         min,
         max,
@@ -1407,38 +1434,25 @@ restart_per_section = "yes"
         assert!(spec.page.footer_mm < spec.page.margin_bottom_mm);
     }
 
-    #[test]
-    fn a_plain_name_becomes_a_toml_path() {
-        let path = template_path(Path::new("samples/templates"), "内部稿").unwrap();
-        assert_eq!(path, PathBuf::from("samples/templates").join("内部稿.toml"));
-    }
 
     #[test]
-    fn names_that_could_escape_the_directory_are_rejected() {
-        for name in [
-            "",
-            "..",
-            ".",
-            "../x",
-            "a/b",
-            "a\\b",
-            "C:x",
-            "内部稿.toml",
-            "内部稿.TOML",
-            "a\u{7}b",
-        ] {
+    fn the_range_table_covers_all_whitelisted_numeric_fields_and_shares_validation_bounds() {
+        assert_eq!(TEMPLATE_RANGES.len(), 17, "白名单共 17 个数值字段");
+        for spec in TEMPLATE_RANGES {
+            let default = template_range_default(spec.key).expect("表里的字段都有默认值");
             assert!(
-                template_name_problem(name).is_some(),
-                "「{name}」应被拒绝"
+                default >= spec.min && default <= spec.max,
+                "{} 的默认值 {default} 应在 [{}, {}] 内",
+                spec.label, spec.min, spec.max
             );
         }
-        assert_eq!(template_name_problem("内部稿"), None);
-        assert_eq!(BUILTIN_TEMPLATE_NAME, "标准公文");
-    }
-
-    #[test]
-    fn the_error_names_the_offending_name() {
-        let err = template_path(Path::new("t"), "../x").expect_err("应报错");
-        assert!(err.contains("../x") && err.contains("路径分隔符"), "{err}");
+        assert_eq!(
+            template_range_default("margin_top_mm"),
+            Some(Spec::standard().page.margin_top_mm)
+        );
+        assert_eq!(
+            template_range_default("styles.body.indent_chars"),
+            Some(Spec::standard().styles.body.first_line_indent_chars)
+        );
     }
 }

@@ -4,14 +4,18 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use cpui::{App, FileDialog, Options, Ui, Window};
-use dnx_doc::{load_font_config, load_fonts, load_project_meta};
+use dnx_core::{Spec, Template};
+use dnx_doc::{
+    load_font_config, load_fonts, load_project_meta, load_template, template_path, to_spec,
+    validate_template,
+};
 use dnx_font::FontSet;
 use dnx_vcs::{ObjectId, Repository};
 
 use crate::attrs::{self, FlushOutcome, ProjectAttrs};
 use crate::autosave::SaveError;
 use crate::draft::EditorSession;
-use crate::export::{ExportError, ExportInputs, ExportOutcome, TemplateChoice, VersionExportInputs};
+use crate::export::{ExportError, ExportInputs, ExportOutcome, TemplateChoice, VersionExportInputs, TemplateForm};
 use crate::history::{self, HistoryError, HistoryRequest, HistorySnapshot, PendingOp};
 use crate::project;
 use crate::settings::{AppSettings, SettingsError, ThemePreference, load_settings, save_settings};
@@ -48,6 +52,14 @@ pub struct DnxApp {
     /// 模板库目录（`%APPDATA%\Docunexus\templates`）。
     template_dir: PathBuf,
     settings: AppSettings,
+    /// 当前选中的模板（切换模板或设为默认后更新；导出对话框与历史版本另存都用它）。
+    pub current_template: TemplateChoice,
+    /// 实时校验用的 `Spec`（当前选中模板转换；不合法时回落内置默认模板）。
+    pub editor_spec: Spec,
+    /// 实时校验用的有效字体集（当前选中模板的 family 覆盖到全局字体集上）。
+    pub editor_fonts: Option<FontSet>,
+    /// 设置抽屉里“模板库”子页的界面状态（S4.8 §3.3 §3.4）。
+    pub templates_ui: inspector::TemplatesUi,
     /// 当前阶段。
     pub stage: AppStage,
     /// 可复用字体配置表单。
@@ -141,10 +153,18 @@ impl DnxApp {
             }
         };
 
+        let current_template = crate::export::resolve_template(
+            settings.default_template.as_deref(),
+            &template_dir,
+        );
         let mut app = Self {
             settings_path,
             fonts_toml_path,
             template_dir,
+            current_template,
+            editor_spec: Spec::standard(),
+            editor_fonts: None,
+            templates_ui: inspector::TemplatesUi::default(),
             settings,
             stage,
             font_form,
@@ -172,6 +192,7 @@ impl DnxApp {
         };
 
         // 字体门禁通过后处理 last_project：目录已不存在或不再是项目时清键显示空态，不报错。
+        app.apply_template_selection();
         if app.stage == AppStage::Shell {
             app.restore_last_project();
         }
@@ -325,7 +346,9 @@ impl DnxApp {
         }
         match project::load(&root, &doc_id) {
             Ok(document) => {
-                self.editor = Some(EditorSession::new(document));
+                let mut session = EditorSession::new(document);
+                session.draft.set_spec(self.editor_spec.clone());
+                self.editor = Some(session);
                 self.editor_ui.find.close();
                 self.history_dirty = true;
             }
@@ -764,6 +787,299 @@ impl DnxApp {
         })
     }
 
+    /// 把 `current_template` 应用到编辑器实时校验（`Spec` + 覆盖后的 `FontSet`）：
+    /// 模板不合法时回落内置默认模板；模板切换强制下一次重算（《界面与交互规范》§3）。
+    pub fn apply_template_selection(&mut self) {
+        let Some(base_fonts) = self.fonts.as_ref() else {
+            self.editor_spec = Spec::standard();
+            self.editor_fonts = None;
+            return;
+        };
+        let template: Template = match &self.current_template {
+            TemplateChoice::Builtin => Template::default(),
+            TemplateChoice::Named(name) => {
+                let loaded = template_path(&self.template_dir, name)
+                    .map_err(|_| ())
+                    .and_then(|path| load_template(&path).map_err(|_| ()));
+                match loaded {
+                    Ok(t) if validate_template(&t).is_empty() => t,
+                    _ => Template::default(),
+                }
+            }
+        };
+        let (spec, families) = to_spec(&template, base_fonts);
+        let effective_fonts = base_fonts.with_family_overrides(&families).ok();
+        self.editor_spec = spec.clone();
+        self.editor_fonts = effective_fonts;
+        if let Some(session) = self.editor.as_mut() {
+            session.draft.set_spec(spec);
+            session.draft.invalidate();
+        }
+    }
+
+    /// 重新读取设置抽屉的模板库列表（打开子页与每次写盘 / 重命名 / 删除后调用，不缓存）。
+    pub fn refresh_templates_library(&mut self) {
+        self.templates_ui.items = crate::export::template_library_list(&self.template_dir);
+        self.templates_ui.default_template = self.settings.default_template.clone();
+        self.templates_ui.refreshed_once = true;
+    }
+
+    /// 执行设置抽屉模板子页收集到的请求。
+    fn handle_template_request(&mut self, request: inspector::TemplateRequest) {
+        use inspector::TemplateRequest as R;
+        match request {
+            R::OpenSubpage => self.refresh_templates_library(),
+            R::BeginNew => {
+                self.templates_ui.open_name_dialog(
+                    inspector::NameDialogMode::New,
+                    String::new(),
+                );
+            }
+            R::BeginSaveAs => {
+                if self.templates_ui.form.is_some() {
+                    self.templates_ui.open_name_dialog(
+                        inspector::NameDialogMode::SaveAs,
+                        String::new(),
+                    );
+                } else {
+                    self.templates_ui.message = Some("请先点“编辑”或“新建”打开一个模板表单，再另存为。".to_owned());
+                }
+            }
+            R::BeginRename { name } => {
+                self.templates_ui.open_name_dialog(
+                    inspector::NameDialogMode::Rename { old_name: name.clone() },
+                    name,
+                );
+            }
+            R::SubmitNameDialog => self.submit_template_name_dialog(),
+            R::BeginDelete { name } => {
+                self.templates_ui.delete_target = Some(name);
+                self.templates_ui.open_delete_dialog = true;
+            }
+            R::ConfirmDelete { name } => {
+                self.templates_ui.delete_target = None;
+                match crate::export::delete_template(&self.template_dir, &self.settings_path, &name) {
+                    Ok(default_template) => {
+                        self.on_default_template_written(default_template);
+                        self.templates_ui.errors.clear();
+                        self.templates_ui.message = Some(format!("已删除模板「{name}」。"));
+                        if self.templates_ui.form_target.as_deref() == Some(name.as_str()) {
+                            self.templates_ui.close_form();
+                        }
+                        self.refresh_templates_library();
+                    }
+                    Err(err) => {
+                        self.templates_ui.message = Some(err.to_string());
+                    }
+                }
+            }
+            R::SetDefault { choice } => {
+                match crate::export::set_default_template(
+                    &self.template_dir,
+                    &self.settings_path,
+                    &choice,
+                ) {
+                    Ok(default_template) => {
+                        self.on_default_template_written(default_template);
+                        self.templates_ui.message =
+                            Some(format!("已把导出默认模板设为「{}」。", choice.label()));
+                        self.templates_ui.errors.clear();
+                        self.refresh_templates_library();
+                    }
+                    Err(err) => {
+                        self.templates_ui.message = Some(err.to_string());
+                    }
+                }
+            }
+            R::EditItem { name } => {
+                let found = self
+                    .templates_ui
+                    .items
+                    .iter()
+                    .find(|item| item.name == name)
+                    .cloned();
+                if let Some(item) = found {
+                    let target_path = crate::export::template_path_checked(&self.template_dir, &name);
+                    self.templates_ui.start_edit_item(&item, target_path);
+                }
+            }
+            R::SaveForm => self.save_current_template_form(),
+        }
+    }
+
+    fn submit_template_name_dialog(&mut self) {
+        let Some(dialog) = self.templates_ui.name_dialog.as_ref() else {
+            return;
+        };
+        let mode = dialog.mode.clone();
+        let name = dialog.name.trim().to_owned();
+        match &mode {
+            inspector::NameDialogMode::New => {
+                match crate::export::prepare_new_template(&self.template_dir, &name) {
+                    Ok(mut form) => {
+                        form.target_name = Some(name.clone());
+                        form.is_new = true;
+                        self.templates_ui.close_name_dialog();
+                        self.templates_ui.errors.clear();
+                        self.templates_ui.message = None;
+                        self.templates_ui.form_message = Some(
+                            "新模板尚未写盘：修改字段后点“保存”才会创建文件。".to_owned(),
+                        );
+                        self.templates_ui.form_target = Some(name);
+                        self.templates_ui.form_target_path = None;
+                        self.templates_ui.form = Some(form);
+                    }
+                    Err(err) => self.templates_ui.set_name_dialog_error(err.to_string()),
+                }
+            }
+            inspector::NameDialogMode::SaveAs => {
+                let Some(form) = self.templates_ui.form.clone() else {
+                    self.templates_ui.set_name_dialog_error("当前没有可另存的表单。".to_owned());
+                    return;
+                };
+                match crate::export::save_as_template(&self.template_dir, &name, &form) {
+                    Ok(_) => {
+                        self.templates_ui.close_name_dialog();
+                        self.templates_ui.errors.clear();
+                        self.templates_ui.message = Some(format!("已另存为模板「{name}」。"));
+                        self.refresh_templates_library();
+                        self.refresh_export_templates_options_only();
+                        if let Some(item) = self
+                            .templates_ui
+                            .items
+                            .iter()
+                            .find(|i| i.name == name)
+                            .cloned()
+                        {
+                            let target_path =
+                                crate::export::template_path_checked(&self.template_dir, &name);
+                            self.templates_ui.start_edit_item(&item, target_path);
+                            self.templates_ui.message = Some(format!("已另存为模板「{name}」。"));
+                        }
+                    }
+                    Err(err) => self.templates_ui.set_name_dialog_error(err.to_string()),
+                }
+            }
+            inspector::NameDialogMode::Rename { old_name } => {
+                match crate::export::rename_template(
+                    &self.template_dir,
+                    &self.settings_path,
+                    old_name,
+                    &name,
+                ) {
+                    Ok(outcome) => {
+                        self.templates_ui.close_name_dialog();
+                        self.templates_ui.errors.clear();
+                        let was_current = self.templates_ui.form_target.as_deref() == Some(old_name.as_str());
+                        let was_active = self.current_template == TemplateChoice::Named(old_name.clone());
+                        if was_current {
+                            self.templates_ui.form_target = Some(outcome.new_name.clone());
+                            self.templates_ui.form_target_path =
+                                crate::export::template_path_checked(&self.template_dir, &outcome.new_name);
+                        }
+                        self.settings.default_template = outcome.default_template;
+                        self.templates_ui.default_template = self.settings.default_template.clone();
+                        if was_active {
+                            self.current_template = TemplateChoice::Named(outcome.new_name.clone());
+                            self.apply_template_selection();
+                        }
+                        self.refresh_export_templates_options_only();
+                        self.refresh_templates_library();
+                        self.templates_ui.message =
+                            Some(format!("已把「{old_name}」重命名为「{name}」。"));
+                    }
+                    Err(err) => self.templates_ui.set_name_dialog_error(err.to_string()),
+                }
+            }
+        }
+    }
+
+    fn save_current_template_form(&mut self) {
+        let Some(form) = self.templates_ui.form.as_ref() else {
+            return;
+        };
+        let name = self
+            .templates_ui
+            .form_target
+            .clone()
+            .unwrap_or_else(|| form.target_name.clone().unwrap_or_default());
+        let name = name.trim().to_owned();
+        let result = if form.is_new {
+            crate::export::create_template(&self.template_dir, &name, form)
+        } else {
+            match &self.templates_ui.form_target_path {
+                Some(path) => crate::export::save_existing_template(path, form),
+                None => crate::export::create_template(&self.template_dir, &name, form),
+            }
+        };
+        match result {
+            Ok(template) => {
+                self.templates_ui.errors.clear();
+                self.templates_ui.form_message = None;
+                self.templates_ui.message = Some(format!("模板「{name}」已保存。"));
+                let mut fresh = TemplateForm::from_template(&template);
+                fresh.target_name = Some(name.clone());
+                let target_path = crate::export::template_path_checked(&self.template_dir, &name);
+                fresh.target_path = target_path.clone();
+                fresh.is_new = false;
+                self.templates_ui.form = Some(fresh);
+                self.templates_ui.form_target = Some(name.clone());
+                self.templates_ui.form_target_path = target_path;
+                self.refresh_templates_library();
+                self.refresh_export_templates_options_only();
+                if self.current_template == TemplateChoice::Named(name) {
+                    self.apply_template_selection();
+                }
+            }
+            Err(err) => {
+                self.templates_ui.errors = vec![err.to_string()];
+                if let crate::export::TemplateOpError::Validation(list) = &err {
+                    self.templates_ui.errors = list.iter().map(ToString::to_string).collect();
+                }
+                self.templates_ui.form_message = None;
+            }
+        }
+    }
+
+    fn on_default_template_written(&mut self, default_template: Option<String>) {
+        self.settings.default_template = default_template;
+        self.templates_ui.default_template = self.settings.default_template.clone();
+        self.reload_current_template_from_default();
+    }
+
+    fn reload_current_template_from_default(&mut self) {
+        self.current_template = crate::export::resolve_template(
+            self.settings.default_template.as_deref(),
+            &self.template_dir,
+        );
+        self.export_ui.selected = self.current_template.clone();
+        self.apply_template_selection();
+        self.refresh_export_templates_options_only();
+    }
+
+    /// 只刷新导出下拉的选项列表，不改当前选中项（模板写盘 / 重命名 / 删除后用）。
+    fn refresh_export_templates_options_only(&mut self) {
+        let mut options = vec![TemplateOption {
+            choice: TemplateChoice::Builtin,
+            label: TemplateChoice::Builtin.label(),
+            selectable: true,
+        }];
+        let entries = crate::export::list_templates(&self.template_dir);
+        let (valid, invalid): (Vec<_>, Vec<_>) =
+            entries.into_iter().partition(|entry| entry.is_valid());
+        options.extend(valid.into_iter().map(|entry| TemplateOption {
+            choice: entry.choice.clone(),
+            label: entry.label(),
+            selectable: true,
+        }));
+        options.extend(invalid.into_iter().map(|entry| TemplateOption {
+            choice: entry.choice.clone(),
+            label: entry.label(),
+            selectable: false,
+        }));
+        self.export_ui.options = options;
+    }
+
     /// 列出模板库并按 §3.1 的规则选默认模板：内置默认模板在前，通过校验的自定义模板
     /// 紧随其后，不合法的列在末尾且不可选；`ui.toml` 的 `default_template` 指向的模板
     /// 存在但不合法时**不悄悄换回默认**（选中它，由校验按 C-73 拒绝并说明原因）。
@@ -787,10 +1103,7 @@ impl DnxApp {
             selectable: false,
         }));
         self.export_ui.options = options;
-        self.export_ui.selected = crate::export::resolve_template(
-            self.settings.default_template.as_deref(),
-            &self.template_dir,
-        );
+        self.export_ui.selected = self.current_template.clone();
     }
 
     /// 跑一次只读校验（不落盘、不写任何文件），结果放进导出对话框。
@@ -823,7 +1136,9 @@ impl DnxApp {
     fn handle_export_request(&mut self, request: ExportRequest) {
         match request {
             ExportRequest::SelectTemplate(choice) => {
-                self.export_ui.selected = choice;
+                self.export_ui.selected = choice.clone();
+                self.current_template = choice;
+                self.apply_template_selection();
                 self.refresh_export_check();
             }
             ExportRequest::Export => {
@@ -906,10 +1221,7 @@ impl DnxApp {
             project_toml,
             fonts_toml: self.fonts_toml_path.clone(),
             // 历史版本按**当前选中的模板**导出（模板不进快照，C-74）。
-            template: crate::export::resolve_template(
-                self.settings.default_template.as_deref(),
-                &self.template_dir,
-            ),
+            template: self.current_template.clone(),
             template_dir: self.template_dir.clone(),
         };
         let result = crate::export::export_version(&repo, &inputs);
@@ -1072,6 +1384,7 @@ impl App for DnxApp {
                     match loaded {
                         Some(set) => {
                             self.fonts = Some(set);
+                            self.apply_template_selection();
                             self.stage = AppStage::Shell;
                             self.restore_last_project();
                         }
@@ -1098,12 +1411,13 @@ impl App for DnxApp {
                         theme_pref: self.settings.theme,
                         workspace: &mut self.workspace,
                         sidebar: &mut self.sidebar_state,
-                        fonts: self.fonts.as_ref(),
+                        fonts: self.editor_fonts.as_ref().or(self.fonts.as_ref()),
                         editor: &mut self.editor,
                         editor_ui: &mut self.editor_ui,
                         project_attrs: &mut self.project_attrs,
                         history: &mut self.history_ui,
                         history_snapshot: &self.history_snapshot,
+                        templates: &mut self.templates_ui,
                         commit_enabled,
                         commit_blocked_reason: commit_blocked_reason.clone(),
                         workspace_dirty,
@@ -1114,6 +1428,10 @@ impl App for DnxApp {
                 if let Some(next) = outcome.theme_changed {
                     self.persist_theme(next);
                 }
+                for request in std::mem::take(&mut self.templates_ui.requests) {
+                    self.handle_template_request(request);
+                }
+                inspector::show_template_dialogs(ui, &mut self.templates_ui, &tokens);
                 if outcome.commit_clicked {
                     ui.open_dialog(inspector::COMMIT_DIALOG_KEY);
                 }

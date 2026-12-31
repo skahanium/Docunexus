@@ -867,3 +867,592 @@ mod tests {
         assert_eq!(inherited_caption(None), "未设置");
     }
 }
+
+// 追加到 ui/inspector.rs 末尾的模板库子页与字段编辑器代码
+
+// ---------------------------------------------------------------------------
+// 模板库子页与字段编辑器（S4.8 §3.3 §3.4；《界面与交互规范》§6.3.1）
+// ---------------------------------------------------------------------------
+
+use dnx_core::Template;
+use dnx_doc::BUILTIN_TEMPLATE_NAME;
+
+use crate::export::{
+    ALIGN_OPTIONS, TemplateChoice, TemplateForm, TemplateListItem, TemplateStatus, align_literal,
+};
+
+/// 模板库“名称输入”对话框 key（新建 / 另存为 / 重命名共用）。
+pub const TEMPLATE_NAME_DIALOG_KEY: &str = "templates-name-dialog";
+/// 模板库删除确认对话框 key。
+pub const TEMPLATE_DELETE_DIALOG_KEY: &str = "templates-delete-confirm";
+
+/// 名称输入对话框的模式。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NameDialogMode {
+    /// 新建（先开编辑器，点保存才写盘）。
+    New,
+    /// 把当前表单另存为新名字（确认后立即写盘）。
+    SaveAs,
+    /// 重命名已有模板。
+    Rename {
+        /// 原模板名。
+        old_name: String,
+    },
+}
+
+/// 名称输入对话框状态。
+#[derive(Debug, Clone)]
+pub struct NameDialogState {
+    /// 模式。
+    pub mode: NameDialogMode,
+    /// 输入的模板名。
+    pub name: String,
+    /// 上次提交失败的原因（保留对话框并显示）。
+    pub error: Option<String>,
+}
+
+impl NameDialogState {
+    fn title(&self) -> &'static str {
+        match self.mode {
+            NameDialogMode::New => "新建模板",
+            NameDialogMode::SaveAs => "另存为模板",
+            NameDialogMode::Rename { .. } => "重命名模板",
+        }
+    }
+}
+
+/// 模板子页一帧收集到的请求（由顶层 `DnxApp` 执行编排层操作）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TemplateRequest {
+    /// 打开模板子页（触发一次列表刷新，不缓存）。
+    OpenSubpage,
+    /// 点“新建模板”。
+    BeginNew,
+    /// 点“另存为”（编辑器工具栏）。
+    BeginSaveAs,
+    /// 点某行的“重命名”。
+    BeginRename {
+        /// 原模板名。
+        name: String,
+    },
+    /// 在名称对话框点确定。
+    SubmitNameDialog,
+    /// 点某行的“删除”（准备弹确认框）。
+    BeginDelete {
+        /// 待删模板名。
+        name: String,
+    },
+    /// 删除确认框确认。
+    ConfirmDelete {
+        /// 待删模板名。
+        name: String,
+    },
+    /// 设为默认。
+    SetDefault {
+        /// 目标模板。
+        choice: TemplateChoice,
+    },
+    /// 编辑 / 编辑后保存某一行。
+    EditItem {
+        /// 模板名。
+        name: String,
+    },
+    /// 点编辑器里的“保存”。
+    SaveForm,
+}
+
+/// 模板子页的界面状态（只存显示与表单输入；读写盘由 `DnxApp` 调编排层）。
+#[derive(Debug, Default)]
+pub struct TemplatesUi {
+    /// 当前列表（首项固定为内置默认模板）。
+    pub items: Vec<TemplateListItem>,
+    /// 当前 `ui.toml` 的 `default_template`（用于标“默认”）。
+    pub default_template: Option<String>,
+    /// 是否已在本次会话打开过子页（首次打开时请求刷新列表）。
+    pub refreshed_once: bool,
+    /// 当前打开的字段编辑器表单；`None` 表示未打开编辑器。
+    pub form: Option<TemplateForm>,
+    /// 正在编辑的目标模板名。
+    pub form_target: Option<String>,
+    /// 正在编辑的目标文件路径（已有文件）。
+    pub form_target_path: Option<std::path::PathBuf>,
+    /// 编辑器上方的提示（如“尚未写盘”或“原文件校验未通过”）。
+    pub form_message: Option<String>,
+    /// 最近一次保存失败的原因（逐条列出）。
+    pub errors: Vec<String>,
+    /// 列表操作的反馈消息。
+    pub message: Option<String>,
+    /// 名称输入对话框状态。
+    pub name_dialog: Option<NameDialogState>,
+    /// 下一帧请求打开名称对话框。
+    pub open_name_dialog: bool,
+    /// 待确认删除的模板名。
+    pub delete_target: Option<String>,
+    /// 下一帧请求打开删除确认框。
+    pub open_delete_dialog: bool,
+    /// 本帧收集到的请求。
+    pub requests: Vec<TemplateRequest>,
+}
+
+impl TemplatesUi {
+    /// 打开模板名称输入对话框（新建 / 另存为 / 重命名）。
+    pub fn open_name_dialog(&mut self, mode: NameDialogMode, name: String) {
+        self.name_dialog = Some(NameDialogState {
+            mode,
+            name,
+            error: None,
+        });
+        self.open_name_dialog = true;
+    }
+
+    /// 关闭模板名称输入对话框并清空草稿。
+    pub fn close_name_dialog(&mut self) {
+        self.name_dialog = None;
+        self.open_name_dialog = false;
+    }
+
+    /// 在名称对话框里显示失败原因并保持打开。
+    pub fn set_name_dialog_error(&mut self, error: String) {
+        if let Some(dialog) = self.name_dialog.as_mut() {
+            dialog.error = Some(error);
+        }
+        self.open_name_dialog = true;
+    }
+
+    /// 关闭字段编辑器并清空表单与错误。
+    pub fn close_form(&mut self) {
+        self.form = None;
+        self.form_target = None;
+        self.form_target_path = None;
+        self.form_message = None;
+        self.errors.clear();
+    }
+
+    /// 从列表项载入编辑器；不合法的自定义模板载入默认取值并提示保存会覆盖原文件。
+    pub fn start_edit_item(&mut self, item: &TemplateListItem, target_path: Option<std::path::PathBuf>) {
+        let mut form = match &item.status {
+            TemplateStatus::Available(template) => TemplateForm::from_template(template),
+            _ => TemplateForm::from_template(&Template::default()),
+        };
+        form.target_name = Some(item.name.clone());
+        form.target_path = target_path.clone();
+        form.is_new = false;
+        form.loaded_from_invalid = matches!(item.status, TemplateStatus::Invalid(_));
+        self.form_message = if form.loaded_from_invalid {
+            Some(format!(
+                "「{}」原文件校验未通过。表单已按默认取值载入：修改后点“保存”，通过校验才会覆盖原文件。",
+                item.name
+            ))
+        } else {
+            None
+        };
+        self.errors.clear();
+        self.form_target = Some(item.name.clone());
+        self.form_target_path = target_path;
+        self.form = Some(form);
+    }
+}
+
+/// 数值字段的标签、表单取值与范围表键的对应表（§3.4 页面部分 + 各要素字号 + 页码数值）。
+/// 顺序与公文版式规范 §11.1 键名表一致。
+fn show_numeric_input(
+    ui: &mut Ui<'_>,
+    label: &str,
+    key: &str,
+    value: &mut String,
+    tokens: &Tokens,
+) {
+    let range = dnx_doc::template_range(key).expect("白名单数值字段应在 TEMPLATE_RANGES 里");
+    let default = dnx_doc::template_range_default(key).expect("范围表字段都有默认值");
+    let default_text = if default.fract() == 0.0 {
+        format!("{default:.0}")
+    } else {
+        format!("{default}")
+    };
+    let error = TemplateForm::field_range_error(key, value);
+    let placeholder = format!("留空用默认（{default_text}）");
+    ui.field(label)
+        .when_some(error, |field, text| field.error(text))
+        .children(|ui| {
+            ui.text_input(value)
+                .aria_label(label)
+                .placeholder(placeholder)
+                .w_fill()
+                .h(CONTROL_HEIGHT);
+        });
+    ui.text(format!(
+        "范围 {} ~ {} {} · 默认 {}",
+        range.min, range.max, range.unit, default_text
+    ))
+    .text_size(TEXT_CAPTION)
+    .text_color(tokens.text_muted);
+}
+
+fn show_align_select(
+    ui: &mut Ui<'_>,
+    label: &str,
+    value: &mut Option<dnx_core::Align>,
+    tokens: &Tokens,
+) {
+    let options: Vec<(Option<dnx_core::Align>, &str)> = ALIGN_OPTIONS
+        .iter()
+        .map(|opt| (*opt, align_literal(*opt)))
+        .collect();
+    ui.field(label).children(|ui| {
+        ui.select(value, &options)
+            .aria_label(label)
+            .w_fill();
+    });
+    let _ = tokens;
+}
+
+fn show_font_input(ui: &mut Ui<'_>, label: &str, value: &mut String, tokens: &Tokens) {
+    ui.field(label).children(|ui| {
+        ui.text_input(value)
+            .aria_label(label)
+            .w_fill()
+            .h(CONTROL_HEIGHT);
+    });
+    ui.text("须为已安装字体的注册显示名（留空则沿用全局字体配置）")
+        .text_size(TEXT_CAPTION)
+        .text_color(tokens.text_muted);
+}
+
+/// 字段编辑器：只渲染 §3.4 白名单控件（17 数值输入 + 6 文本输入 + 10 下拉 + 1 复选框）。
+pub fn show_template_field_editor(ui: &mut Ui<'_>, state: &mut TemplatesUi, tokens: &Tokens) {
+    let Some(form) = state.form.as_mut() else {
+        return;
+    };
+    let target = state.form_target.clone().unwrap_or_default();
+    let mut save_clicked = false;
+    let mut save_as_clicked = false;
+    let mut close_clicked = false;
+
+    ui.column()
+        .w_fill()
+        .gap(SPACE_2)
+        .pt(SPACE_2)
+        .children(|ui| {
+            ui.text(format!("编辑模板：{target}"))
+                .text_size(TEXT_SECTION)
+                .text_color(tokens.text);
+
+            ui.row().w_fill().gap(SPACE_2).children(|ui| {
+                if ui
+                    .button("保存")
+                    .primary()
+                    .aria_label("保存模板字段")
+                    .clicked()
+                {
+                    save_clicked = true;
+                }
+                if ui.button("另存为").aria_label("另存当前表单").clicked() {
+                    save_as_clicked = true;
+                }
+                if ui.button("关闭编辑").clicked() {
+                    close_clicked = true;
+                }
+            });
+
+            ui.text("保存只写白名单字段，不保留原文件里的手写注释（D-09）")
+                .text_size(TEXT_CAPTION)
+                .text_color(tokens.text_muted);
+            if let Some(note) = &state.form_message {
+                ui.text(note.as_str())
+                    .text_size(TEXT_CAPTION)
+                    .text_color(tokens.text_muted);
+            }
+            for error in &state.errors {
+                ui.text(error.as_str())
+                    .text_size(TEXT_CAPTION)
+                    .text_color(tokens.error);
+            }
+
+            // [page]
+            ui.text("页面")
+                .text_size(TEXT_SECTION)
+                .text_color(tokens.text);
+            show_numeric_input(ui, "上边距", "margin_top_mm", &mut form.margin_top_mm, tokens);
+            show_numeric_input(ui, "下边距", "margin_bottom_mm", &mut form.margin_bottom_mm, tokens);
+            show_numeric_input(ui, "左边距", "margin_left_mm", &mut form.margin_left_mm, tokens);
+            show_numeric_input(ui, "右边距", "margin_right_mm", &mut form.margin_right_mm, tokens);
+            show_numeric_input(ui, "页脚距", "footer_mm", &mut form.footer_mm, tokens);
+            show_numeric_input(ui, "行距", "line_pt", &mut form.line_pt, tokens);
+
+            // [fonts]
+            ui.text("字体")
+                .text_size(TEXT_SECTION)
+                .text_color(tokens.text);
+            show_font_input(ui, "小标宋字体", &mut form.font_xiao_biao_song, tokens);
+            show_font_input(ui, "仿宋字体", &mut form.font_fang_song, tokens);
+            show_font_input(ui, "黑体字体", &mut form.font_hei_ti, tokens);
+            show_font_input(ui, "楷体字体", &mut form.font_kai_ti, tokens);
+            show_font_input(ui, "宋体字体", &mut form.font_song_ti, tokens);
+
+            // [styles.*]
+            ui.text("各要素样式")
+                .text_size(TEXT_SECTION)
+                .text_color(tokens.text);
+            show_numeric_input(ui, "标题字号", "styles.title.size_pt", &mut form.title_size_pt, tokens);
+            show_align_select(ui, "标题对齐", &mut form.title_align, tokens);
+
+            show_numeric_input(ui, "正文字号", "styles.body.size_pt", &mut form.body_size_pt, tokens);
+            show_align_select(ui, "正文对齐", &mut form.body_align, tokens);
+            show_numeric_input(
+                ui,
+                "正文首行缩进",
+                "styles.body.indent_chars",
+                &mut form.body_indent_chars,
+                tokens,
+            );
+
+            show_numeric_input(ui, "一级标题字号", "styles.heading1.size_pt", &mut form.heading1_size_pt, tokens);
+            show_align_select(ui, "一级标题对齐", &mut form.heading1_align, tokens);
+            show_numeric_input(ui, "二级标题字号", "styles.heading2.size_pt", &mut form.heading2_size_pt, tokens);
+            show_align_select(ui, "二级标题对齐", &mut form.heading2_align, tokens);
+            show_numeric_input(ui, "三级标题字号", "styles.heading3.size_pt", &mut form.heading3_size_pt, tokens);
+            show_align_select(ui, "三级标题对齐", &mut form.heading3_align, tokens);
+            show_numeric_input(ui, "四级标题字号", "styles.heading4.size_pt", &mut form.heading4_size_pt, tokens);
+            show_align_select(ui, "四级标题对齐", &mut form.heading4_align, tokens);
+
+            show_numeric_input(ui, "署名字号", "styles.signature.size_pt", &mut form.signature_size_pt, tokens);
+            show_align_select(ui, "署名对齐", &mut form.signature_align, tokens);
+            show_numeric_input(ui, "成文日期字号", "styles.date.size_pt", &mut form.date_size_pt, tokens);
+            show_align_select(ui, "成文日期对齐", &mut form.date_align, tokens);
+
+            // [page_number]
+            ui.text("页码")
+                .text_size(TEXT_SECTION)
+                .text_color(tokens.text);
+            show_numeric_input(ui, "页码字号", "page_number.size_pt", &mut form.page_number_size_pt, tokens);
+            show_align_select(ui, "页码奇数页对齐", &mut form.page_number_odd_align, tokens);
+            show_align_select(ui, "页码偶数页对齐", &mut form.page_number_even_align, tokens);
+            show_numeric_input(
+                ui,
+                "页码空一字",
+                "page_number.inset_chars",
+                &mut form.page_number_inset_chars,
+                tokens,
+            );
+            ui.field("页码格式").children(|ui| {
+                ui.text_input(&mut form.page_number_format)
+                    .aria_label("页码格式")
+                    .w_fill()
+                    .h(CONTROL_HEIGHT);
+            });
+            ui.text("须含且只含一个 {n} 占位（留空用默认格式）")
+                .text_size(TEXT_CAPTION)
+                .text_color(tokens.text_muted);
+            ui.checkbox(&mut form.page_number_restart_per_section, "分节重编页");
+        });
+
+    if save_clicked {
+        state.requests.push(TemplateRequest::SaveForm);
+    }
+    if save_as_clicked {
+        state.requests.push(TemplateRequest::BeginSaveAs);
+    }
+    if close_clicked {
+        state.close_form();
+    }
+}
+
+/// 设置抽屉里的“模板库”子页（列表 + 新建 / 重命名 / 删除 / 设为默认 / 字段编辑器）。
+pub fn show_templates_page(ui: &mut Ui<'_>, state: &mut TemplatesUi, tokens: &Tokens) {
+    if !state.refreshed_once {
+        state.refreshed_once = true;
+        state.requests.push(TemplateRequest::OpenSubpage);
+    }
+
+    ui.column()
+        .w_fill()
+        .gap(SPACE_2)
+        .children(|ui| {
+            ui.text("模板库")
+                .text_size(TEXT_SECTION)
+                .text_color(tokens.text);
+            ui.row().w_fill().gap(SPACE_2).children(|ui| {
+                if ui.button("新建模板").aria_label("新建模板按钮").clicked() {
+                    state.requests.push(TemplateRequest::BeginNew);
+                }
+                if ui.button("刷新列表").aria_label("刷新模板列表").clicked() {
+                    state.requests.push(TemplateRequest::OpenSubpage);
+                }
+            });
+
+            if let Some(message) = &state.message {
+                ui.text(message.as_str())
+                    .text_size(TEXT_CAPTION)
+                    .text_color(tokens.text_muted);
+            }
+
+            for item in &state.items {
+                let is_default = if item.choice.is_builtin() {
+                    state.default_template.is_none()
+                        || state.default_template.as_deref() == Some(BUILTIN_TEMPLATE_NAME)
+                } else {
+                    state.default_template.as_deref() == Some(item.name.as_str())
+                };
+                let mut badges = String::new();
+                if item.choice.is_builtin() {
+                    badges.push_str("［内置默认］");
+                }
+                if is_default {
+                    badges.push_str("［默认］");
+                }
+                if !item.is_valid() {
+                    badges.push_str("［校验不通过］");
+                }
+
+                ui.column().w_fill().gap(SPACE_1).pt(SPACE_1).children(|ui| {
+                    ui.text(format!("{}{}", item.name, badges))
+                        .text_size(TEXT_BODY)
+                        .text_color(tokens.text);
+
+                    if let TemplateStatus::Invalid(errors) = &item.status {
+                        for err in errors {
+                            ui.text(err.to_string())
+                                .text_size(TEXT_CAPTION)
+                                .text_color(tokens.error);
+                        }
+                    }
+
+                    ui.row().w_fill().gap(SPACE_1).children(|ui| {
+                        if item.is_valid() {
+                            let label = if is_default { "已是默认" } else { "设为默认" };
+                            if ui
+                                .button(label)
+                                .disabled(is_default)
+                                .aria_label(format!("设为默认:{}", item.name))
+                                .clicked()
+                            {
+                                state.requests.push(TemplateRequest::SetDefault {
+                                    choice: item.choice.clone(),
+                                });
+                            }
+                        }
+                        if !item.choice.is_builtin() {
+                            let edit_label = if item.is_valid() { "编辑" } else { "编辑后保存" };
+                            if ui
+                                .button(edit_label)
+                                .aria_label(format!("编辑:{}", item.name))
+                                .clicked()
+                            {
+                                state.requests.push(TemplateRequest::EditItem {
+                                    name: item.name.clone(),
+                                });
+                            }
+                            if item.is_valid()
+                                && ui
+                                    .button("重命名")
+                                    .aria_label(format!("重命名:{}", item.name))
+                                    .clicked()
+                            {
+                                state.requests.push(TemplateRequest::BeginRename {
+                                    name: item.name.clone(),
+                                });
+                            }
+                            if ui
+                                .button("删除")
+                                .danger()
+                                .aria_label(format!("删除:{}", item.name))
+                                .clicked()
+                            {
+                                state.requests.push(TemplateRequest::BeginDelete {
+                                    name: item.name.clone(),
+                                });
+                            }
+                        }
+                    });
+                });
+            }
+
+            show_template_field_editor(ui, state, tokens);
+        });
+}
+
+/// 模板库的名称对话框与删除确认框。
+pub fn show_template_dialogs(ui: &mut Ui<'_>, state: &mut TemplatesUi, tokens: &Tokens) {
+    if state.open_name_dialog {
+        state.open_name_dialog = false;
+        ui.open_dialog(TEMPLATE_NAME_DIALOG_KEY);
+    } else if state.name_dialog.is_none() && ui.is_dialog_open(TEMPLATE_NAME_DIALOG_KEY) {
+        ui.close_dialog(TEMPLATE_NAME_DIALOG_KEY);
+    }
+    let mut submit = false;
+    let mut cancel = false;
+    ui.dialog(TEMPLATE_NAME_DIALOG_KEY)
+        .title(
+            state
+                .name_dialog
+                .as_ref()
+                .map(|d| d.title())
+                .unwrap_or("模板名称"),
+        )
+        .children(|ui| {
+            let Some(dialog) = state.name_dialog.as_mut() else {
+                ui.text("对话框已关闭");
+                return;
+            };
+            ui.field("模板名（不含 .toml 扩展名）").children(|ui| {
+                ui.text_input(&mut dialog.name)
+                    .aria_label("模板名称输入")
+                    .w_fill()
+                    .autofocus();
+            });
+            if let Some(err) = &dialog.error {
+                ui.text(err.as_str())
+                    .text_size(TEXT_CAPTION)
+                    .text_color(tokens.error);
+            }
+            ui.row()
+                .w_fill()
+                .pt(SPACE_2)
+                .gap(SPACE_2)
+                .justify_end()
+                .children(|ui| {
+                    if ui.button("取消").aria_label("取消模板名").clicked() {
+                        cancel = true;
+                    }
+                    let ok_label = match dialog.mode {
+                        NameDialogMode::New => "开始编辑",
+                        NameDialogMode::SaveAs => "另存",
+                        NameDialogMode::Rename { .. } => "确认重命名",
+                    };
+                    if ui.button(ok_label).primary().aria_label("确认模板名称").clicked() {
+                        submit = true;
+                    }
+                });
+        });
+    if submit {
+        state.requests.push(TemplateRequest::SubmitNameDialog);
+    }
+    if cancel {
+        state.close_name_dialog();
+        ui.close_dialog(TEMPLATE_NAME_DIALOG_KEY);
+    }
+
+    if state.open_delete_dialog {
+        state.open_delete_dialog = false;
+        ui.open_dialog(TEMPLATE_DELETE_DIALOG_KEY);
+    }
+    if let Some(name) = state.delete_target.clone()
+        && ui.is_dialog_open(TEMPLATE_DELETE_DIALOG_KEY)
+    {
+        let confirmed = ui
+            .alert_dialog(TEMPLATE_DELETE_DIALOG_KEY, format!("删除模板「{name}」？"))
+            .description("删除后无法恢复。若它是默认导出模板，默认设置会一并清除。")
+            .confirm("确认删除")
+            .cancel("取消")
+            .danger()
+            .confirmed();
+        if confirmed {
+            state.requests.push(TemplateRequest::ConfirmDelete { name: name.clone() });
+        }
+        if !ui.is_dialog_open(TEMPLATE_DELETE_DIALOG_KEY) {
+            state.delete_target = None;
+        }
+    } else if state.delete_target.is_some() {
+        state.delete_target = None;
+    }
+}

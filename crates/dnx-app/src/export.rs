@@ -23,17 +23,22 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use std::fmt;
+
 use dnx_core::{
-    Diagnostic, Document, FontFamilies, Level, Meta, OutputCaps, Spec, Span, Template,
+    Align, Diagnostic, Document, FontFamilies, Level, Meta, OutputCaps, Spec, Span, Template,
+    TemplateFonts, TemplatePage, TemplatePageNumber, TemplateStyle, TemplateStyles,
 };
 use dnx_doc::{
     BUILTIN_TEMPLATE_NAME, DocError, TemplateError, load_font_config, load_fonts, load_meta,
-    load_template, number, parse, template_path, to_spec, validate, validate_template,
+    load_template, number, parse, save_template, template_name_problem, template_path, to_spec,
+    validate, validate_template,
 };
 use dnx_docx::render;
 use dnx_vcs::{ObjectId, Repository, VcsError};
 
 use crate::autosave::SaveError;
+use crate::settings::{AppSettings, SettingsError, load_settings, save_settings};
 
 /// 阶段 1 / 阶段 4 前的输出能力：表格与图片都还不支持，由校验期拦下
 /// （与 `dnx-cli`、编辑区同一口径）。
@@ -112,6 +117,9 @@ pub fn list_templates(dir: &Path) -> Vec<TemplateEntry> {
         })
         .filter_map(|path| {
             let name = path.file_stem()?.to_str()?.to_owned();
+            if name == BUILTIN_TEMPLATE_NAME {
+                return None;
+            }
             Some((name, path))
         })
         .collect();
@@ -130,6 +138,639 @@ pub fn list_templates(dir: &Path) -> Vec<TemplateEntry> {
             }
         })
         .collect()
+}
+
+// ============================================================================
+// S4.8 模板库：列表、五项操作与字段表单（编排层，不依赖 cpui）
+// ============================================================================
+
+/// 模板库列表里一条模板的状态。
+#[derive(Debug, Clone, PartialEq)]
+pub enum TemplateStatus {
+    /// 内置默认模板 `标准公文`（纯代码内置，不在磁盘上）。
+    Builtin,
+    /// 加载与校验都通过；携带解析出的 `Template` 供编辑器载入。
+    Available(Box<Template>),
+    /// 加载或校验不通过；照常列出并带原因。
+    Invalid(Vec<TemplateError>),
+}
+
+impl TemplateStatus {
+    /// 是否通过校验（内置默认模板恒为通过）。
+    pub fn is_valid(&self) -> bool {
+        !matches!(self, Self::Invalid(_))
+    }
+}
+
+/// 模板库列表里的一项（§3.2）：第一项固定是内置默认模板。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TemplateListItem {
+    /// 模板名（不含 `.toml`）。
+    pub name: String,
+    /// 选中它时的取值。
+    pub choice: TemplateChoice,
+    /// 内置 / 可用 / 不合法。
+    pub status: TemplateStatus,
+}
+
+impl TemplateListItem {
+    /// 是否通过校验。
+    pub fn is_valid(&self) -> bool {
+        self.status.is_valid()
+    }
+}
+
+/// 读模板库列表（不缓存，核心管线 §7）：
+///
+/// - 第一项固定是内置默认模板 `标准公文`（纯代码内置）；
+/// - 其余是目录下的 `*.toml`，按模板名的 UTF-8 字节序（Rust `String` 的 `Ord`）升序；
+/// - 目录不存在视为没有自定义模板；非 `.toml` 文件与名为 `标准公文.toml` 的文件不出现。
+pub fn template_library_list(dir: &Path) -> Vec<TemplateListItem> {
+    let mut list = vec![TemplateListItem {
+        name: BUILTIN_TEMPLATE_NAME.to_owned(),
+        choice: TemplateChoice::Builtin,
+        status: TemplateStatus::Builtin,
+    }];
+    list.extend(list_templates(dir).into_iter().map(|entry| {
+        let status = if entry.is_valid() {
+            let template = template_path(dir, &entry.name)
+                .map_err(|_| ())
+                .and_then(|path| load_template(&path).map_err(|_| ()))
+                .ok();
+            match template {
+                Some(template) => TemplateStatus::Available(Box::new(template)),
+                None => TemplateStatus::Invalid(vec![TemplateError::Unreadable {
+                    path: dir.join(format!("{}.toml", entry.name)),
+                    reason: "模板文件读取后状态不一致".to_owned(),
+                }]),
+            }
+        } else {
+            TemplateStatus::Invalid(entry.errors)
+        };
+        TemplateListItem {
+            name: entry.name,
+            choice: entry.choice,
+            status,
+        }
+    }));
+    list
+}
+
+/// 模板库操作失败的原因（界面原样显示 `Display` 文案与逐条错误）。
+#[derive(Debug)]
+pub enum TemplateOpError {
+    /// 模板名不合法或目标已存在或不允许对内建模板做此操作。
+    Name(String),
+    /// 取值校验或加载不通过（逐条列出）。
+    Validation(Vec<TemplateError>),
+    /// 输入框里的文本不是数值。
+    Input(String),
+    /// 文件改名 / 删除 / 建目录等 IO 失败。
+    Io(String),
+    /// `ui.toml` 读写失败（显示原因原文）。
+    Settings(SettingsError),
+}
+
+impl fmt::Display for TemplateOpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Name(msg) | Self::Io(msg) | Self::Input(msg) => write!(f, "{msg}"),
+            Self::Validation(errors) => {
+                write!(f, "模板校验未通过（未写盘）：")?;
+                for (index, err) in errors.iter().enumerate() {
+                    if index == 0 {
+                        write!(f, "{err}")?;
+                    } else {
+                        write!(f, "；{err}")?;
+                    }
+                }
+                Ok(())
+            }
+            Self::Settings(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for TemplateOpError {}
+
+impl From<SettingsError> for TemplateOpError {
+    fn from(err: SettingsError) -> Self {
+        Self::Settings(err)
+    }
+}
+
+/// 模板名 → `<目录>/<名字>.toml`（名字越界时返回 `None`）。
+pub fn template_path_checked(dir: &Path, name: &str) -> Option<PathBuf> {
+    template_path(dir, name).ok()
+}
+
+/// 校验一个自定义模板名（非内置名）并给出目标路径；目标已存在时报错。
+fn new_template_target(dir: &Path, name: &str) -> Result<PathBuf, TemplateOpError> {
+    if name == BUILTIN_TEMPLATE_NAME {
+        return Err(TemplateOpError::Name(format!(
+            "「{BUILTIN_TEMPLATE_NAME}」是内置默认模板名，不能用作自定义模板名"
+        )));
+    }
+    if let Some(reason) = template_name_problem(name) {
+        return Err(TemplateOpError::Name(format!(
+            "模板名「{name}」不能用：{reason}"
+        )));
+    }
+    let path = dir
+        .join(format!("{name}.toml"));
+    if path.exists() {
+        return Err(TemplateOpError::Name(format!(
+            "模板「{name}」已存在，请换一个名字"
+        )));
+    }
+    Ok(path)
+}
+
+/// "新建"第一步：只校验名字与目标不存在，**不写盘**；返回编辑器应载入的表单。
+///
+/// 取值从内置默认模板起步（全部字段为空，即全部走默认值，公文版式规范 §11.1）。
+pub fn prepare_new_template(dir: &Path, name: &str) -> Result<TemplateForm, TemplateOpError> {
+    new_template_target(dir, name)?;
+    Ok(TemplateForm::from_template(&Template::default()))
+}
+
+/// 新建模板落盘（作者点"保存"时调用）：名字规则同上，经 `save_template` 先校验再原子写。
+pub fn create_template(dir: &Path, name: &str, form: &TemplateForm) -> Result<Template, TemplateOpError> {
+    let path = new_template_target(dir, name)?;
+    save_new_template_at(&path, form)
+}
+
+fn save_new_template_at(path: &Path, form: &TemplateForm) -> Result<Template, TemplateOpError> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| TemplateOpError::Io(format!("建不出模板目录 {}：{err}", parent.display())))?;
+    }
+    let template = form.to_template()?;
+    save_template(path, &template).map_err(TemplateOpError::Validation)?;
+    Ok(template)
+}
+
+/// 把当前编辑中的取值另存为新名字（立即写盘，经 `save_template`）；返回新模板。
+pub fn save_as_template(
+    dir: &Path,
+    new_name: &str,
+    form: &TemplateForm,
+) -> Result<Template, TemplateOpError> {
+    let path = new_template_target(dir, new_name)?;
+    save_new_template_at(&path, form)
+}
+
+/// 保存已存在的模板（"编辑后保存"）：目标路径必须是合法的非内置模板名；
+/// 失败时 `save_template` 不写盘，原文件逐字节不变。
+pub fn save_existing_template(path: &Path, form: &TemplateForm) -> Result<Template, TemplateOpError> {
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    if name == BUILTIN_TEMPLATE_NAME {
+        return Err(TemplateOpError::Name(format!(
+            "「{BUILTIN_TEMPLATE_NAME}」是内置默认模板，不在磁盘上保存"
+        )));
+    }
+    let template = form.to_template()?;
+    save_template(path, &template).map_err(TemplateOpError::Validation)?;
+    Ok(template)
+}
+
+/// 重命名结果：新名字与改名后读到的 `ui.toml` 默认模板值（未改名默认模板则为 `None` 或原值）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameOutcome {
+    /// 改名后的模板名。
+    pub new_name: String,
+    /// 改名后生效的 `default_template`（用于同步内存中的设置）。
+    pub default_template: Option<String>,
+}
+
+/// 重命名模板文件：目标名规则同新建且不得已存在；若原名是 `ui.toml` 的默认模板，
+/// 同步写 `ui.toml` 的 `default_template`。`ui.toml` 写失败时回滚文件名，保证两者都不变。
+pub fn rename_template(
+    dir: &Path,
+    settings_path: &Path,
+    old_name: &str,
+    new_name: &str,
+) -> Result<RenameOutcome, TemplateOpError> {
+    if old_name == BUILTIN_TEMPLATE_NAME {
+        return Err(TemplateOpError::Name(format!(
+            "内置默认模板「{BUILTIN_TEMPLATE_NAME}」不可重命名"
+        )));
+    }
+    let old_path = template_path(dir, old_name).map_err(TemplateOpError::Name)?;
+    if !old_path.is_file() {
+        return Err(TemplateOpError::Name(format!("模板「{old_name}」不存在")));
+    }
+    if old_name == new_name {
+        return Err(TemplateOpError::Name("新模板名与原模板名相同".to_owned()));
+    }
+    let new_path = new_template_target(dir, new_name)?;
+
+    let mut settings = match load_settings(settings_path) {
+        Ok(settings) => settings,
+        Err(SettingsError::NotFound { .. }) => AppSettings::default(),
+        Err(err) => return Err(TemplateOpError::Settings(err)),
+    };
+    let was_default = settings.default_template.as_deref() == Some(old_name);
+
+    std::fs::rename(&old_path, &new_path).map_err(|err| {
+        TemplateOpError::Io(format!("把「{old_name}」改名为「{new_name}」失败：{err}"))
+    })?;
+
+    if was_default {
+        settings.default_template = Some(new_name.to_owned());
+        if let Err(err) = save_settings(settings_path, &settings) {
+            let _ = std::fs::rename(&new_path, &old_path);
+            return Err(TemplateOpError::Settings(err));
+        }
+    }
+    Ok(RenameOutcome {
+        new_name: new_name.to_owned(),
+        default_template: settings.default_template,
+    })
+}
+
+/// 删除自定义模板：删除文件；若它是默认模板，清掉 `ui.toml` 的 `default_template`。
+/// 内置默认模板无删除入口，调用即报错。
+pub fn delete_template(
+    dir: &Path,
+    settings_path: &Path,
+    name: &str,
+) -> Result<Option<String>, TemplateOpError> {
+    if name == BUILTIN_TEMPLATE_NAME {
+        return Err(TemplateOpError::Name(format!(
+            "内置默认模板「{BUILTIN_TEMPLATE_NAME}」不可删除"
+        )));
+    }
+    let path = template_path(dir, name).map_err(TemplateOpError::Name)?;
+    if !path.is_file() {
+        return Err(TemplateOpError::Name(format!("模板「{name}」不存在")));
+    }
+    std::fs::remove_file(&path)
+        .map_err(|err| TemplateOpError::Io(format!("删除模板「{name}」失败：{err}")))?;
+
+    let settings = match load_settings(settings_path) {
+        Ok(settings) => settings,
+        Err(SettingsError::NotFound { .. }) => AppSettings::default(),
+        Err(err) => return Err(TemplateOpError::Settings(err)),
+    };
+    let mut next = settings;
+    if next.default_template.as_deref() == Some(name) {
+        next.default_template = None;
+        save_settings(settings_path, &next)?;
+    }
+    Ok(next.default_template)
+}
+
+/// 设为默认：写 `ui.toml` 的 `default_template`；对内置默认模板执行即清掉这个键。
+/// 指向不合法的自定义模板时拒绝（不合法模板不能设为默认）。返回新的 `default_template`。
+pub fn set_default_template(
+    dir: &Path,
+    settings_path: &Path,
+    choice: &TemplateChoice,
+) -> Result<Option<String>, TemplateOpError> {
+    let default_template = match choice {
+        TemplateChoice::Builtin => None,
+        TemplateChoice::Named(name) => {
+            let path = template_path(dir, name).map_err(TemplateOpError::Name)?;
+            if name == BUILTIN_TEMPLATE_NAME || !path.is_file() {
+                return Err(TemplateOpError::Name(format!(
+                    "模板「{name}」不存在或不是自定义模板"
+                )));
+            }
+            let template = load_template(&path).map_err(TemplateOpError::Validation)?;
+            let errors = validate_template(&template);
+            if !errors.is_empty() {
+                return Err(TemplateOpError::Validation(errors));
+            }
+            Some(name.clone())
+        }
+    };
+    let mut settings = match load_settings(settings_path) {
+        Ok(settings) => settings,
+        Err(SettingsError::NotFound { .. }) => AppSettings::default(),
+        Err(err) => return Err(TemplateOpError::Settings(err)),
+    };
+    settings.default_template = default_template.clone();
+    save_settings(settings_path, &settings)?;
+    Ok(default_template)
+}
+
+/// 对齐下拉的一项中文标签对应的 TOML 字面量（供 UI 下拉构造与测试核对）。
+pub fn align_literal(align: Option<Align>) -> &'static str {
+    match align {
+        None => "默认",
+        Some(Align::Left) => "左对齐",
+        Some(Align::Center) => "居中",
+        Some(Align::Right) => "右对齐",
+        Some(Align::Justify) => "两端对齐",
+    }
+}
+
+/// 下拉框的可选对齐项：留空（走默认）或四种对齐之一。
+pub const ALIGN_OPTIONS: [Option<Align>; 5] = [
+    None,
+    Some(Align::Left),
+    Some(Align::Center),
+    Some(Align::Right),
+    Some(Align::Justify),
+];
+
+fn num_text(value: Option<f64>) -> String {
+    match value {
+        None => String::new(),
+        Some(v) if v.fract() == 0.0 && v.is_finite() && v.abs() < 1e15 => {
+            format!("{v:.0}")
+        }
+        Some(v) => format!("{v}"),
+    }
+}
+
+fn parse_num(label: &str, text: &str) -> Result<Option<f64>, TemplateOpError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.parse::<f64>() {
+        Ok(v) if v.is_finite() => Ok(Some(v)),
+        _ => Err(TemplateOpError::Input(format!(
+            "{label} 的取值「{text}」不是有效数值"
+        ))),
+    }
+}
+
+fn str_opt(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(text.to_owned())
+    }
+}
+
+/// 字段编辑器的表单模型（编排层，不依赖 cpui）。
+///
+/// 所有数值字段都用 `String` 保存原始输入：空串表示"不写这个键，走默认值"，
+/// 非空非数在点"保存"时给出可读原因。范围与默认值由 `dnx_doc::TEMPLATE_RANGES`
+/// 与 `dnx_doc::template_range_default` 提供，界面不抄数字。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TemplateForm {
+    /// 模板名（编辑目标的名字或新名字提示）。
+    pub target_name: Option<String>,
+    /// 保存时覆盖的已有文件（重命名后 / 编辑不合法文件时指向原文件）。
+    pub target_path: Option<PathBuf>,
+    /// 是否尚未在磁盘上存在（新建未保存）。
+    pub is_new: bool,
+    /// 当前文件本身不合法、编辑器以默认取值载入（保存成功后覆盖原文件）。
+    pub loaded_from_invalid: bool,
+    /// `[page] margin_top_mm`。
+    pub margin_top_mm: String,
+    /// `[page] margin_bottom_mm`。
+    pub margin_bottom_mm: String,
+    /// `[page] margin_left_mm`。
+    pub margin_left_mm: String,
+    /// `[page] margin_right_mm`。
+    pub margin_right_mm: String,
+    /// `[page] footer_mm`。
+    pub footer_mm: String,
+    /// `[page] line_pt`。
+    pub line_pt: String,
+    /// `[fonts] xiao_biao_song`。
+    pub font_xiao_biao_song: String,
+    /// `[fonts] fang_song`。
+    pub font_fang_song: String,
+    /// `[fonts] hei_ti`。
+    pub font_hei_ti: String,
+    /// `[fonts] kai_ti`。
+    pub font_kai_ti: String,
+    /// `[fonts] song_ti`。
+    pub font_song_ti: String,
+    /// `[styles.title] size_pt`。
+    pub title_size_pt: String,
+    /// `[styles.title] align`。
+    pub title_align: Option<Align>,
+    /// `[styles.body] size_pt`。
+    pub body_size_pt: String,
+    /// `[styles.body] align`。
+    pub body_align: Option<Align>,
+    /// `[styles.body] indent_chars`。
+    pub body_indent_chars: String,
+    /// `[styles.heading1] size_pt`。
+    pub heading1_size_pt: String,
+    /// `[styles.heading1] align`。
+    pub heading1_align: Option<Align>,
+    /// `[styles.heading2] size_pt`。
+    pub heading2_size_pt: String,
+    /// `[styles.heading2] align`。
+    pub heading2_align: Option<Align>,
+    /// `[styles.heading3] size_pt`。
+    pub heading3_size_pt: String,
+    /// `[styles.heading3] align`。
+    pub heading3_align: Option<Align>,
+    /// `[styles.heading4] size_pt`。
+    pub heading4_size_pt: String,
+    /// `[styles.heading4] align`。
+    pub heading4_align: Option<Align>,
+    /// `[styles.signature] size_pt`。
+    pub signature_size_pt: String,
+    /// `[styles.signature] align`。
+    pub signature_align: Option<Align>,
+    /// `[styles.date] size_pt`。
+    pub date_size_pt: String,
+    /// `[styles.date] align`。
+    pub date_align: Option<Align>,
+    /// `[page_number] size_pt`。
+    pub page_number_size_pt: String,
+    /// `[page_number] odd_align`。
+    pub page_number_odd_align: Option<Align>,
+    /// `[page_number] even_align`。
+    pub page_number_even_align: Option<Align>,
+    /// `[page_number] inset_chars`。
+    pub page_number_inset_chars: String,
+    /// `[page_number] format`。
+    pub page_number_format: String,
+    /// `[page_number] restart_per_section`。
+    pub page_number_restart_per_section: bool,
+}
+
+impl TemplateForm {
+    /// 从 `Template` 载入表单（全部 `None` 时输入框留空）。
+    pub fn from_template(template: &Template) -> Self {
+        let page = template.page.clone().unwrap_or_default();
+        let fonts = template.fonts.clone().unwrap_or_default();
+        let styles = template.styles.clone().unwrap_or_default();
+        let pn = template.page_number.clone().unwrap_or_default();
+        let style = |s: Option<TemplateStyle>| s.unwrap_or_default();
+        let (ts, ta) = {
+            let s = style(styles.title);
+            (s.size_pt, s.align)
+        };
+        let (bs, ba, bi) = {
+            let s = style(styles.body);
+            (s.size_pt, s.align, s.indent_chars)
+        };
+        let h1 = style(styles.heading1);
+        let h2 = style(styles.heading2);
+        let h3 = style(styles.heading3);
+        let h4 = style(styles.heading4);
+        let sig = style(styles.signature);
+        let dt = style(styles.date);
+        Self {
+            target_name: None,
+            target_path: None,
+            is_new: false,
+            loaded_from_invalid: false,
+            margin_top_mm: num_text(page.margin_top_mm),
+            margin_bottom_mm: num_text(page.margin_bottom_mm),
+            margin_left_mm: num_text(page.margin_left_mm),
+            margin_right_mm: num_text(page.margin_right_mm),
+            footer_mm: num_text(page.footer_mm),
+            line_pt: num_text(page.line_pt),
+            font_xiao_biao_song: fonts.xiao_biao_song.unwrap_or_default(),
+            font_fang_song: fonts.fang_song.unwrap_or_default(),
+            font_hei_ti: fonts.hei_ti.unwrap_or_default(),
+            font_kai_ti: fonts.kai_ti.unwrap_or_default(),
+            font_song_ti: fonts.song_ti.unwrap_or_default(),
+            title_size_pt: num_text(ts),
+            title_align: ta,
+            body_size_pt: num_text(bs),
+            body_align: ba,
+            body_indent_chars: num_text(bi),
+            heading1_size_pt: num_text(h1.size_pt),
+            heading1_align: h1.align,
+            heading2_size_pt: num_text(h2.size_pt),
+            heading2_align: h2.align,
+            heading3_size_pt: num_text(h3.size_pt),
+            heading3_align: h3.align,
+            heading4_size_pt: num_text(h4.size_pt),
+            heading4_align: h4.align,
+            signature_size_pt: num_text(sig.size_pt),
+            signature_align: sig.align,
+            date_size_pt: num_text(dt.size_pt),
+            date_align: dt.align,
+            page_number_size_pt: num_text(pn.size_pt),
+            page_number_odd_align: pn.odd_align,
+            page_number_even_align: pn.even_align,
+            page_number_inset_chars: num_text(pn.inset_chars),
+            page_number_format: pn.format.unwrap_or_default(),
+            page_number_restart_per_section: pn.restart_per_section.unwrap_or(false),
+        }
+    }
+
+    /// 转成 `Template`（解析数值输入；非空非数报错）。
+    pub fn to_template(&self) -> Result<Template, TemplateOpError> {
+        let style = |size: &str, align: Option<Align>, label: &str| -> Result<TemplateStyle, TemplateOpError> {
+            let size = parse_num(label, size)?;
+            Ok(TemplateStyle {
+                size_pt: size,
+                align,
+                indent_chars: None,
+            })
+        };
+        let title = style(&self.title_size_pt, self.title_align, "标题字号")?;
+        let body_size = parse_num("正文字号", &self.body_size_pt)?;
+        let body = TemplateStyle {
+            size_pt: body_size,
+            align: self.body_align,
+            indent_chars: parse_num("正文首行缩进", &self.body_indent_chars)?,
+        };
+        let h1 = style(&self.heading1_size_pt, self.heading1_align, "一级标题字号")?;
+        let h2 = style(&self.heading2_size_pt, self.heading2_align, "二级标题字号")?;
+        let h3 = style(&self.heading3_size_pt, self.heading3_align, "三级标题字号")?;
+        let h4 = style(&self.heading4_size_pt, self.heading4_align, "四级标题字号")?;
+        let sig = style(&self.signature_size_pt, self.signature_align, "署名字号")?;
+        let dt = style(&self.date_size_pt, self.date_align, "成文日期字号")?;
+
+        let page = TemplatePage {
+            margin_top_mm: parse_num("上边距", &self.margin_top_mm)?,
+            margin_bottom_mm: parse_num("下边距", &self.margin_bottom_mm)?,
+            margin_left_mm: parse_num("左边距", &self.margin_left_mm)?,
+            margin_right_mm: parse_num("右边距", &self.margin_right_mm)?,
+            footer_mm: parse_num("页脚距", &self.footer_mm)?,
+            line_pt: parse_num("行距", &self.line_pt)?,
+        };
+        let fonts = TemplateFonts {
+            xiao_biao_song: str_opt(&self.font_xiao_biao_song),
+            fang_song: str_opt(&self.font_fang_song),
+            hei_ti: str_opt(&self.font_hei_ti),
+            kai_ti: str_opt(&self.font_kai_ti),
+            song_ti: str_opt(&self.font_song_ti),
+        };
+        let pn = TemplatePageNumber {
+            size_pt: parse_num("页码字号", &self.page_number_size_pt)?,
+            odd_align: self.page_number_odd_align,
+            even_align: self.page_number_even_align,
+            inset_chars: parse_num("页码空一字", &self.page_number_inset_chars)?,
+            format: str_opt(&self.page_number_format),
+            restart_per_section: if self.page_number_restart_per_section {
+                Some(true)
+            } else {
+                None
+            },
+        };
+        let any_page = page.margin_top_mm.is_some()
+            || page.margin_bottom_mm.is_some()
+            || page.margin_left_mm.is_some()
+            || page.margin_right_mm.is_some()
+            || page.footer_mm.is_some()
+            || page.line_pt.is_some();
+        let any_fonts = fonts.xiao_biao_song.is_some()
+            || fonts.fang_song.is_some()
+            || fonts.hei_ti.is_some()
+            || fonts.kai_ti.is_some()
+            || fonts.song_ti.is_some();
+        let any_pn = pn.size_pt.is_some()
+            || pn.odd_align.is_some()
+            || pn.even_align.is_some()
+            || pn.inset_chars.is_some()
+            || pn.format.is_some()
+            || pn.restart_per_section.is_some();
+        let styles = TemplateStyles {
+            title: (title.size_pt.is_some() || title.align.is_some()).then_some(title),
+            body: (body.size_pt.is_some() || body.align.is_some() || body.indent_chars.is_some())
+                .then_some(body),
+            heading1: (h1.size_pt.is_some() || h1.align.is_some()).then_some(h1),
+            heading2: (h2.size_pt.is_some() || h2.align.is_some()).then_some(h2),
+            heading3: (h3.size_pt.is_some() || h3.align.is_some()).then_some(h3),
+            heading4: (h4.size_pt.is_some() || h4.align.is_some()).then_some(h4),
+            signature: (sig.size_pt.is_some() || sig.align.is_some()).then_some(sig),
+            date: (dt.size_pt.is_some() || dt.align.is_some()).then_some(dt),
+        };
+        let any_styles = styles.title.is_some()
+            || styles.body.is_some()
+            || styles.heading1.is_some()
+            || styles.heading2.is_some()
+            || styles.heading3.is_some()
+            || styles.heading4.is_some()
+            || styles.signature.is_some()
+            || styles.date.is_some();
+
+        Ok(Template {
+            page: any_page.then_some(page),
+            fonts: any_fonts.then_some(fonts),
+            styles: any_styles.then_some(styles),
+            page_number: any_pn.then_some(pn),
+        })
+    }
+
+    /// 当前字段对应的数值越界原因（供界面把输入框标成错误态；关系校验在保存时做）。
+    pub fn field_range_error(key: &str, text: &str) -> Option<String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let range = dnx_doc::template_range(key)?;
+        match trimmed.parse::<f64>() {
+            Ok(value) if value >= range.min && value <= range.max => None,
+            Ok(_) => Some(format!(
+                "{} 应在 {} ~ {} {} 之间",
+                range.label, range.min, range.max, range.unit
+            )),
+            Err(_) => Some(format!("{} 须为数值（{} ~ {}）", range.label, range.min, range.max)),
+        }
+    }
 }
 
 /// 按 §3.1 的规则决定导出用哪个模板。
@@ -1062,6 +1703,193 @@ mod tests {
         assert_eq!(default_file_name("关于做好2026年度工作的通知"), "关于做好2026年度工作的通知.docx");
         assert_eq!(default_file_name("  "), "未命名公文.docx");
         assert_eq!(default_file_name("A/B:C*D"), "A_B_C_D.docx");
+    }
+
+    // ---- S4.8 §4 编排层单元测试 ----
+
+    #[test]
+    fn s4_8_template_library_list_has_builtin_first_and_invalid_entries_with_reasons() {
+        let fx = fixture("s48-list", CLEAN_BODY);
+        // 目录不存在时也只有内置默认模板。
+        let empty = template_library_list(&fx.dir.join("no-such-dir"));
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].name, BUILTIN_TEMPLATE_NAME);
+        assert!(matches!(empty[0].status, TemplateStatus::Builtin));
+
+        std::fs::write(fx.templates.join("甲模板.toml"), "[page]\nmargin_top_mm = 40\n").unwrap();
+        std::fs::write(fx.templates.join("越界模板.toml"), "[page]\nline_pt = 999\n").unwrap();
+        std::fs::write(fx.templates.join("坏语法.toml"), "[page\nmargin_top_mm = ").unwrap();
+        std::fs::write(fx.templates.join("说明.txt"), "不是模板").unwrap();
+        std::fs::write(fx.templates.join("标准公文.toml"), "[page]\nline_pt = 20\n").unwrap();
+
+        let list = template_library_list(&fx.templates);
+        let names: Vec<&str> = list.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![BUILTIN_TEMPLATE_NAME, "坏语法", "甲模板", "越界模板"],
+            "第一项是内置默认，其余按 UTF-8 字节序且不含非 .toml 与保留名"
+        );
+        assert!(matches!(list[0].status, TemplateStatus::Builtin));
+        match &list[2].status {
+            TemplateStatus::Available(t) => assert_eq!(t.page.as_ref().unwrap().margin_top_mm, Some(40.0)),
+            other => panic!("甲模板应可用：{other:?}"),
+        }
+        match &list[1].status {
+            TemplateStatus::Invalid(errors) => assert!(!errors.is_empty()),
+            other => panic!("坏语法应不合法：{other:?}"),
+        }
+        match &list[3].status {
+            TemplateStatus::Invalid(errors) => {
+                assert!(errors.iter().any(|e| matches!(e, TemplateError::OutOfRange { .. })), "{errors:?}");
+            }
+            other => panic!("越界模板应不合法：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn s4_8_prepare_new_rejects_bad_names_and_existing_targets_without_writing() {
+        let fx = fixture("s48-new", CLEAN_BODY);
+        for bad in ["a/b", "a\\b", "..", "x.toml", ""] {
+            assert!(prepare_new_template(&fx.templates, bad).is_err(), "{bad} 应拒绝");
+        }
+        assert!(prepare_new_template(&fx.templates, BUILTIN_TEMPLATE_NAME).is_err());
+
+        // 目录不存在时新建不落盘，保存时才建目录并写文件。
+        let nested = fx.dir.join("new-lib");
+        let form = prepare_new_template(&nested, "新建稿").unwrap();
+        assert!(!nested.join("新建稿.toml").exists(), "新建只开始编辑，不写盘");
+        let tpl = create_template(&nested, "新建稿", &form).unwrap();
+        assert_eq!(tpl, Template::default());
+        assert!(nested.join("新建稿.toml").is_file());
+
+        // 目标已存在：拒绝且原文件逐字节不变。
+        let existing = fx.templates.join("已存在.toml");
+        std::fs::write(&existing, b"[page]\nline_pt = 28\n# comment\n").unwrap();
+        let before = std::fs::read(&existing).unwrap();
+        assert!(prepare_new_template(&fx.templates, "已存在").is_err());
+        assert!(create_template(&fx.templates, "已存在", &form).is_err());
+        assert_eq!(std::fs::read(&existing).unwrap(), before);
+    }
+
+    #[test]
+    fn s4_8_saving_footer_ge_bottom_margin_leaves_file_byte_identical() {
+        let fx = fixture("s48-refuse", CLEAN_BODY);
+        let path = fx.templates.join("关系校验.toml");
+        let good = TemplateForm {
+            margin_bottom_mm: "35".to_owned(),
+            footer_mm: "24".to_owned(),
+            ..TemplateForm::from_template(&Template::default())
+        };
+        save_existing_template(&path, &good).expect("合法时应能保存");
+        let before = std::fs::read(&path).unwrap();
+
+        for (footer, bottom) in [("35", "35"), ("36", "35")] {
+            let mut bad = good.clone();
+            bad.footer_mm = footer.to_owned();
+            bad.margin_bottom_mm = bottom.to_owned();
+            let err = save_existing_template(&path, &bad).expect_err("页脚距 >= 下边距应拒绝");
+            assert!(err.to_string().contains("footer_mm"), "{err}");
+            assert_eq!(std::fs::read(&path).unwrap(), before, "拒绝后文件必须逐字节不变");
+        }
+    }
+
+    #[test]
+    fn s4_8_rename_and_delete_default_template_sync_ui_toml_and_roll_back_on_failure() {
+        let fx = fixture("s48-rename", CLEAN_BODY);
+        let ui_toml = fx.dir.join("ui.toml");
+        save_template(
+            &fx.templates.join("旧名.toml"),
+            &TemplateForm::from_template(&Template::default()).to_template().unwrap(),
+        )
+        .unwrap();
+        set_default_template(&fx.templates, &ui_toml, &TemplateChoice::Named("旧名".to_owned())).unwrap();
+
+        let out = rename_template(&fx.templates, &ui_toml, "旧名", "新名").unwrap();
+        assert_eq!(out.new_name, "新名");
+        assert_eq!(out.default_template.as_deref(), Some("新名"));
+        assert!(!fx.templates.join("旧名.toml").exists());
+        assert!(fx.templates.join("新名.toml").exists());
+        assert_eq!(load_settings(&ui_toml).unwrap().default_template.as_deref(), Some("新名"));
+
+        // 改名冲突：文件与 ui.toml 都不变。
+        std::fs::write(fx.templates.join("占用名.toml"), "x").unwrap();
+        assert!(rename_template(&fx.templates, &ui_toml, "新名", "占用名").is_err());
+        assert!(fx.templates.join("新名.toml").is_file());
+        assert_eq!(load_settings(&ui_toml).unwrap().default_template.as_deref(), Some("新名"));
+
+        // 重命名非默认模板不动 ui.toml 的 default_template。
+        std::fs::write(fx.templates.join("非默认.toml"), "[page]\nline_pt = 28\n").unwrap();
+        rename_template(&fx.templates, &ui_toml, "非默认", "非默认改名").unwrap();
+        assert_eq!(load_settings(&ui_toml).unwrap().default_template.as_deref(), Some("新名"));
+
+        // ui.toml 在改名时写失败（改成只读目录权限在 Windows 上不稳，改用同名临时冲突注入）：
+        // 直接把 ui.toml 父目录里塞同名目标不行（write_atomically 用 rename 覆盖），
+        // 改为用 load_settings 读不出（白名单外键）保证“两者都不变”分支。
+        std::fs::write(&ui_toml, "unknown_key = 1\n").unwrap();
+        assert!(rename_template(&fx.templates, &ui_toml, "新名", "回滚目标").is_err());
+        assert!(fx.templates.join("新名.toml").is_file());
+        assert!(!fx.templates.join("回滚目标.toml").exists());
+        assert_eq!(std::fs::read_to_string(&ui_toml).unwrap(), "unknown_key = 1\n");
+        save_settings(&ui_toml, &AppSettings { default_template: Some("新名".to_owned()), ..AppSettings::default() }).unwrap();
+
+        // 再设为默认，然后删除默认模板清掉 default_template。
+        set_default_template(&fx.templates, &ui_toml, &TemplateChoice::Named("新名".to_owned())).unwrap();
+        delete_template(&fx.templates, &ui_toml, "新名").unwrap();
+        assert!(!fx.templates.join("新名.toml").exists());
+        assert_eq!(load_settings(&ui_toml).unwrap().default_template, None);
+        assert!(delete_template(&fx.templates, &ui_toml, BUILTIN_TEMPLATE_NAME).is_err());
+    }
+
+    #[test]
+    fn s4_8_set_default_writes_ui_toml_and_builtin_clears_key_and_rejects_invalid() {
+        let fx = fixture("s48-default", CLEAN_BODY);
+        let ui_toml = fx.dir.join("ui.toml");
+        std::fs::write(fx.templates.join("自定义.toml"), "[page]\nmargin_top_mm = 40\n").unwrap();
+        std::fs::write(fx.templates.join("坏模板.toml"), "[page]\nline_pt = 999\n").unwrap();
+
+        let chosen = set_default_template(&fx.templates, &ui_toml, &TemplateChoice::Named("自定义".to_owned())).unwrap();
+        assert_eq!(chosen.as_deref(), Some("自定义"));
+        assert_eq!(load_settings(&ui_toml).unwrap().default_template.as_deref(), Some("自定义"));
+        assert_eq!(
+            resolve_template(load_settings(&ui_toml).unwrap().default_template.as_deref(), &fx.templates),
+            TemplateChoice::Named("自定义".to_owned())
+        );
+
+        // 不合法模板不能设为默认，ui.toml 保持原样。
+        assert!(set_default_template(&fx.templates, &ui_toml, &TemplateChoice::Named("坏模板".to_owned())).is_err());
+        assert_eq!(load_settings(&ui_toml).unwrap().default_template.as_deref(), Some("自定义"));
+
+        let cleared = set_default_template(&fx.templates, &ui_toml, &TemplateChoice::Builtin).unwrap();
+        assert_eq!(cleared, None);
+        assert_eq!(load_settings(&ui_toml).unwrap().default_template, None);
+        assert!(!std::fs::read_to_string(&ui_toml).unwrap().contains("default_template"));
+    }
+
+    #[test]
+    fn s4_8_template_form_round_trips_all_whitelisted_fields() {
+        let form = TemplateForm {
+            margin_top_mm: "36".into(),
+            footer_mm: "23".into(),
+            font_fang_song: "仿宋_GB2312".into(),
+            body_size_pt: "16".into(),
+            body_align: Some(Align::Justify),
+            body_indent_chars: "2".into(),
+            page_number_format: "— {n} —".into(),
+            page_number_restart_per_section: true,
+            ..TemplateForm::from_template(&Template::default())
+        };
+        let template = form.to_template().unwrap();
+        let back = TemplateForm::from_template(&template);
+        assert_eq!(back.margin_top_mm, "36");
+        assert_eq!(back.footer_mm, "23");
+        assert_eq!(back.font_fang_song, "仿宋_GB2312");
+        assert_eq!(back.body_size_pt, "16");
+        assert_eq!(back.body_align, Some(Align::Justify));
+        assert_eq!(back.body_indent_chars, "2");
+        assert_eq!(back.page_number_format, "— {n} —");
+        assert!(back.page_number_restart_per_section);
+        assert!(TemplateForm::field_range_error("margin_top_mm", "101").is_some());
+        assert!(TemplateForm::field_range_error("margin_top_mm", "0").is_none());
     }
 
     #[test]

@@ -4,9 +4,9 @@
 //! `parse → validate →（无 error 才）number → 抽大纲`。
 //! 解析、校验、编号只在缓冲区修订号变化后做一次，绝不每帧重算。
 //!
-//! 参数来源（S4.0 第 6 项）：`Spec` 与字体来自当前选中的模板；本步还没有模板选择，
-//! 先固定用 `Spec::standard()` 与启动时加载的 `FontSet`（S4.7 / S4.8 接上模板后只替换
-//! 这一个取值点并清零 `computed_revision` 强制重算一次，缓存逻辑不变）。
+//! 参数来源（S4.0 第 6 项、S4.8 §3.5）：《界面与交互规范》§3——实时校验用**当前选中的模板**
+//! 转换出的 `Spec`（默认 `Spec::standard()`）与经 `with_family_overrides` 得到的字体集；
+//! 切换模板由顶层 `DnxApp` 调 `DraftState::set_spec` 并 `invalidate()` 清零缓存强制重算。
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -67,6 +67,8 @@ pub struct DraftState {
     pub revision: u64,
     /// 上次重算对应的修订号（`None` 表示尚未重算过）。
     computed_revision: Option<u64>,
+    /// 实时校验所用的版式参数（当前选中模板经 `to_spec` 转换；默认内置标准参数）。
+    pub spec: Spec,
     /// 最近一次解析成功得到的未编号文档。
     pub document: Option<Document>,
     /// 解析失败时的错误消息（成功时 `None`）。
@@ -86,6 +88,7 @@ impl DraftState {
             buffer,
             revision: 1,
             computed_revision: None,
+            spec: Spec::standard(),
             document: None,
             parse_error: None,
             diagnostics: Vec::new(),
@@ -108,6 +111,14 @@ impl DraftState {
     /// 强制下一次 `recompute` 重算一次（属性变化后用；与修订号无关）。
     pub fn invalidate(&mut self) {
         self.computed_revision = None;
+    }
+
+    /// 更换实时校验用的 `Spec`（当前选中模板变了）；变化时同时作废缓存强制重算。
+    pub fn set_spec(&mut self, spec: Spec) {
+        if self.spec != spec {
+            self.spec = spec;
+            self.invalidate();
+        }
     }
 
     /// 修订号变化时重算一次并缓存；未变化时立即返回 `false`（不解析、不校验）。
@@ -141,8 +152,7 @@ impl DraftState {
             }
         };
 
-        let spec = Spec::standard();
-        let diagnostics = validate(&document, meta, &spec, Some(fonts), doc_dir, OUTPUT_CAPS);
+        let diagnostics = validate(&document, meta, &self.spec, Some(fonts), doc_dir, OUTPUT_CAPS);
         let has_error = diagnostics
             .iter()
             .any(|diagnostic| diagnostic.level == Level::Error);

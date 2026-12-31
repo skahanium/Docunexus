@@ -15,8 +15,8 @@ use crate::settings::ThemePreference;
 
 use super::editor::{EditorUi, show_editor};
 use super::inspector::{
-    HistoryPageArgs, HistoryUi, effective_title, show_history_page, show_meta_page,
-    show_settings_page,
+    HistoryPageArgs, HistoryUi, TemplatesUi, effective_title, show_history_page, show_meta_page,
+    show_settings_page, show_templates_page,
 };
 use super::sidebar::{
     OutlineView, ProjectWorkspace, SidebarState, UNTITLED_DOC_LABEL, show_sidebar,
@@ -45,6 +45,18 @@ pub struct ShellState {
     pub drawer_open: bool,
     /// 当前选中的抽屉标签页。
     pub drawer_tab: DrawerTab,
+    /// 设置抽屉内当前子页（常规 / 模板库）。
+    pub settings_subtab: SettingsSubtab,
+}
+
+/// 设置抽屉的两个子页（S4.8 §6.3.1：模板分区是设置页里专门的子页）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsSubtab {
+    /// 常规（主题、项目分区）。
+    #[default]
+    General,
+    /// 模板库（列表、五项操作与字段白名单编辑器）。
+    Templates,
 }
 
 impl Default for ShellState {
@@ -53,6 +65,7 @@ impl Default for ShellState {
             project_name: None,
             drawer_open: false,
             drawer_tab: DrawerTab::Meta,
+            settings_subtab: SettingsSubtab::General,
         }
     }
 }
@@ -103,6 +116,8 @@ pub struct ShellArgs<'a> {
     pub workspace_dirty: bool,
     /// 顶栏“导出”按钮是否可用（没有打开公文时不可用）。
     pub export_enabled: bool,
+    /// 模板库子页的界面状态。
+    pub templates: &'a mut TemplatesUi,
 }
 
 /// 合并正文、文档属性与项目属性的保存状态：任一失败即显示失败（取第一条原因）；
@@ -153,6 +168,7 @@ pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> Shel
         commit_blocked_reason,
         workspace_dirty,
         export_enabled,
+        templates,
     } = args;
     let mut outcome = ShellOutcome::default();
     // 顶栏与底部状态栏显示的保存状态（本帧渲染前快照；编辑器列可能在同一帧落盘）。
@@ -341,14 +357,39 @@ pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> Shel
                                         );
                                     }
                                     DrawerTab::Settings => {
-                                        let settings = show_settings_page(
-                                            ui,
-                                            theme_pref,
-                                            project_attrs.as_mut(),
-                                            tokens,
-                                        );
-                                        if settings.theme_changed.is_some() {
-                                            outcome.theme_changed = settings.theme_changed;
+                                        ui.row().w_fill().gap(SPACE_2).children(|ui| {
+                                            let general_btn = ui.button("常规").aria_label("设置子页常规");
+                                            let general_btn = if state.settings_subtab == SettingsSubtab::General { general_btn.primary() } else { general_btn };
+                                            if general_btn.clicked() {
+                                                state.settings_subtab = SettingsSubtab::General;
+                                                templates.refreshed_once = false;
+                                            }
+                                            let tpl_btn = ui.button("模板库").aria_label("设置子页模板库");
+                                            let tpl_btn = if state.settings_subtab == SettingsSubtab::Templates { tpl_btn.primary() } else { tpl_btn };
+                                            if tpl_btn.clicked() {
+                                                state.settings_subtab = SettingsSubtab::Templates;
+                                                templates.requests.push(
+                                                    super::inspector::TemplateRequest::OpenSubpage,
+                                                );
+                                            }
+                                        });
+                                        match state.settings_subtab {
+                                            SettingsSubtab::General => {
+                                                let settings = show_settings_page(
+                                                    ui,
+                                                    theme_pref,
+                                                    project_attrs.as_mut(),
+                                                    tokens,
+                                                );
+                                                if settings.theme_changed.is_some() {
+                                                    outcome.theme_changed = settings.theme_changed;
+                                                }
+                                            }
+                                            SettingsSubtab::Templates => {
+                                                ui.scroll().w_fill().h_fill().children(|ui| {
+                                                    show_templates_page(ui, templates, tokens);
+                                                });
+                                            }
                                         }
                                     }
                                 }
