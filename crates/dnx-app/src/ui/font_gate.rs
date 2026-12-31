@@ -11,7 +11,7 @@ use dnx_font::{FontConfig, FontFaceIndices, LoadedFont};
 
 use super::theme::{
     CONTROL_HEIGHT, FACE_SELECT_WIDTH, FONT_LABEL_WIDTH, RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
-    TEXT_BODY, TEXT_CAPTION, TEXT_META, TEXT_SECTION, TEXT_TITLE, Tokens,
+    TEXT_BODY, TEXT_CAPTION, TEXT_META, TEXT_SECTION, TEXT_TITLE, Tokens, UiFonts,
 };
 
 /// 六个字体槽的内部标识（与 `fonts.toml` 键名一致）。
@@ -307,7 +307,13 @@ impl FontSetupForm {
 
     /// 渲染完整门禁页（铺满窗口可纵向滚动：最小窗口 600 高或验证失败消息较多时仍可看到
     /// 全部字段与验证结果；800 高首屏即可看到全部输入与保存按钮）。
-    pub fn show_gate(&mut self, ui: &mut Ui<'_>, fonts_toml: &Path, tokens: &Tokens) -> bool {
+    pub fn show_gate(
+        &mut self,
+        ui: &mut Ui<'_>,
+        fonts_toml: &Path,
+        tokens: &Tokens,
+        ui_fonts: UiFonts,
+    ) -> bool {
         let mut saved = false;
         ui.scroll()
             .w_fill()
@@ -319,7 +325,10 @@ impl FontSetupForm {
                     .p(SPACE_4)
                     .gap(SPACE_2)
                     .children(|ui| {
-                        ui.text("配置公文字体").text_size(TEXT_TITLE).text_color(tokens.text);
+                        ui.text("配置公文字体")
+                            .text_size(TEXT_TITLE)
+                            .text_color(tokens.text)
+                            .font(ui_fonts.display);
                         ui.text(
                             "Docunexus 不内置、也不分发公文字体（C-18）。首次使用必须配置五个排版角色对应的本机字体文件，全部验证通过后才能进入项目。",
                         )

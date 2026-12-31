@@ -24,7 +24,7 @@ use super::sidebar::{
 };
 use super::theme::{
     DRAWER_WIDTH, ROW_HEIGHT, SPACE_2, SPACE_3, SPACE_4, TEXT_BODY, TEXT_CAPTION, TEXT_META,
-    TEXT_SECTION, TOPBAR_HEIGHT, Tokens,
+    TEXT_SECTION, TOPBAR_HEIGHT, Tokens, UiFonts,
 };
 
 /// 右侧抽屉的三个标签页。
@@ -101,6 +101,8 @@ pub struct ShellArgs<'a> {
     pub state: &'a mut ShellState,
     /// 当前主题偏好。
     pub theme_pref: ThemePreference,
+    /// 界面字体种类（展示字体用于项目名 / 页面大标题）。
+    pub ui_fonts: UiFonts,
     /// 当前项目工作区。
     pub workspace: &'a mut Option<ProjectWorkspace>,
     /// 左导航状态。
@@ -183,6 +185,7 @@ pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> Shel
     let ShellArgs {
         state,
         theme_pref,
+        ui_fonts,
         workspace,
         sidebar,
         fonts,
@@ -235,7 +238,10 @@ pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> Shel
                 .bg(tokens.surface)
                 .children(|ui| {
                     let name = state.project_name.as_deref().unwrap_or(EMPTY_PROJECT_LABEL);
-                    ui.text(name).text_size(TEXT_BODY).text_color(tokens.text);
+                    ui.text(name)
+                        .text_size(TEXT_BODY)
+                        .text_color(tokens.text)
+                        .font(ui_fonts.display);
                     if let Some(title) = document_title.as_deref() {
                         let (shown, color) = if title.is_empty() {
                             (UNTITLED_DOC_LABEL, tokens.text_muted)
@@ -299,7 +305,7 @@ pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> Shel
                         None
                     };
                     let sidebar_outcome =
-                        show_sidebar(ui, workspace.as_mut(), outline_view, sidebar, tokens);
+                        show_sidebar(ui, workspace.as_mut(), outline_view, sidebar, tokens, ui_fonts);
                     outcome.folder_dialog_request = sidebar_outcome.folder_request;
                     let jump = sidebar_outcome.jump;
 
@@ -337,7 +343,8 @@ pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> Shel
                                     .children(|ui| {
                                         ui.text(headline)
                                             .text_size(TEXT_SECTION)
-                                            .text_color(tokens.text);
+                                            .text_color(tokens.text)
+                                            .font(ui_fonts.display);
                                         ui.text(hint)
                                             .text_size(TEXT_META)
                                             .text_color(tokens.text_muted);

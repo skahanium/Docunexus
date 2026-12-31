@@ -18,7 +18,7 @@ use crate::settings::{load_settings, save_settings};
 
 use super::theme::{
     BORDER_WIDTH, RADIUS_SM, ROW_HEIGHT, SIDEBAR_WIDTH, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
-    TEXT_BODY, TEXT_CAPTION, TEXT_SECTION, Tokens,
+    TEXT_BODY, TEXT_CAPTION, TEXT_SECTION, Tokens, UiFonts,
 };
 
 /// “打开项目”目录选择对话框的 key。
@@ -237,6 +237,7 @@ pub fn show_sidebar(
     outline: Option<OutlineView<'_>>,
     sidebar: &mut SidebarState,
     tokens: &Tokens,
+    ui_fonts: UiFonts,
 ) -> SidebarOutcome {
     let mut outcome = SidebarOutcome::default();
 
@@ -263,7 +264,8 @@ pub fn show_sidebar(
                                 ui.text("未打开项目")
                                     .text_size(TEXT_SECTION)
                                     .text_color(tokens.text)
-                                    .text_align(Align::Center);
+                                    .text_align(Align::Center)
+                                    .font(ui_fonts.display);
                                 ui.text("打开一个已有项目，或新建一个项目开始写作。")
                                     .text_size(TEXT_CAPTION)
                                     .text_color(tokens.text_muted)
@@ -289,6 +291,7 @@ pub fn show_sidebar(
                         ui.text(ws.name.as_str())
                             .text_size(TEXT_SECTION)
                             .text_color(tokens.text)
+                            .font(ui_fonts.display)
                             .truncate();
                         // 项目打开后也可切换：打开另一个项目或新建项目。
                         ui.row()

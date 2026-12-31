@@ -6,9 +6,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cpui::{Context, FontSet, Offscreen, Theme};
+use cpui::{Appearance, Context, FontSet, Offscreen, Theme};
 use dnx_app::settings::{ThemePreference, load_settings, save_settings};
-use dnx_app::ui::{AppStage, DnxApp, shell::EMPTY_PROJECT_LABEL, theme::cpui_theme};
+use dnx_app::ui::{
+    AppStage, DnxApp,
+    shell::EMPTY_PROJECT_LABEL,
+    theme::{Tokens, app_font_set, cpui_theme},
+};
 use dnx_font::{FontConfig, FontFaceIndices, LoadedFont};
 
 fn ink_hash(target: &Offscreen) -> u64 {
@@ -286,9 +290,24 @@ fn theme_switch_changes_ink_hash_and_text_remains_legible_in_both_themes() {
     let (fonts_toml, _) = valid_fonts_config(&dir, &font_path);
     let settings_path = dir.join("ui.toml");
 
-    let mut app = DnxApp::new(settings_path.clone(), fonts_toml, dir.join("templates"));
+    let mut app = DnxApp::new(
+        settings_path.clone(),
+        fonts_toml.clone(),
+        dir.join("templates"),
+    );
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
+    assert_eq!(
+        ctx.appearance(),
+        Appearance::System,
+        "首帧前 Context 默认外观为 System"
+    );
     frame_n(&mut ctx, &mut target, &mut app, 4);
+    assert_eq!(
+        ctx.appearance(),
+        Appearance::Light,
+        "浅色主题首帧后原生标题栏外观应同步为 Light"
+    );
+    assert_eq!(app.cpui_theme().background, Tokens::light().bg_window);
     let light_hash = ink_hash(&target);
 
     // 打开抽屉 → 设置标签 → 选择“深色”
@@ -345,6 +364,12 @@ fn theme_switch_changes_ink_hash_and_text_remains_legible_in_both_themes() {
         ThemePreference::Dark,
         "主题选择应持久化到 ui.toml"
     );
+    assert_eq!(
+        ctx.appearance(),
+        Appearance::Dark,
+        "切换深色主题后原生标题栏外观应在下一帧跟随为 Dark"
+    );
+    assert_eq!(app.cpui_theme().background, Tokens::dark().bg_window);
 
     let dark_hash = ink_hash(&target);
     assert_ne!(light_hash, dark_hash, "深浅主题整体墨迹哈希应改变");
@@ -357,6 +382,62 @@ fn theme_switch_changes_ink_hash_and_text_remains_legible_in_both_themes() {
         assert!(spread > 0.3, "深色主题下 `{label}` 的文字与底色对比不足 (spread={spread:.3})");
     }
     assert_eq!(app.theme_preference(), load_settings(&settings_path).unwrap().theme);
+
+    // 重启后主题与标题栏外观保持深色。
+    let mut reopened = DnxApp::new(settings_path, fonts_toml, dir.join("templates"));
+    assert_eq!(reopened.theme_preference(), ThemePreference::Dark);
+    let (mut reopen_ctx, mut reopen_target) = new_context_and_target(reopened.cpui_theme());
+    frame_n(&mut reopen_ctx, &mut reopen_target, &mut reopened, 4);
+    assert_eq!(
+        reopen_ctx.appearance(),
+        Appearance::Dark,
+        "重启后原生标题栏外观应保持深色"
+    );
+    assert_eq!(reopened.cpui_theme().background, Tokens::dark().bg_window);
+}
+
+#[test]
+fn app_font_set_renders_font_gate_and_shell_titles_without_panicking() {
+    let dir = TempDir::new("ui-fonts");
+    let ui_fonts = app_font_set();
+
+    // 字体门禁页：展示字体用于页面标题，表格/说明仍用界面字体。
+    let mut gate = DnxApp::new(
+        dir.join("ui.toml"),
+        dir.join("fonts.toml"),
+        dir.join("templates"),
+    );
+    assert_eq!(gate.stage, AppStage::FontGate);
+    let mut target = Offscreen::with_fonts(1280.0, 800.0, 1.0, &ui_fonts)
+        .expect("离屏渲染器应能使用应用字体栈创建");
+    let mut ctx = Context::new(gate.cpui_theme());
+    frame_n(&mut ctx, &mut target, &mut gate, 4);
+    assert_eq!(ctx.appearance(), Appearance::Light);
+    let title = find_text_rect(&ctx, "配置公文字体").expect("字体页应显示标题");
+    assert!(
+        max_luminance_spread(&target, title) > 0.3,
+        "展示字体标题应有清晰墨迹"
+    );
+
+    // 外壳：使用同一套应用字体栈在 C 令牌下渲染首页空态与项目名占位。
+    let font_path = pick_system_cjk_font();
+    let (fonts_toml, _) = valid_fonts_config(&dir, &font_path);
+    let mut shell = DnxApp::new(dir.join("ui.toml"), fonts_toml, dir.join("templates"));
+    assert_eq!(shell.stage, AppStage::Shell);
+    let mut shell_target = Offscreen::with_fonts(1280.0, 800.0, 1.0, &ui_fonts)
+        .expect("离屏渲染器应能使用应用字体栈创建");
+    let mut shell_ctx = Context::new(shell.cpui_theme());
+    frame_n(&mut shell_ctx, &mut shell_target, &mut shell, 4);
+    assert_eq!(shell_ctx.appearance(), Appearance::Light);
+    assert!(
+        all_text_contains(&shell_ctx, EMPTY_PROJECT_LABEL),
+        "外壳顶栏项目名占位应可见"
+    );
+    let headline = find_text_rect(&shell_ctx, "尚未打开项目").expect("空态标题应在");
+    assert!(
+        max_luminance_spread(&shell_target, headline) > 0.3,
+        "空态展示字体标题应有清晰墨迹"
+    );
 }
 
 #[test]

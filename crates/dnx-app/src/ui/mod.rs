@@ -34,7 +34,10 @@ use export::{ExportRequest, ExportUi, TemplateOption};
 use font_gate::FontSetupForm;
 use shell::ShellState;
 use sidebar::{ProjectWorkspace, SidebarState};
-use theme::{cpui_theme, WINDOW_HEIGHT, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH, WINDOW_WIDTH};
+use theme::{
+    UiFonts, appearance_for, app_font_set, cpui_theme, WINDOW_HEIGHT, WINDOW_MIN_HEIGHT,
+    WINDOW_MIN_WIDTH, WINDOW_WIDTH,
+};
 
 /// 当前启动阶段：字体门禁页或应用外壳。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +75,8 @@ pub struct DnxApp {
     pub workspace: Option<ProjectWorkspace>,
     /// 启动时加载成功的公文字体集（S4.3 起供编辑区校验用；不随公文切换重新读字体文件）。
     pub fonts: Option<FontSet>,
+    /// cpui 窗口渲染字体种类（界面 / 展示 / 编辑区；与 `run()` 的 `Options::fonts` 同源）。
+    ui_fonts: UiFonts,
     /// 当前公文的编辑会话（`None` 表示未选中或打开失败）。
     pub editor: Option<EditorSession>,
     /// 当前项目的项目级属性草稿与自动保存（S4.5；`None` 表示未打开项目）。
@@ -198,6 +203,7 @@ impl DnxApp {
             sidebar_state: SidebarState::default(),
             workspace: None,
             fonts,
+            ui_fonts: UiFonts::default(),
             editor: None,
             project_attrs: None,
             font_validation_status,
@@ -1336,6 +1342,11 @@ impl DnxApp {
         self.settings.theme
     }
 
+    /// 当前界面字体种类（展示 / 编辑区 / 界面；只读）。
+    pub fn ui_fonts(&self) -> UiFonts {
+        self.ui_fonts
+    }
+
     /// 重新检查当前 `fonts.toml` 与字体文件是否仍可加载（S4.9 §3.1 顶部状态）。
     pub fn recheck_fonts_status(&mut self) {
         let result: Result<(), String> = match load_font_config(&self.fonts_toml_path) {
@@ -1530,7 +1541,9 @@ impl DnxApp {
 impl App for DnxApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         ui.set_theme(self.cpui_theme());
+        ui.set_appearance(appearance_for(self.settings.theme));
         let tokens = theme::Tokens::for_preference(self.settings.theme);
+        let ui_fonts = self.ui_fonts;
 
         // 配置损坏对话框（首次打开一次；关闭后不再反复弹出）。
         if self.config_notice.is_some() && !self.config_notice_dialog_opened {
@@ -1557,7 +1570,10 @@ impl App for DnxApp {
 
         match self.stage {
             AppStage::FontGate => {
-                if self.font_form.show_gate(ui, &self.fonts_toml_path, &tokens) {
+                if self
+                    .font_form
+                    .show_gate(ui, &self.fonts_toml_path, &tokens, ui_fonts)
+                {
                     // 门禁通过后重新加载字体集并保存在状态里（C-64；之后只在字体配置保存后重载）。
                     let loaded = load_font_config(&self.fonts_toml_path)
                         .ok()
@@ -1612,6 +1628,7 @@ impl App for DnxApp {
                     shell::ShellArgs {
                         state: &mut self.shell,
                         theme_pref: self.settings.theme,
+                        ui_fonts,
                         workspace: &mut self.workspace,
                         sidebar: &mut self.sidebar_state,
                         fonts: self.editor_fonts.as_ref().or(self.fonts.as_ref()),
@@ -1888,11 +1905,13 @@ pub fn run(config_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         config_dir.join("fonts.toml"),
         config_dir.join("templates"),
     );
-    // 初始窗口主题取自应用级配置（与首帧 ui.set_theme 一致）。
+    // 初始窗口主题、原生标题栏外观与界面字体栈取自应用级配置（与首帧 ui.set_theme / set_appearance 一致）。
     let options = Options::new("Docunexus")
         .size(WINDOW_WIDTH, WINDOW_HEIGHT)
         .min_size(WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT)
-        .theme(app.cpui_theme());
+        .theme(app.cpui_theme())
+        .appearance(appearance_for(app.theme_preference()))
+        .fonts(app_font_set());
     cpui::run(options, app)?;
     Ok(())
 }

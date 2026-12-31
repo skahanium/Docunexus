@@ -3,7 +3,8 @@
 //! 只使用 cpui 默认界面字体（[测试与验收策略 §4] 字体测试环境契约），不依赖公文字体。
 
 use cpui::{
-    App, Color, Context, FileDialog, FontSet, Key, Offscreen, Shortcut, Theme, Ui,
+    App, Color, Context, FileDialog, FontKind, FontSet, FontSpec, FontStack, Key, Offscreen,
+    Shortcut, Theme, Ui,
 };
 
 /// FNV-1a 64 位墨迹哈希：对整帧像素做确定性摘要。
@@ -250,7 +251,40 @@ fn dialog_drawer_tabs_select_input_checkbox_render_offscreen() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. FileDialog / Theme::dark / Shortcut::command 编译并在帧流程中生效
+// 4. 展示字体栈不可用时回退界面字体（不要求测试机安装衬线字体）
+// ---------------------------------------------------------------------------
+
+struct DisplayFallbackApp;
+
+impl App for DisplayFallbackApp {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.text("展示字体不可用时回退界面字体").font(FontKind::Custom(0));
+        ui.text("正文界面保持界面字体").font(FontKind::Ui);
+    }
+}
+
+#[test]
+fn missing_display_fonts_fall_back_to_ui_without_panic() {
+    let mut fonts = FontSet::default();
+    let display = fonts.add(FontStack::proportional(vec![FontSpec::Name(
+        "Dnx Missing Serif Font 987654".to_owned(),
+    )]));
+    assert_eq!(display, FontKind::Custom(0));
+    let mut target = Offscreen::with_fonts(640.0, 240.0, 1.0, &fonts)
+        .expect("离屏渲染器应能使用自定义缺失展示字体栈创建");
+    let mut ctx = Context::new(Theme::light());
+    let mut app = DisplayFallbackApp;
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut app);
+    }
+    assert!(
+        non_background_pixels(&target) > 50,
+        "展示字体缺失时应回退界面字体并画出文字，而不是 panic 或空白"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 5. FileDialog / Theme::dark / Shortcut::command 编译并在帧流程中生效
 // ---------------------------------------------------------------------------
 
 struct DialogAndThemeApp {
