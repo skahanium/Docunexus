@@ -6,10 +6,12 @@ use std::time::Instant;
 use cpui::{App, FileDialog, Options, Ui, Window};
 use dnx_doc::{load_font_config, load_fonts, load_project_meta};
 use dnx_font::FontSet;
+use dnx_vcs::{ObjectId, Repository};
 
 use crate::attrs::{self, FlushOutcome, ProjectAttrs};
 use crate::autosave::SaveError;
 use crate::draft::EditorSession;
+use crate::history::{self, HistoryError, HistoryRequest, HistorySnapshot, PendingOp};
 use crate::project;
 use crate::settings::{AppSettings, SettingsError, ThemePreference, load_settings, save_settings};
 
@@ -57,6 +59,20 @@ pub struct DnxApp {
     pub project_attrs: Option<ProjectAttrs>,
     /// 编辑器界面侧状态（查找条、到点唤醒排程；用到 cpui `Waker`，故在 UI 层）。
     pub editor_ui: editor::EditorUi,
+    /// 当前项目的版本库句柄（S4.6；`None` 表示未打开项目或版本库读不出）。
+    pub repo: Option<Repository>,
+    /// 版本库读不出的原因（提交按钮不可用，状态栏显示）。
+    pub repo_error: Option<String>,
+    /// 历史列表快照（打开项目 / 切换公文 / 历史操作之后刷新，不每帧读盘）。
+    pub history_snapshot: HistorySnapshot,
+    /// 缓存的“工作区与最新提交是否不同”（每次落盘 / 历史操作之后重算，不每帧扫盘）。
+    pub workspace_changes: Option<bool>,
+    /// `has_changes` 读不出的原因（版本库损坏 / 读不出时提交按钮不可用）。
+    pub workspace_changes_error: Option<String>,
+    /// 历史抽屉界面状态（列表选中、diff、对话框与待执行请求）。
+    pub history_ui: inspector::HistoryUi,
+    /// 历史列表与提交可用态需要刷新（进入外壳时读一次盘）。
+    history_dirty: bool,
     /// 需要弹对话框告知作者的配置损坏原因（`ui.toml` 读不出等）。
     pub config_notice: Option<String>,
     config_notice_dialog_opened: bool,
@@ -123,6 +139,13 @@ impl DnxApp {
             editor: None,
             project_attrs: None,
             editor_ui: editor::EditorUi::default(),
+            repo: None,
+            repo_error: None,
+            history_snapshot: HistorySnapshot::default(),
+            workspace_changes: None,
+            workspace_changes_error: None,
+            history_ui: inspector::HistoryUi::default(),
+            history_dirty: false,
             config_notice,
             config_notice_dialog_opened: false,
             pending_folder_request: None,
@@ -139,8 +162,41 @@ impl DnxApp {
         self.workspace =
             sidebar::restore_last_project(&self.settings_path, &mut self.sidebar_state);
         self.sync_project_attrs();
+        self.sync_repo();
         self.sync_shell_project_name();
         self.sync_editor_with_selection();
+        self.history_dirty = true;
+    }
+
+    /// 让版本库句柄跟随当前工作区：工作区为空时清空；项目换了才重新打开（`Repository::open`
+    /// 只读、不写盘）。读不出时记下原因：提交按钮不可用，状态栏显示。
+    fn sync_repo(&mut self) {
+        let root = self.workspace.as_ref().map(|ws| ws.root.clone());
+        match root {
+            None => {
+                self.repo = None;
+                self.repo_error = None;
+            }
+            Some(root) => {
+                let same = self
+                    .repo
+                    .as_ref()
+                    .is_some_and(|repo| repo.project_root() == root);
+                if !same {
+                    match Repository::open(&root) {
+                        Ok(repo) => {
+                            self.repo = Some(repo);
+                            self.repo_error = None;
+                        }
+                        Err(err) => {
+                            self.repo = None;
+                            self.repo_error = Some(err.to_string());
+                        }
+                    }
+                    self.history_dirty = true;
+                }
+            }
+        }
     }
 
     /// 让项目级属性草稿跟随当前工作区：工作区为空时清空；打开 / 新建 / 切换项目时从
@@ -182,6 +238,7 @@ impl DnxApp {
         let outcome = attrs::flush_all(&mut self.editor, &mut self.project_attrs)?;
         self.editor_ui.cancel_wake();
         self.apply_flush_outcome(outcome);
+        self.history_dirty = true;
         Ok(outcome)
     }
 
@@ -250,10 +307,12 @@ impl DnxApp {
             Ok(document) => {
                 self.editor = Some(EditorSession::new(document));
                 self.editor_ui.find.close();
+                self.history_dirty = true;
             }
             Err(err) => {
                 self.editor = None;
                 self.sidebar_state.status_bar = format!("打开公文失败：{err}");
+                self.history_dirty = true;
             }
         }
     }
@@ -270,8 +329,11 @@ impl DnxApp {
             self.editor_ui.wake_due = None;
         }
         let mut outcome = FlushOutcome::default();
+        let mut saved = false;
         if let Some(session) = self.editor.as_mut() {
-            let _ = session.save_if_due(now);
+            if matches!(session.save_if_due(now), Some(Ok(()))) {
+                saved = true;
+            }
             if matches!(session.save_meta_if_due(now), Some(Ok(()))) {
                 outcome.doc_meta_saved = true;
             }
@@ -288,6 +350,362 @@ impl DnxApp {
                 }
             }
             self.apply_flush_outcome(outcome);
+        }
+        if saved || outcome.doc_meta_saved || outcome.project_meta_saved {
+            // 落盘之后工作区与最新提交的关系可能变了：重算一次并缓存（S4.6 §3.2）。
+            self.history_dirty = true;
+        }
+    }
+
+    /// 重新读取历史列表与“工作区与最新提交是否不同”（S4.6 §3.1 的刷新时机）。
+    ///
+    /// 只在打开项目、切换公文、落盘、提交 / 标签 / 回滚 / 清除历史之后调用，不每帧读盘。
+    /// 版本库句柄每次都重新 `Repository::open`（只读、一次元数据检查）：`.dnx/` 被删或损坏时
+    /// 立刻变成“读不出”，提交按钮随之不可用，而不是把“没有提交”误判成“有改动可提交”。
+    pub fn refresh_history(&mut self) {
+        self.history_dirty = false;
+        self.history_snapshot = HistorySnapshot::default();
+        self.workspace_changes = None;
+        self.workspace_changes_error = None;
+        let Some(session) = self.editor.as_ref() else {
+            self.history_ui.selected = None;
+            self.history_ui.diff = None;
+            self.history_ui.diff_error = None;
+            return;
+        };
+        if let Some(root) = self.workspace.as_ref().map(|ws| ws.root.clone()) {
+            match Repository::open(&root) {
+                Ok(repo) => {
+                    self.repo = Some(repo);
+                    self.repo_error = None;
+                }
+                Err(err) => {
+                    self.repo = None;
+                    self.repo_error = Some(err.to_string());
+                }
+            }
+        }
+        let Some(repo) = self.repo.as_ref() else {
+            let reason = self
+                .repo_error
+                .clone()
+                .unwrap_or_else(|| "版本库不可用".to_owned());
+            self.history_snapshot.error = Some(reason.clone());
+            self.workspace_changes_error = Some(reason);
+            return;
+        };
+        self.history_snapshot = history::snapshot(repo, &session.doc_id);
+        match history::has_changes(repo, &session.doc_id, &session.doc_dir) {
+            Ok(changed) => self.workspace_changes = Some(changed),
+            Err(err) => self.workspace_changes_error = Some(err.to_string()),
+        }
+        // 选中的提交若已不在历史里（清除历史之后），清掉选中与 diff。
+        if let Some(selected) = self.history_ui.selected
+            && !self
+                .history_snapshot
+                .commits
+                .iter()
+                .any(|record| record.id == selected)
+        {
+            self.history_ui.selected = None;
+            self.history_ui.diff = None;
+            self.history_ui.diff_error = None;
+        }
+    }
+
+    /// 顶栏“提交”按钮是否可用与不可用原因。
+    ///
+    /// 每帧只读缓存与防抖状态，不扫盘：有未落盘的改动时视为可用（提交时会先 `flush()`）；
+    /// 否则看缓存的 `has_changes`；版本库读不出 / 损坏时不可用并给出原因。
+    pub fn commit_button_state(&self) -> (bool, Option<String>) {
+        let Some(session) = self.editor.as_ref() else {
+            return (false, None);
+        };
+        if session.save_state().is_dirty() || session.meta_save_state().is_dirty() {
+            return (true, None);
+        }
+        if let Some(changed) = self.workspace_changes {
+            return (changed, None);
+        }
+        let reason = self
+            .workspace_changes_error
+            .clone()
+            .or_else(|| self.repo_error.clone())
+            .unwrap_or_else(|| "版本库不可用".to_owned());
+        (false, Some(reason))
+    }
+
+    /// 工作区与最新提交是否不同（回滚前是否需要确认）。
+    pub fn workspace_dirty(&self) -> bool {
+        let Some(session) = self.editor.as_ref() else {
+            return false;
+        };
+        session.save_state().is_dirty()
+            || session.meta_save_state().is_dirty()
+            || self.workspace_changes.unwrap_or(false)
+    }
+
+    /// 执行历史页一帧收集到的操作请求。
+    fn handle_history_request(&mut self, request: HistoryRequest) {
+        match request {
+            HistoryRequest::Select(commit) => self.select_commit(commit),
+            HistoryRequest::Commit { message } => self.do_commit(message),
+            HistoryRequest::CreateTag { name } => {
+                if let Some(commit) = self.history_ui.selected {
+                    self.do_create_tag(name, commit);
+                }
+            }
+            HistoryRequest::DeleteTag { name } => self.do_delete_tag(name),
+            HistoryRequest::Rollback { commit, force } => self.do_rollback(commit, force),
+            HistoryRequest::Purge { delete_workspace } => self.do_purge(delete_workspace),
+            HistoryRequest::RemoveLockAndRetry => self.do_remove_lock_and_retry(),
+            HistoryRequest::Refresh => self.history_dirty = true,
+        }
+    }
+
+    /// 选中一条提交并读取它带来的改动（只读，不加锁）。
+    fn select_commit(&mut self, commit: ObjectId) {
+        self.history_ui.selected = Some(commit);
+        self.history_ui.diff = None;
+        self.history_ui.diff_error = None;
+        let Some(repo) = self.repo.as_ref() else {
+            return;
+        };
+        match history::diff_commit(repo, commit) {
+            Ok(diff) => self.history_ui.diff = Some(diff),
+            Err(err) => self.history_ui.diff_error = Some(err.to_string()),
+        }
+    }
+
+    /// 写操作失败时的统一处理：写锁被占用则弹锁提示（记下待重做的操作），否则原样显示原因。
+    fn report_history_error(&mut self, op: PendingOp, err: &HistoryError) {
+        if let Some(info) = err.locked() {
+            self.history_ui.lock = Some(inspector::LockPrompt {
+                pid: info.pid,
+                timestamp: info.timestamp,
+                retry: op,
+            });
+        } else {
+            self.history_ui.message = Some(err.to_string());
+        }
+        self.history_dirty = true;
+    }
+
+    fn current_doc(&self) -> Option<(Repository, String, std::path::PathBuf)> {
+        let repo = self.repo.clone()?;
+        let session = self.editor.as_ref()?;
+        Some((repo, session.doc_id.clone(), session.doc_dir.clone()))
+    }
+
+    /// 提交当前公文：先统一 `flush()`（失败不提交），再提交（S4.6 §3.2）。
+    fn do_commit(&mut self, message: String) {
+        let op = PendingOp::Commit {
+            message: message.clone(),
+        };
+        let Some((repo, doc_id, doc_dir)) = self.current_doc() else {
+            return;
+        };
+        let result = {
+            let mut flush = || self.flush().map(|_| ());
+            history::commit(&mut flush, &repo, &doc_id, &doc_dir, &message)
+        };
+        match result {
+            Ok(record) => {
+                self.history_ui.commit_message.clear();
+                self.history_ui.commit_error = None;
+                self.history_ui.commit_close = true;
+                self.history_ui.message = Some(format!(
+                    "已提交 {}（资源 {} 个）",
+                    &record.id.to_hex()[..8],
+                    record.commit.assets.len()
+                ));
+                self.history_dirty = true;
+            }
+            Err(err) if err.is_nothing_to_commit() => {
+                self.history_ui.commit_error = Some("没有需要提交的改动".to_owned());
+                self.history_ui.commit_reopen = true;
+                self.history_dirty = true;
+            }
+            Err(err) => {
+                if let Some(info) = err.locked() {
+                    self.history_ui.lock = Some(inspector::LockPrompt {
+                        pid: info.pid,
+                        timestamp: info.timestamp,
+                        retry: op,
+                    });
+                } else {
+                    self.history_ui.commit_error = Some(err.to_string());
+                    self.history_ui.commit_reopen = true;
+                }
+                self.history_dirty = true;
+            }
+        }
+    }
+
+    /// 给某个提交打标签（标签只属于这份公文；库层的拒绝原因原样显示）。
+    fn do_create_tag(&mut self, name: String, commit: ObjectId) {
+        let op = PendingOp::CreateTag {
+            name: name.clone(),
+            commit,
+        };
+        let Some((repo, doc_id, _)) = self.current_doc() else {
+            return;
+        };
+        match history::create_tag(&repo, &doc_id, &name, commit) {
+            Ok(()) => {
+                self.history_ui.tag_input.clear();
+                self.history_ui.message = Some(format!(
+                    "已创建标签 {name} → {}",
+                    &commit.to_hex()[..8]
+                ));
+                self.history_dirty = true;
+            }
+            Err(err) => self.report_history_error(op, &HistoryError::Vcs(err)),
+        }
+    }
+
+    /// 删除标签（已确认）。
+    fn do_delete_tag(&mut self, name: String) {
+        let op = PendingOp::DeleteTag { name: name.clone() };
+        let Some((repo, doc_id, _)) = self.current_doc() else {
+            return;
+        };
+        match history::delete_tag(&repo, &doc_id, &name) {
+            Ok(()) => {
+                self.history_ui.message = Some(format!("已删除标签 {name}"));
+                self.history_dirty = true;
+            }
+            Err(err) => self.report_history_error(op, &HistoryError::Vcs(err)),
+        }
+    }
+
+    /// 回滚到某个提交：先 `flush()`（失败不回滚），回滚成功后按磁盘重载会话（S4.6 §3.3）。
+    fn do_rollback(&mut self, commit: ObjectId, force: bool) {
+        let op = PendingOp::Rollback { commit, force };
+        let Some((repo, doc_id, doc_dir)) = self.current_doc() else {
+            return;
+        };
+        let result = {
+            let mut flush = || self.flush().map(|_| ());
+            history::checkout(&mut flush, &repo, &doc_id, &doc_dir, commit, force)
+        };
+        match result {
+            Ok(report) => {
+                // 取消旧会话上所有未到期的防抖，再按磁盘重载：迟到的保存不会把回滚前的
+                // 缓冲区或属性草稿写回去。
+                if let Some(session) = self.editor.as_mut() {
+                    session.cancel_pending_saves();
+                }
+                let root = self.workspace.as_ref().map(|ws| ws.root.clone());
+                match root
+                    .as_deref()
+                    .map(|root| history::reload_session(root, &doc_id))
+                {
+                    Some(Ok(session)) => {
+                        self.editor = Some(session);
+                        self.editor_ui.find.close();
+                    }
+                    Some(Err(err)) => {
+                        self.editor = None;
+                        self.sidebar_state.status_bar = format!("回滚后重新载入公文失败：{err}");
+                    }
+                    None => self.editor = None,
+                }
+                if let Some(workspace) = self.workspace.as_mut() {
+                    workspace.refresh();
+                }
+                self.history_ui.message = Some(format!(
+                    "已回滚到 {}（写回资源 {} 个，删除多余资源 {} 个）",
+                    &commit.to_hex()[..8],
+                    report.written_assets,
+                    report.removed_assets
+                ));
+                self.history_dirty = true;
+            }
+            Err(err) => self.report_history_error(op, &err),
+        }
+    }
+
+    /// 彻底清除历史（两次确认都通过后才执行）。
+    fn do_purge(&mut self, delete_workspace: bool) {
+        let op = PendingOp::Purge { delete_workspace };
+        let Some((repo, doc_id, _)) = self.current_doc() else {
+            return;
+        };
+        match history::purge(&repo, &doc_id, delete_workspace) {
+            Ok(report) => {
+                let mut message = format!(
+                    "已清除历史：ref {}，标签 {} 个；清理提交 {} 个、对象 {} 个，释放 {} 字节；工作区公文目录：{}",
+                    if report.removed_ref {
+                        "已删除"
+                    } else {
+                        "原本就没有"
+                    },
+                    report.removed_tags,
+                    report.gc.removed_commits,
+                    report.gc.removed_blobs,
+                    report.gc.freed_bytes,
+                    if report.deleted_workspace {
+                        "已删除"
+                    } else {
+                        "未删除"
+                    },
+                );
+                if report.retained_shared_blobs.is_empty() {
+                    message.push_str("；没有因为别的公文还在用而保留的对象");
+                } else {
+                    message.push_str(&format!(
+                        "；以下 {} 个对象因为别的公文还在用而保留：",
+                        report.retained_shared_blobs.len()
+                    ));
+                    for id in &report.retained_shared_blobs {
+                        message.push_str(&format!("\n  {id}"));
+                    }
+                }
+                self.history_ui.message = Some(message);
+                self.history_ui.selected = None;
+                self.history_ui.diff = None;
+                self.history_ui.diff_error = None;
+                if delete_workspace {
+                    // 回到“没有打开公文”：丢弃会话，未到期的防抖随之作废。
+                    if let Some(session) = self.editor.as_mut() {
+                        session.cancel_pending_saves();
+                    }
+                    self.editor = None;
+                    self.sidebar_state.selected_doc = None;
+                    self.editor_ui.find.close();
+                }
+                if let Some(workspace) = self.workspace.as_mut() {
+                    workspace.refresh();
+                }
+                self.history_dirty = true;
+            }
+            Err(err) => self.report_history_error(op, &HistoryError::Vcs(err)),
+        }
+    }
+
+    /// 移除遗留的锁并重做刚才被锁打断的操作（用户已二次确认，S4.6 §3.5）。
+    fn do_remove_lock_and_retry(&mut self) {
+        let Some(prompt) = self.history_ui.lock.clone() else {
+            return;
+        };
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        match history::force_remove_lock(&repo) {
+            Ok(_) => {
+                self.history_ui.lock = None;
+                match prompt.retry {
+                    PendingOp::Commit { message } => self.do_commit(message),
+                    PendingOp::CreateTag { name, commit } => self.do_create_tag(name, commit),
+                    PendingOp::DeleteTag { name } => self.do_delete_tag(name),
+                    PendingOp::Rollback { commit, force } => self.do_rollback(commit, force),
+                    PendingOp::Purge { delete_workspace } => self.do_purge(delete_workspace),
+                }
+            }
+            Err(err) => {
+                self.history_ui.message = Some(err.to_string());
+            }
         }
     }
 
@@ -332,6 +750,7 @@ impl DnxApp {
                     Ok(ws) => {
                         self.workspace = Some(ws);
                         self.sync_project_attrs();
+                        self.sync_repo();
                     }
                     Err(msg) => self.sidebar_state.status_bar = msg,
                 }
@@ -400,6 +819,11 @@ impl App for DnxApp {
             }
             AppStage::Shell => {
                 self.tick_autosave();
+                if self.history_dirty {
+                    self.refresh_history();
+                }
+                let (commit_enabled, commit_blocked_reason) = self.commit_button_state();
+                let workspace_dirty = self.workspace_dirty();
                 let outcome = shell::show_shell(
                     ui,
                     shell::ShellArgs {
@@ -411,11 +835,19 @@ impl App for DnxApp {
                         editor: &mut self.editor,
                         editor_ui: &mut self.editor_ui,
                         project_attrs: &mut self.project_attrs,
+                        history: &mut self.history_ui,
+                        history_snapshot: &self.history_snapshot,
+                        commit_enabled,
+                        commit_blocked_reason: commit_blocked_reason.clone(),
+                        workspace_dirty,
                     },
                     &tokens,
                 );
                 if let Some(next) = outcome.theme_changed {
                     self.persist_theme(next);
+                }
+                if outcome.commit_clicked {
+                    ui.open_dialog(inspector::COMMIT_DIALOG_KEY);
                 }
                 if let Some(req) = outcome.folder_dialog_request {
                     self.pending_folder_request = Some(req);
@@ -464,6 +896,24 @@ impl App for DnxApp {
                     && self.workspace.as_ref().map(|ws| ws.root.clone()) == old_root
                 {
                     self.apply_flush_outcome(outcome);
+                    self.history_dirty = true;
+                }
+
+                // 历史相关对话框（S4.6）：提交说明、回滚 / 删标签确认、清除历史两次确认、写锁提示。
+                inspector::show_history_dialogs(ui, &mut self.history_ui, &tokens);
+                for request in std::mem::take(&mut self.history_ui.requests) {
+                    self.handle_history_request(request);
+                }
+                if self.history_ui.commit_close {
+                    self.history_ui.commit_close = false;
+                    ui.close_dialog(inspector::COMMIT_DIALOG_KEY);
+                }
+                if self.history_ui.commit_reopen {
+                    self.history_ui.commit_reopen = false;
+                    ui.open_dialog(inspector::COMMIT_DIALOG_KEY);
+                }
+                if self.history_ui.lock.is_none() {
+                    ui.close_dialog(inspector::LOCK_DIALOG_KEY);
                 }
 
                 // Ctrl+S（S4.4 §3.4）：统一落盘正文与两类属性。
@@ -475,8 +925,12 @@ impl App for DnxApp {
                 }
 
                 self.sync_project_attrs();
+                self.sync_repo();
                 self.sync_shell_project_name();
                 self.sync_editor_with_selection();
+                if self.history_dirty {
+                    self.refresh_history();
+                }
 
                 // 到点唤醒排程：正文 / 文档属性 / 项目属性三者取最早到点时刻（S4.5 §3.2 §3.3）。
                 let next_due = [

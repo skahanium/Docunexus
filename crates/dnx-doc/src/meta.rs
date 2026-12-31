@@ -251,6 +251,21 @@ pub fn new_doc_id(now: SystemTime) -> String {
     format!("doc-{year:04}{month:02}{day:02}-{high32:08x}")
 }
 
+/// 把 Unix 秒格式成 `YYYY-MM-DD HH:MM`（UTC）。
+///
+/// 界面与命令行显示提交时间共用这一份换算（与 [`new_doc_id`] 的日期部分同一套公历算法），
+/// 不各写一遍；显示的是 UTC，本地时区换算由调用方自己决定要不要做。
+pub fn format_utc_timestamp(unix_seconds: u64) -> String {
+    let days = (unix_seconds / 86_400) as i64;
+    let rest = unix_seconds % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}",
+        rest / 3_600,
+        (rest % 3_600) / 60
+    )
+}
+
 /// 由“自 1970-01-01 起的天数”换算 UTC 公历（Howard Hinnant 的 civil_from_days 算法）。
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;

@@ -123,6 +123,14 @@ impl Debouncer {
             reason: reason.into(),
         };
     }
+
+    /// 取消未到期的防抖并回到 `Clean`，**不写盘**。
+    ///
+    /// 磁盘内容已被别的操作改写时用（回滚、彻底清除历史）：迟到的保存会把旧缓冲区 / 旧草稿
+    /// 写回去，覆盖那些操作的结果。
+    pub fn cancel(&mut self) {
+        self.state = SaveState::Clean;
+    }
 }
 
 /// 落盘失败（`Display` 含文件路径与原因）。

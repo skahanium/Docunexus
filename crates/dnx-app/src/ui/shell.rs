@@ -10,10 +10,14 @@ use dnx_font::FontSet;
 use crate::attrs::ProjectAttrs;
 use crate::autosave::SaveState;
 use crate::draft::{EditorSession, OutlineItem};
+use crate::history::HistorySnapshot;
 use crate::settings::ThemePreference;
 
 use super::editor::{EditorUi, show_editor};
-use super::inspector::{effective_title, show_meta_page, show_settings_page};
+use super::inspector::{
+    HistoryPageArgs, HistoryUi, effective_title, show_history_page, show_meta_page,
+    show_settings_page,
+};
 use super::sidebar::{
     OutlineView, ProjectWorkspace, SidebarState, UNTITLED_DOC_LABEL, show_sidebar,
 };
@@ -63,6 +67,8 @@ pub struct ShellOutcome {
     pub theme_changed: Option<ThemePreference>,
     /// 侧栏请求的目录选择对话框 key。
     pub folder_dialog_request: Option<&'static str>,
+    /// 顶栏“提交”按钮被点击（顶层据此打开提交说明对话框）。
+    pub commit_clicked: bool,
 }
 
 /// 渲染外壳所需的全部可变状态与字体引用（打包成一个结构体，避免参数过多）。
@@ -83,6 +89,16 @@ pub struct ShellArgs<'a> {
     pub editor_ui: &'a mut EditorUi,
     /// 当前项目的项目级属性草稿与自动保存（S4.5）。
     pub project_attrs: &'a mut Option<ProjectAttrs>,
+    /// 历史抽屉界面状态（S4.6）。
+    pub history: &'a mut HistoryUi,
+    /// 历史列表快照（提交与标签）。
+    pub history_snapshot: &'a HistorySnapshot,
+    /// 顶栏“提交”按钮是否可用（S4.6 §3.2）。
+    pub commit_enabled: bool,
+    /// 提交按钮不可用的原因（版本库读不出 / 损坏）；状态栏显示。
+    pub commit_blocked_reason: Option<String>,
+    /// 工作区与最新提交不同（有未提交改动）：回滚前需要确认。
+    pub workspace_dirty: bool,
 }
 
 /// 合并正文、文档属性与项目属性的保存状态：任一失败即显示失败（取第一条原因）；
@@ -127,6 +143,11 @@ pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> Shel
         editor,
         editor_ui,
         project_attrs,
+        history,
+        history_snapshot,
+        commit_enabled,
+        commit_blocked_reason,
+        workspace_dirty,
     } = args;
     let mut outcome = ShellOutcome::default();
     // 顶栏与底部状态栏显示的保存状态（本帧渲染前快照；编辑器列可能在同一帧落盘）。
@@ -183,6 +204,10 @@ pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> Shel
                     ui.text(save_text)
                         .text_size(TEXT_META)
                         .text_color(save_color);
+                    // 提交（S4.6 §3.2）：工作区与最新提交不同时可用；无改动或版本库读不出时禁用。
+                    if ui.button("提交").disabled(!commit_enabled).clicked() {
+                        outcome.commit_clicked = true;
+                    }
                     ui.spacer();
                     if ui.button("抽屉").clicked() {
                         state.drawer_open = !state.drawer_open;
@@ -291,9 +316,20 @@ pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> Shel
                                         }
                                     }
                                     DrawerTab::History => {
-                                        ui.text("历史抽屉占位（S4.6 接入）")
-                                            .text_size(TEXT_META)
-                                            .text_color(tokens.text_muted);
+                                        let doc_id = editor.as_ref().map(|session| session.doc_id.clone());
+                                        show_history_page(
+                                            ui,
+                                            HistoryPageArgs {
+                                                state: history,
+                                                snapshot: history_snapshot,
+                                                doc_id: doc_id.as_deref(),
+                                                workspace_dirty,
+                                                commit_enabled,
+                                                commit_blocked_reason: commit_blocked_reason
+                                                    .as_deref(),
+                                            },
+                                            tokens,
+                                        );
                                     }
                                     DrawerTab::Settings => {
                                         let settings = show_settings_page(
@@ -321,6 +357,11 @@ pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> Shel
                 .children(|ui| {
                     if let Some(reason) = &failure_reason {
                         ui.text(format!("保存失败：{reason}"))
+                            .text_size(TEXT_CAPTION)
+                            .text_color(tokens.error);
+                    } else if let Some(reason) = &commit_blocked_reason {
+                        // 版本库读不出 / 损坏：提交按钮不可用，状态栏显示原因（S4.6 §3.2）。
+                        ui.text(format!("提交不可用：{reason}"))
                             .text_size(TEXT_CAPTION)
                             .text_color(tokens.error);
                     } else {

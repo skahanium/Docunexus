@@ -14,6 +14,7 @@
 pub mod attrs;
 pub mod autosave;
 pub mod draft;
+pub mod history;
 pub mod project;
 pub mod settings;
 pub mod ui;

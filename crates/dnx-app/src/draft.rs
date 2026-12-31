@@ -357,6 +357,15 @@ impl EditorSession {
         self.draft.invalidate();
     }
 
+    /// 取消正文与文档级属性上未到期的防抖（不写盘）。
+    ///
+    /// 回滚 / 彻底清除历史改写了磁盘之后调用：迟到的保存会把旧缓冲区或旧属性草稿写回去，
+    /// 覆盖回滚结果（S4.6 §3.3 第 2 步）。
+    pub fn cancel_pending_saves(&mut self) {
+        self.autosave.cancel();
+        self.meta_autosave.cancel();
+    }
+
     /// 当前光标所在标题的大纲下标。
     pub fn current_heading_index(&self) -> Option<usize> {
         self.caret
