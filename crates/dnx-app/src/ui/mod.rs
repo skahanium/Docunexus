@@ -842,6 +842,10 @@ impl DnxApp {
                         self.export_ui.check = Some(check);
                         self.export_ui.check_error = None;
                         self.export_ui.message = None;
+                        // 默认文件名取**当前生效的公文标题** + `.docx`（S4.7 §3.2）；顶层把它
+                        // 原样交给 `FileDialog::save_file().file_name(..)`。
+                        self.export_ui.save_default_name =
+                            Some(crate::export::default_file_name(&self.effective_title()));
                         self.pending_export_save = true;
                     }
                     Ok(check) => {
@@ -1197,7 +1201,11 @@ impl App for DnxApp {
                 }
                 if self.pending_export_save {
                     self.pending_export_save = false;
-                    let name = crate::export::default_file_name(&self.effective_title());
+                    // 默认文件名在请求时就已算好并存进 `export_ui.save_default_name`
+                    // （当前生效标题 + `.docx`）；这里原样交给对话框。
+                    let name = self.export_ui.save_default_name.clone().unwrap_or_else(|| {
+                        crate::export::default_file_name(&self.effective_title())
+                    });
                     ui.show_file_dialog(
                         export::EXPORT_SAVE_KEY,
                         FileDialog::save_file()
@@ -1213,6 +1221,7 @@ impl App for DnxApp {
                         self.effective_title(),
                         &commit.to_hex()[..8]
                     ));
+                    self.export_ui.save_default_name = Some(name.clone());
                     ui.show_file_dialog(
                         export::VERSION_SAVE_KEY,
                         FileDialog::save_file()

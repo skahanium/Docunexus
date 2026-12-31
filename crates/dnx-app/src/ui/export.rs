@@ -68,6 +68,10 @@ pub struct ExportUi {
     pub message: Option<String>,
     /// 导出成功后请求关闭导出对话框（由顶层在下一帧 `close_dialog`）。
     pub close_requested: bool,
+    /// 最近一次请求弹保存路径对话框时**交给对话框的默认文件名**（当前生效标题 + `.docx`；
+    /// 历史版本另存时是 `<标题>-<提交前 8 位>.docx`）。顶层把它原样传给
+    /// `FileDialog::save_file().file_name(..)`，所以断言这个字段就是断言对话框拿到的默认名。
+    pub save_default_name: Option<String>,
     /// 待补要素清单是否要显示（导出成功后置真）。
     pub missing_items_open: bool,
     /// 最近一次成功导出的完整路径（待补要素清单里一并显示）。

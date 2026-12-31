@@ -276,6 +276,10 @@ impl Fixture {
         body_path(&self.root, &self.doc_id)
     }
 
+    fn attr_file(&self) -> PathBuf {
+        self.root.join("docs").join(&self.doc_id).join("属性.toml")
+    }
+
     /// 顶栏“导出”→ 导出对话框。
     fn open_export_dialog(&mut self) {
         click_text(&mut self.ctx, &mut self.target, &mut self.app, "导出");
@@ -656,4 +660,50 @@ fn measure_eight_page_export_from_click_to_write() {
     let median = samples[samples.len() / 2];
     eprintln!("8 页样本（{rows} 行）导出耗时（毫秒）：{samples:?}");
     eprintln!("中位数：{median:.1} ms（预算 ≤ 500 ms）");
+}
+
+#[test]
+fn the_save_dialog_default_name_is_the_effective_document_title_plus_docx() {
+    let mut fx = open_fixture("default-name", CLEAN_BODY, None);
+    fx.open_export_dialog();
+    assert!(
+        fx.app.export_ui.save_default_name.is_none(),
+        "还没点“导出…”时不应有交给对话框的默认文件名"
+    );
+    click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "确认导出");
+    frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
+    assert_eq!(
+        fx.app.export_ui.save_default_name.as_deref(),
+        Some("测试公文.docx"),
+        "默认文件名应取当前生效的公文标题（文档级优先于项目默认）+ .docx"
+    );
+}
+
+#[test]
+fn the_save_dialog_default_name_falls_back_to_the_project_default_title() {
+    let mut fx = open_fixture("default-name-project", CLEAN_BODY, None);
+    {
+        // 文档级不再指定标题：生效标题回落项目级默认。
+        let session = fx.app.editor.as_mut().expect("编辑会话");
+        session.doc_meta.title = None;
+        session.mark_meta_dirty(std::time::Instant::now());
+    }
+    // 标题变化会改变顶栏排版：先跑几帧让布局落定，再按可访问性树里的坐标去点。
+    frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 3);
+    fx.open_export_dialog();
+    click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "确认导出");
+    frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
+    assert_eq!(
+        fx.app.export_ui.save_default_name.as_deref(),
+        Some("项目默认标题.docx"),
+        "文档级没有标题时默认文件名应回落项目级默认标题"
+    );
+    // 落盘后的属性文件里确实没有文档级标题，导出仍通过（项目默认标题生效）。
+    let attr = std::fs::read_to_string(fx.attr_file()).expect("读属性文件");
+    assert!(!attr.contains("title"), "文档级标题键应已不写：{attr}");
+    assert!(
+        fx.app.export_ui.check_error.is_none(),
+        "导出仍应可进行：{:?}",
+        fx.app.export_ui.check_error
+    );
 }
