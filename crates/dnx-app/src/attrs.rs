@@ -75,6 +75,9 @@ impl ProjectAttrs {
             title: opt(&self.title),
             signature: opt(&self.signature),
             date: opt(&self.date),
+            // 说明与标签本步没有输入框（S5.4 才接入表单）：沿用已加载的原值，保存时不丢。
+            description: self.meta.description.clone(),
+            tags: self.meta.tags.clone(),
         }
     }
 
@@ -275,6 +278,22 @@ mod tests {
     }
 
     #[test]
+    fn meta_from_inputs_keeps_existing_description_and_tags() {
+        let meta = ProjectMeta {
+            name: Some("旧名".to_owned()),
+            description: Some("项目说明".to_owned()),
+            tags: vec!["工作".to_owned(), "年度".to_owned()],
+            ..ProjectMeta::default()
+        };
+        let mut attrs = ProjectAttrs::new(Path::new("项目"), meta);
+        attrs.name = "新名".to_owned();
+        let next = attrs.meta_from_inputs();
+        assert_eq!(next.name.as_deref(), Some("新名"));
+        assert_eq!(next.description.as_deref(), Some("项目说明"), "本步没有说明输入框，保存不丢原值");
+        assert_eq!(next.tags, vec!["工作", "年度"], "本步没有标签输入框，保存不丢原值");
+    }
+
+    #[test]
     fn blank_inputs_do_not_write_keys_and_non_blank_keeps_verbatim() {
         let mut attrs = ProjectAttrs::new(Path::new("项目"), ProjectMeta::default());
         attrs.name = "  ".to_owned();
@@ -342,6 +361,8 @@ mod tests {
                 title: None, // 显式缺键
                 signature: Some(String::new()), // 显式空串（不回落）
                 date: Some("2026年12月31日".to_owned()),
+                description: Some("备份里的说明".to_owned()),
+                tags: vec!["工作".to_owned(), "年度".to_owned()],
             },
         )
         .unwrap();
@@ -502,6 +523,8 @@ mod tests {
                 title: Some("备份里的默认标题".to_owned()),
                 signature: Some("备份署名".to_owned()),
                 date: None,
+                description: None,
+                tags: Vec::new(),
             },
         )
         .unwrap();

@@ -227,6 +227,8 @@ fn open_fixture(tag: &str) -> Fixture {
             title: Some("项目默认标题".to_owned()),
             signature: Some("项目默认署名".to_owned()),
             date: None,
+            description: None,
+            tags: Vec::new(),
         },
     )
     .unwrap();
@@ -446,6 +448,8 @@ fn backup_export_and_restore_via_confirm_dialog_reloads_drafts_and_cancels_debou
             title: Some("外部标题".to_owned()),
             signature: None,
             date: None,
+            description: None,
+            tags: Vec::new(),
         },
     )
     .unwrap();
@@ -599,6 +603,8 @@ fn restore_backup_with_extra_doc_creates_attr_only_dir_and_refreshes_list() {
             title: Some("新默认标题".to_owned()),
             signature: Some("项目署名".to_owned()),
             date: None,
+            description: None,
+            tags: Vec::new(),
         },
     )
     .unwrap();

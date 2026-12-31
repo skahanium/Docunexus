@@ -255,11 +255,17 @@ pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<(), Settings
 }
 
 fn push_toml_string(out: &mut String, key: &str, value: &str) {
+    out.push_str(&format!("{key} = {}\n", toml_string_literal(value)));
+}
+
+/// 把一个字符串写成 TOML 字面量：默认单引号（Windows 路径反斜杠不转义），
+/// 含单引号时退回双引号并转义反斜杠与双引号。登记表（`library.rs`）复用同一规则。
+pub(crate) fn toml_string_literal(value: &str) -> String {
     if value.contains('\'') {
         let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
-        out.push_str(&format!("{key} = \"{escaped}\"\n"));
+        format!("\"{escaped}\"")
     } else {
-        out.push_str(&format!("{key} = '{value}'\n"));
+        format!("'{value}'")
     }
 }
 

@@ -803,6 +803,12 @@ fn scenario_10_meta_backup_export_and_restore() {
     );
     project.commit_doc("b-2", "另一份\n", "", &[], "一");
     let backup = project.workspace.path("备份.toml");
+    // S5.1：项目说明与标签随 [project] 一起导出/恢复。
+    std::fs::write(
+        project.root.join("project.toml"),
+        "name = \"项目\"\ntitle = \"默认标题\"\ndescription = \"项目说明\"\ntags = [\"工作\", \"年度\"]\n",
+    )
+    .expect("应能写入");
 
     let output = run(&[
         "meta-backup",
@@ -814,6 +820,13 @@ fn scenario_10_meta_backup_export_and_restore() {
     ]);
     assert_eq!(exit_code(&output), 0, "{}", stderr(&output));
     assert!(backup.is_file());
+    let exported = project.read(&backup);
+    assert!(exported.contains("description = \"项目说明\""), "{exported}");
+    assert!(exported.contains("tags = ["), "{exported}");
+    assert!(
+        exported.contains("\"工作\"") && exported.contains("\"年度\""),
+        "{exported}"
+    );
 
     // 改坏项目属性与一份公文属性，并删掉另一份的属性。
     std::fs::write(project.root.join("project.toml"), "name = \"被改坏\"\n").expect("应能写入");
@@ -840,6 +853,16 @@ fn scenario_10_meta_backup_export_and_restore() {
             .read(&project.root.join("project.toml"))
             .contains("默认标题"),
         "项目属性恢复"
+    );
+    let restored_project = project.read(&project.root.join("project.toml"));
+    assert!(
+        restored_project.contains("description = \"项目说明\""),
+        "项目说明恢复：{restored_project}"
+    );
+    assert!(restored_project.contains("tags = ["), "项目标签恢复：{restored_project}");
+    assert!(
+        restored_project.contains("\"工作\"") && restored_project.contains("\"年度\""),
+        "项目标签恢复：{restored_project}"
     );
     let restored = project.read(&project.doc_dir("b-1").join("属性.toml"));
     assert!(

@@ -15,8 +15,11 @@ use toml::{Table, Value};
 
 use crate::error::DocError;
 
-/// 项目级 `project.toml` 允许的键。`name` 是项目名，不进 `Meta`——契约没有这个字段。
-pub(crate) const PROJECT_KEYS: &[&str] = &["name", "title", "signature", "date"];
+/// 项目级 `project.toml` 允许的键。`name` 是项目名，`description` / `tags` 是项目说明与标签，
+/// 都不进 `Meta`——契约没有这些字段。
+pub(crate) const PROJECT_KEYS: &[&str] = &["name", "title", "signature", "date", "description", "tags"];
+/// 项目表里值为字符串数组（而不是单个字符串）的键（S5.1）。
+pub(crate) const PROJECT_ARRAY_KEYS: &[&str] = &["tags"];
 /// 文档级 `属性.toml` 允许的键。
 pub(crate) const DOC_KEYS: &[&str] = &["doc-id", "title", "signature", "date"];
 
@@ -48,8 +51,8 @@ fn merge(
             path: project_path.to_path_buf(),
         });
     }
-    check_keys(project_path, &project, PROJECT_KEYS)?;
-    check_keys(doc_path, &doc, DOC_KEYS)?;
+    check_keys(project_path, &project, PROJECT_KEYS, PROJECT_ARRAY_KEYS)?;
+    check_keys(doc_path, &doc, DOC_KEYS, &[])?;
 
     let doc_id = required(doc_path, &doc, "doc-id")?;
     if let Some(reason) = doc_id_problem(&doc_id) {
@@ -103,7 +106,10 @@ pub(crate) fn parse_table(path: &Path, text: &str) -> Result<Table, DocError> {
     })
 }
 
-/// 白名单之外的键报错；值不是字符串也报错——属性字段全是字符串。
+/// 白名单之外的键报错；值类型不对也报错。
+///
+/// `array_keys` 里的键要求是字符串数组（项目表的 `tags`），其余键要求是字符串——文档表
+/// 一律传空表，属性字段全是字符串（S5.1）。
 ///
 /// 键按字典序遍历（`toml::Map` 默认是 `BTreeMap`），所以多个问题同时存在时报的
 /// 是确定的那一个，不会因为哈希顺序飘。
@@ -111,6 +117,7 @@ pub(crate) fn check_keys(
     path: &Path,
     table: &Table,
     allowed: &'static [&'static str],
+    array_keys: &[&str],
 ) -> Result<(), DocError> {
     for (key, value) in table {
         if !allowed.contains(&key.as_str()) {
@@ -120,7 +127,28 @@ pub(crate) fn check_keys(
                 allowed,
             });
         }
-        if value.as_str().is_none() {
+        if array_keys.contains(&key.as_str()) {
+            match value {
+                Value::Array(items) => {
+                    if items.iter().any(|item| item.as_str().is_none()) {
+                        return Err(DocError::WrongType {
+                            path: path.to_path_buf(),
+                            key: key.clone(),
+                            expected: "字符串数组",
+                            found: "含非字符串元素的数组",
+                        });
+                    }
+                }
+                other => {
+                    return Err(DocError::WrongType {
+                        path: path.to_path_buf(),
+                        key: key.clone(),
+                        expected: "字符串数组",
+                        found: type_name(other),
+                    });
+                }
+            }
+        } else if value.as_str().is_none() {
             return Err(DocError::WrongType {
                 path: path.to_path_buf(),
                 key: key.clone(),
@@ -338,6 +366,35 @@ mod tests {
     fn project_name_is_accepted_but_does_not_reach_meta() {
         let meta = merged_meta("name = \"示例项目\"\n", &doc_with("")).unwrap();
         assert_eq!(meta.title, "关于开展年度检查的通知");
+    }
+
+    #[test]
+    fn project_description_and_tags_are_accepted_but_do_not_reach_meta() {
+        let meta = merged_meta(
+            "name = \"示例项目\"\ndescription = \"说明\"\ntags = [\"工作\", \"年度\"]\n",
+            &doc_with(""),
+        )
+        .unwrap();
+        assert_eq!(meta.title, "关于开展年度检查的通知");
+        assert_eq!(meta.signature, None);
+        assert_eq!(meta.date, None);
+    }
+
+    #[test]
+    fn project_tags_must_be_a_string_array_while_doc_table_stays_all_strings() {
+        let err = merged_meta("tags = \"工作\"\n", &doc_with("")).unwrap_err();
+        assert!(
+            matches!(&err, DocError::WrongType { key, expected, .. } if key == "tags" && *expected == "字符串数组"),
+            "{err}"
+        );
+        let err = merged_meta("tags = [\"工作\", 2]\n", &doc_with("")).unwrap_err();
+        assert!(matches!(&err, DocError::WrongType { key, .. } if key == "tags"), "{err}");
+        // 文档级仍只接受字符串。
+        let err = merged_meta("", &doc_with("date = [\"2026\"]\n")).unwrap_err();
+        assert!(
+            matches!(&err, DocError::WrongType { key, expected, .. } if key == "date" && *expected == "字符串"),
+            "{err}"
+        );
     }
 
     #[test]

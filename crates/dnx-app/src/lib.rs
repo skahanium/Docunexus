@@ -16,6 +16,7 @@ pub mod autosave;
 pub mod draft;
 pub mod export;
 pub mod history;
+pub mod library;
 pub mod project;
 pub mod settings;
 pub mod ui;

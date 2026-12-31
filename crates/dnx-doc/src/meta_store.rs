@@ -20,7 +20,9 @@ use toml::{Table, Value};
 
 use crate::atomic::write_atomically;
 use crate::error::DocError;
-use crate::meta::{DOC_KEYS, PROJECT_KEYS, check_keys, doc_id_problem, parse_table, required};
+use crate::meta::{
+    DOC_KEYS, PROJECT_ARRAY_KEYS, PROJECT_KEYS, check_keys, doc_id_problem, parse_table, required,
+};
 
 /// 备份文件格式版本。
 pub const BACKUP_FORMAT_VERSION: i64 = 1;
@@ -39,6 +41,10 @@ pub struct ProjectMeta {
     pub signature: Option<String>,
     /// 默认成文日期。
     pub date: Option<String>,
+    /// 项目说明（S5.1、C-78）；缺键为 `None`，显式空串为 `Some("")`。
+    pub description: Option<String>,
+    /// 项目标签（S5.1、C-78）；缺键为空数组，保存时按 `normalize_project_tags` 规范化。
+    pub tags: Vec<String>,
 }
 
 /// 文档级 `属性.toml` 的内容。`doc_id` 必填；其余字段 `None` 表示不写这个键（回落项目级），
@@ -76,9 +82,29 @@ fn write_failed(path: &Path, err: std::io::Error) -> DocError {
     }
 }
 
-/// 把一张表写成人能读的 TOML：固定键序，值一律是字符串。
+/// 把一张表写成人能读的 TOML：固定键序，值为字符串或字符串数组。
 fn render(table: &Table) -> String {
-    toml::to_string_pretty(&Value::Table(table.clone())).expect("字符串值的表一定能序列化")
+    toml::to_string_pretty(&Value::Table(table.clone())).expect("字符串与字符串数组的表一定能序列化")
+}
+
+/// 规范化项目标签（S5.1、C-78）：逐项 `trim`、丢弃空串/纯空白、按忽略大小写比较去重，
+/// 保留第一次出现的写法与顺序。
+///
+/// 保存项目属性（含备份恢复）时使用；`load_project_meta` 只做类型校验、保留文件原样，
+/// 不经过这里。
+pub fn normalize_project_tags(tags: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for tag in tags {
+        let trimmed = tag.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_lowercase()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
 }
 
 /// 先留底、后原子写。`path` 已存在时把它的原始字节写进同名 `.bak`。
@@ -107,22 +133,36 @@ fn string_table(entries: &[(&str, &Option<String>)]) -> Table {
 }
 
 /// 保存项目级 `project.toml`。原文件已存在时先留底为 `project.toml.bak`。
+///
+/// `name` / `title` / `signature` / `date` / `description` 仍按“`Some` 才写、`Some("")`
+/// 显式写空串”规则；`tags` 经 `normalize_project_tags` 规范化，非空时写成字符串数组，
+/// 空数组不写该键（S5.1）。
 pub fn save_project_meta(path: &Path, meta: &ProjectMeta) -> Result<(), DocError> {
-    let table = string_table(&[
+    let mut table = string_table(&[
         ("name", &meta.name),
         ("title", &meta.title),
         ("signature", &meta.signature),
         ("date", &meta.date),
+        ("description", &meta.description),
     ]);
+    let tags = normalize_project_tags(&meta.tags);
+    if !tags.is_empty() {
+        table.insert(
+            "tags".to_string(),
+            Value::Array(tags.into_iter().map(Value::String).collect()),
+        );
+    }
     save_with_backup(path, &render(&table))
 }
 
 /// 只读项目级 `project.toml` 并解析成 [`ProjectMeta`]（`load_meta` 必须同时给两份文件，
 /// 界面“打开项目 / 列举项目”只需要读项目级时使用）。
 ///
-/// 规则与 `load_meta` 的项目级部分完全一致：文件读不出 / 不是合法 TOML / 值不是字符串 /
-/// 白名单外的键都报错；`doc-id` 出现在项目级报 [`DocError::DocIdInProject`]。
+/// 规则与 `load_meta` 的项目级部分完全一致：文件读不出 / 不是合法 TOML / 字符串键的值不是
+/// 字符串 / `tags` 不是字符串数组 / 白名单外的键都报错；`doc-id` 出现在项目级报
+/// [`DocError::DocIdInProject`]。
 /// **缺键为 `None`、显式空串保留为 `Some("")`**（与 [`save_project_meta`] 对应，不混同）。
+/// `tags` 只校验类型、按文件顺序与写法原样返回，不做规范化（规范化只在保存时做）。
 pub fn load_project_meta(path: &Path) -> Result<ProjectMeta, DocError> {
     let text = std::fs::read_to_string(path).map_err(|err| DocError::Unreadable {
         path: path.to_path_buf(),
@@ -134,18 +174,31 @@ pub fn load_project_meta(path: &Path) -> Result<ProjectMeta, DocError> {
             path: path.to_path_buf(),
         });
     }
-    check_keys(path, &table, PROJECT_KEYS)?;
+    check_keys(path, &table, PROJECT_KEYS, PROJECT_ARRAY_KEYS)?;
     let get = |key: &str| {
         table
             .get(key)
             .and_then(Value::as_str)
             .map(str::to_string)
     };
+    let tags = table
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
     Ok(ProjectMeta {
         name: get("name"),
         title: get("title"),
         signature: get("signature"),
         date: get("date"),
+        description: get("description"),
+        tags,
     })
 }
 
@@ -162,7 +215,7 @@ pub fn load_doc_meta(path: &Path) -> Result<DocMeta, DocError> {
         reason: err.to_string(),
     })?;
     let table = parse_table(path, &text)?;
-    check_keys(path, &table, DOC_KEYS)?;
+    check_keys(path, &table, DOC_KEYS, &[])?;
     let doc_id = required(path, &table, "doc-id")?;
     if let Some(reason) = doc_id_problem(&doc_id) {
         return Err(DocError::InvalidDocId {
@@ -226,7 +279,7 @@ pub fn export_meta_backup(
             reason: err.to_string(),
         })?;
     let project = parse_table(&project_path, &project_text)?;
-    check_keys(&project_path, &project, PROJECT_KEYS)?;
+    check_keys(&project_path, &project, PROJECT_KEYS, PROJECT_ARRAY_KEYS)?;
 
     let mut docs = Table::new();
     let docs_dir = project_root.join("docs");
@@ -258,7 +311,7 @@ pub fn export_meta_backup(
                         reason: err.to_string(),
                     })?;
                 let meta = parse_table(&meta_path, &meta_text)?;
-                check_keys(&meta_path, &meta, DOC_KEYS)?;
+                check_keys(&meta_path, &meta, DOC_KEYS, &[])?;
                 let dir_name = entry.file_name().to_string_lossy().into_owned();
                 let doc_id = required(&meta_path, &meta, "doc-id")?;
                 if let Some(reason) = doc_id_problem(&doc_id) {
@@ -349,29 +402,48 @@ pub fn restore_meta_backup(
         return Err(invalid("缺少 `[project]` 表".to_string()));
     };
     for key in project.keys() {
-        if !PROJECT_KEYS.contains(&key.as_str()) || project[key].as_str().is_none() {
+        if !PROJECT_KEYS.contains(&key.as_str()) {
             return Err(invalid(format!(
-                "`[project]` 里的 `{key}` 不在白名单内或不是字符串"
+                "`[project]` 里的 `{key}` 不在白名单内"
+            )));
+        }
+        let value = &project[key];
+        if key == "tags" {
+            let valid = matches!(value, Value::Array(items) if items.iter().all(|item| item.as_str().is_some()));
+            if !valid {
+                return Err(invalid(
+                    "`[project]` 里的 `tags` 不是字符串数组".to_string(),
+                ));
+            }
+        } else if value.as_str().is_none() {
+            return Err(invalid(format!(
+                "`[project]` 里的 `{key}` 不是字符串"
             )));
         }
     }
+    let get = |key: &str| {
+        project
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
     let project_meta = ProjectMeta {
-        name: project
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        title: project
-            .get("title")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        signature: project
-            .get("signature")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        date: project
-            .get("date")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        name: get("name"),
+        title: get("title"),
+        signature: get("signature"),
+        date: get("date"),
+        description: get("description"),
+        tags: project
+            .get("tags")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
     };
     let Some(docs) = backup.get("docs").and_then(Value::as_table) else {
         return Err(invalid("缺少 `[docs]` 表".to_string()));
@@ -860,6 +932,8 @@ mod tests {
             title: Some("默认标题".to_string()),
             signature: Some("某某办公室".to_string()),
             date: Some("2026年12月30日".to_string()),
+            description: Some("项目说明".to_string()),
+            tags: vec!["工作".to_string(), "年度".to_string()],
         };
         save_project_meta(&path, &meta).unwrap();
         assert_eq!(load_project_meta(&path).unwrap(), meta);
@@ -1012,6 +1086,222 @@ mod tests {
             load_doc_meta(&missing),
             Err(DocError::Unreadable { .. })
         ));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn description_and_tags_round_trip_and_keep_none_vs_blank() {
+        let root = scratch("proj-desc-tags");
+        let path = root.join("project.toml");
+        let meta = ProjectMeta {
+            name: Some("项目".to_string()),
+            description: Some("项目说明".to_string()),
+            tags: vec!["工作".to_string(), "Work".to_string()],
+            ..ProjectMeta::default()
+        };
+        save_project_meta(&path, &meta).unwrap();
+        assert_eq!(load_project_meta(&path).unwrap(), meta);
+
+        // description 的缺键与显式空串保持区分。
+        save_project_meta(
+            &path,
+            &ProjectMeta {
+                description: None,
+                tags: Vec::new(),
+                ..ProjectMeta::default()
+            },
+        )
+        .unwrap();
+        assert!(!read(&path).contains("description"), "缺键不写");
+        assert!(!read(&path).contains("tags"), "空标签不写");
+        let loaded = load_project_meta(&path).unwrap();
+        assert_eq!(loaded.description, None);
+        assert!(loaded.tags.is_empty());
+
+        save_project_meta(
+            &path,
+            &ProjectMeta {
+                description: Some(String::new()),
+                ..ProjectMeta::default()
+            },
+        )
+        .unwrap();
+        assert!(read(&path).contains("description = \"\""));
+        assert_eq!(
+            load_project_meta(&path).unwrap().description,
+            Some(String::new()),
+            "显式空串保留为 Some(\"\")"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn old_project_toml_without_new_fields_loads_as_none_and_empty() {
+        let root = scratch("proj-legacy");
+        let path = root.join("project.toml");
+        write(&path, "name = \"老项目\"\ntitle = \"默认标题\"\n");
+        let meta = load_project_meta(&path).unwrap();
+        assert_eq!(meta.name.as_deref(), Some("老项目"));
+        assert_eq!(meta.description, None);
+        assert!(meta.tags.is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn tags_and_description_type_errors_are_reported() {
+        let root = scratch("proj-new-types");
+        let cases = [
+            ("tags 不是数组", "tags = \"工作\"\n", "字符串数组", "字符串"),
+            ("tags 是整数", "tags = 1\n", "字符串数组", "整数"),
+            (
+                "tags 含非字符串",
+                "tags = [\"工作\", 1]\n",
+                "字符串数组",
+                "含非字符串元素的数组",
+            ),
+            ("description 非字符串", "description = 1\n", "字符串", "整数"),
+        ];
+        for (name, text, expected, found) in cases {
+            let path = root.join(format!("{name}.toml"));
+            write(&path, text);
+            let err = load_project_meta(&path).expect_err("应报类型错误");
+            assert!(
+                matches!(&err, DocError::WrongType { expected: e, found: f, .. } if *e == expected && *f == found),
+                "{name}: {err}"
+            );
+        }
+        // 文档表仍要求全是字符串：给 属性.toml 写数组依然被拒。
+        let doc = root.join("属性.toml");
+        write(&doc, "doc-id = \"doc-1\"\ntitle = [\"标题\"]\n");
+        let err = load_doc_meta(&doc).expect_err("文档表不接受数组");
+        assert!(
+            matches!(&err, DocError::WrongType { key, expected, .. } if key == "title" && *expected == "字符串"),
+            "{err}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn normalize_project_tags_trims_drops_blank_and_dedups_case_insensitively() {
+        let raw: Vec<String> = [" 工作 ", "工作", "", "   ", "Work", "work", "工 作", "年度"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            normalize_project_tags(&raw),
+            vec!["工作", "Work", "工 作", "年度"],
+            "trim、去空、忽略大小写去重、保留首次写法与顺序"
+        );
+        assert!(normalize_project_tags(&["   ".to_string()]).is_empty());
+
+        let root = scratch("proj-tags-save");
+        let path = root.join("project.toml");
+        save_project_meta(
+            &path,
+            &ProjectMeta {
+                tags: raw,
+                ..ProjectMeta::default()
+            },
+        )
+        .unwrap();
+        let text = read(&path);
+        assert!(text.contains("tags = ["), "{text}");
+        assert!(!text.contains(" 工作 "), "保存时已规范化：{text}");
+        let loaded = load_project_meta(&path).unwrap();
+        assert_eq!(loaded.tags, vec!["工作", "Work", "工 作", "年度"]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn load_project_meta_keeps_raw_tag_spelling_and_order() {
+        let root = scratch("proj-tags-raw");
+        let path = root.join("project.toml");
+        write(&path, "tags = [\" b \", \"A\", \"a\", \"\"]\n");
+        let meta = load_project_meta(&path).unwrap();
+        assert_eq!(
+            meta.tags,
+            vec![" b ".to_string(), "A".to_string(), "a".to_string(), "".to_string()],
+            "加载只校验类型，不悄悄改值"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn backup_carries_description_and_tags_and_restores_compatibly() {
+        let root = scratch("backup-tags");
+        std::fs::create_dir_all(root.join("docs/doc-a")).unwrap();
+        save_project_meta(
+            &root.join("project.toml"),
+            &ProjectMeta {
+                name: Some("项目".to_string()),
+                description: Some("项目说明".to_string()),
+                tags: vec!["工作".to_string(), "年度".to_string()],
+                ..ProjectMeta::default()
+            },
+        )
+        .unwrap();
+        save_doc_meta(
+            &root.join("docs/doc-a/属性.toml"),
+            &DocMeta {
+                doc_id: "doc-a".to_string(),
+                title: Some("公文".to_string()),
+                ..empty_doc()
+            },
+        )
+        .unwrap();
+        let backup = root.join("备份.toml");
+        export_meta_backup(&root, &backup).unwrap();
+        let text = read(&backup);
+        assert!(text.contains("format_version = 1"), "{text}");
+        assert!(text.contains("description = \"项目说明\""), "{text}");
+        assert!(text.contains("tags = ["), "{text}");
+
+        // 恢复到空目录：内容语义一致（标签按保存规范）。
+        let dst = scratch("backup-tags-dst");
+        restore_meta_backup(&dst, &backup).unwrap();
+        let restored = load_project_meta(&dst.join("project.toml")).unwrap();
+        assert_eq!(restored.description.as_deref(), Some("项目说明"));
+        assert_eq!(restored.tags, vec!["工作", "年度"]);
+        assert!(dst.join("docs/doc-a/属性.toml").is_file());
+        std::fs::remove_dir_all(&dst).ok();
+
+        // 旧备份缺 description / tags：能恢复为 None / 空数组。
+        let legacy = root.join("旧备份.toml");
+        write(
+            &legacy,
+            "format_version = 1\n\n[project]\nname = \"旧项目\"\n\n[docs]\n",
+        );
+        restore_meta_backup(&root, &legacy).unwrap();
+        let restored = load_project_meta(&root.join("project.toml")).unwrap();
+        assert_eq!(restored.name.as_deref(), Some("旧项目"));
+        assert_eq!(restored.description, None);
+        assert!(restored.tags.is_empty());
+
+        // 导出前校验新增字段：project.toml 里 tags 类型不对时整份不导出、不生成目标文件。
+        let bad_ws = scratch("backup-tags-bad-ws");
+        write(&bad_ws.join("project.toml"), "name = \"x\"\ntags = [\"a\", 1]\n");
+        let bad_target = bad_ws.join("不应生成.toml");
+        let err = export_meta_backup(&bad_ws, &bad_target).expect_err("应拒绝导出");
+        assert!(matches!(err, DocError::WrongType { .. }), "{err}");
+        assert!(!bad_target.exists(), "导出失败不生成目标文件");
+        std::fs::remove_dir_all(&bad_ws).ok();
+
+        // 非法 tags 的新备份被拒绝，工作区保持旧备份恢复后的状态。
+        let before = read(&root.join("project.toml"));
+        let bak_before = std::fs::read(root.join("project.toml.bak")).ok();
+        let bad = root.join("坏标签备份.toml");
+        write(
+            &bad,
+            "format_version = 1\n\n[project]\nname = \"x\"\ntags = [\"a\", 1]\n\n[docs]\n",
+        );
+        let err = restore_meta_backup(&root, &bad).expect_err("应拒绝坏 tags");
+        assert!(matches!(err, DocError::Backup { .. }), "{err}");
+        assert_eq!(read(&root.join("project.toml")), before, "工作区不变");
+        assert_eq!(
+            std::fs::read(root.join("project.toml.bak")).ok(),
+            bak_before,
+            "拒绝时 .bak 也不变"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 }

@@ -243,6 +243,8 @@ fn open_fixture(tag: &str, body: &str) -> Fixture {
             title: Some("项目默认标题".to_owned()),
             signature: Some("某某办公室".to_owned()),
             date: None,
+            description: None,
+            tags: Vec::new(),
         },
     )
     .expect("写项目默认属性");

@@ -408,6 +408,8 @@ pub fn create_project_dir(root: &Path, name: &str) -> Result<(), ProjectError> {
         title: None,
         signature: None,
         date: None,
+        description: None,
+        tags: Vec::new(),
     };
     save_project_meta(&project_toml, &meta).map_err(|e| doc_err(&project_toml, e))?;
 
@@ -867,6 +869,8 @@ mod tests {
                 title: Some("项目默认标题".into()),
                 signature: Some("某某办公室".into()),
                 date: None,
+                description: None,
+                tags: Vec::new(),
             },
         )
         .unwrap();
