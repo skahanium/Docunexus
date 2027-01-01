@@ -330,8 +330,8 @@ fn theme_switch_changes_ink_hash_and_text_remains_legible_in_both_themes() {
     assert_eq!(app.cpui_theme().background, Tokens::light().bg_window);
     let light_hash = ink_hash(&target);
 
-    // 打开抽屉 → 设置标签 → 选择“深色”
-    let toggle_rect = find_text_rect(&ctx, "抽屉").expect("顶栏应有抽屉按钮");
+    // S5.5：写作页旧抽屉不再由顶栏“抽屉”按钮打开，改由窄图标栏底部“设置”打开到设置页。
+    let toggle_rect = find_text_rect(&ctx, "设置").expect("窄图标栏底部应有设置按钮");
     click_at(
         &mut ctx,
         &mut target,
@@ -340,14 +340,11 @@ fn theme_switch_changes_ink_hash_and_text_remains_legible_in_both_themes() {
         (toggle_rect.1 + toggle_rect.3) / 2.0,
     );
     frame_n(&mut ctx, &mut target, &mut app, 6);
-    assert!(app.shell.drawer_open, "点击抽屉按钮后抽屉应打开");
-    let tab_rect = find_text_rect(&ctx, "设置").expect("抽屉应有设置标签");
-    click_at(
-        &mut ctx,
-        &mut target,
-        &mut app,
-        (tab_rect.0 + tab_rect.2) / 2.0,
-        (tab_rect.1 + tab_rect.3) / 2.0,
+    assert!(app.shell.drawer_open, "点击设置按钮后旧抽屉应打开");
+    assert_eq!(
+        app.shell.drawer_tab,
+        dnx_app::ui::shell::DrawerTab::Settings,
+        "应直接停在设置页"
     );
     frame_n(&mut ctx, &mut target, &mut app, 4);
     assert!(all_text_contains(&ctx, "外观主题"), "抽屉设置页应在");
@@ -395,7 +392,7 @@ fn theme_switch_changes_ink_hash_and_text_remains_legible_in_both_themes() {
     assert_ne!(light_hash, dark_hash, "深浅主题整体墨迹哈希应改变");
 
     // 深色主题下各区域文字都能找到且对比清晰（没有深色字配深底色）
-    for label in ["主题项目", "测试公文", "结构大纲", "导出", "外观主题"] {
+    for label in ["主题项目", "测试公文", "属性", "导出", "外观主题"] {
         let rect = find_text_rect(&ctx, label)
             .unwrap_or_else(|| panic!("深色主题下应能找到文字 {label}"));
         let spread = max_luminance_spread(&target, rect);

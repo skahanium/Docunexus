@@ -87,6 +87,18 @@ fn click_at(ctx: &mut Context, target: &mut Offscreen, app: &mut DnxApp, x: f32,
     ctx.input.pointer = None;
 }
 
+fn click_text(ctx: &mut Context, target: &mut Offscreen, app: &mut DnxApp, exact: &str) {
+    let rect = find_exact_text_rect(ctx, exact)
+        .unwrap_or_else(|| panic!("可访问性树里应能找到 `{exact}`"));
+    click_at(
+        ctx,
+        target,
+        app,
+        (rect.0 + rect.2) / 2.0,
+        (rect.1 + rect.3) / 2.0,
+    );
+}
+
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -274,6 +286,9 @@ fn clicking_third_outline_item_selects_heading_span_in_editor() {
     assert!(body[third.span.start..third.span.end].contains("第三条"));
     let third_label = format!("{}{}", third.number, third.title);
 
+    // S5.5：结构大纲改为窄图标栏“大纲”打开的左侧滑出面板。
+    click_text(&mut ctx, &mut target, &mut app, "打开结构大纲");
+    frame_n(&mut ctx, &mut target, &mut app, 4);
     let rect = find_exact_text_rect(&ctx, &third_label)
         .unwrap_or_else(|| panic!("大纲应显示第三项 `{third_label}`"));
     click_at(
@@ -497,8 +512,11 @@ fn selecting_another_document_loads_its_body_into_editor() {
         "# 甲标题\n\n甲的正文。\n"
     };
 
+    // S5.5：切换公文从窄栏“公文”打开的滑出面板点击。
+    click_text(&mut ctx, &mut target, &mut app, "打开公文列表");
+    frame_n(&mut ctx, &mut target, &mut app, 4);
     let rect = find_exact_text_rect(&ctx, other_title)
-        .unwrap_or_else(|| panic!("侧栏应显示 `{other_title}`"));
+        .unwrap_or_else(|| panic!("公文面板应显示 `{other_title}`"));
     click_at(
         &mut ctx,
         &mut target,

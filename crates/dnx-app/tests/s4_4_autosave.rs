@@ -562,14 +562,22 @@ fn switching_document_flushes_pending_body_and_blocks_on_failure() {
     frame_n(&mut ctx, &mut target, &mut app, 2);
     assert_eq!(read_body(&root, &id_alpha), "初始A", "尚未落盘");
 
-    // 点击侧栏 Beta文档：切换前先 flush Alpha → 磁盘落盘并切到 Beta
+    // 点击公文滑出面板 Beta文档：切换前先 flush Alpha → 磁盘落盘并切到 Beta
+    click_text(&mut ctx, &mut target, &mut app, "打开公文列表");
+    frame_n(&mut ctx, &mut target, &mut app, 4);
     click_text(&mut ctx, &mut target, &mut app, "Beta文档");
     frame_n(&mut ctx, &mut target, &mut app, 6);
     assert_eq!(read_body(&root, &id_alpha), "初始AA改", "切换前应先落盘旧公文");
     assert_eq!(app.editor.as_ref().unwrap().doc_id, id_beta);
     assert_eq!(app.editor.as_ref().unwrap().draft.buffer, "初始B");
+    assert!(
+        app.writing_ui.left_panel.is_none(),
+        "切换成功后滑出面板应关闭"
+    );
 
     // 切回 Alpha（从磁盘载入已落盘内容），再改动，然后把其目录删掉 → 切换到 Beta 被阻止
+    click_text(&mut ctx, &mut target, &mut app, "打开公文列表");
+    frame_n(&mut ctx, &mut target, &mut app, 4);
     click_text(&mut ctx, &mut target, &mut app, "Alpha文档");
     frame_n(&mut ctx, &mut target, &mut app, 6);
     assert_eq!(app.editor.as_ref().unwrap().draft.buffer, "初始AA改");
@@ -580,11 +588,18 @@ fn switching_document_flushes_pending_body_and_blocks_on_failure() {
     frame_n(&mut ctx, &mut target, &mut app, 2);
     std::fs::remove_dir_all(root.join("docs").join(&id_alpha)).unwrap();
 
+    click_text(&mut ctx, &mut target, &mut app, "打开公文列表");
+    frame_n(&mut ctx, &mut target, &mut app, 4);
     click_text(&mut ctx, &mut target, &mut app, "Beta文档");
     frame_n(&mut ctx, &mut target, &mut app, 4);
     assert_eq!(
         app.editor.as_ref().unwrap().doc_id, id_alpha,
         "落盘失败时不应切换公文"
+    );
+    assert_eq!(
+        app.writing_ui.left_panel,
+        Some(dnx_app::ui::editor_screen::LeftPanel::Docs),
+        "切换失败时滑出面板应保持打开，草稿与当前公文不丢"
     );
     assert_eq!(app.sidebar_state.selected_doc.as_deref(), Some(id_alpha.as_str()));
     assert!(

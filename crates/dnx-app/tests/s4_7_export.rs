@@ -564,9 +564,7 @@ fn saving_a_historical_version_writes_that_version_with_the_current_template() {
     fx.app.refresh_history();
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
 
-    // 历史页每条提交行都有“另存为 docx”。
-    click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "抽屉");
-    frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
+    // 历史页每条提交行都有“另存为 docx”（S5.5：顶栏“历史”直接打开旧抽屉历史页）。
     click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "历史");
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
     click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "另存为 docx");

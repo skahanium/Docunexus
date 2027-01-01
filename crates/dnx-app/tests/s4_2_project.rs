@@ -10,7 +10,8 @@ use dnx_app::project;
 use dnx_app::settings::{ThemePreference, load_settings, save_settings};
 use dnx_app::library::{self, RegistryLoad};
 use dnx_app::ui::home;
-use dnx_app::ui::sidebar::{NEW_DOC_DIALOG_KEY, ProjectWorkspace};
+use dnx_app::ui::project_page;
+use dnx_app::ui::sidebar::ProjectWorkspace;
 use dnx_app::ui::{AppStage, DnxApp, Screen};
 use dnx_font::{FontConfig, FontFaceIndices, LoadedFont};
 
@@ -351,10 +352,12 @@ fn opening_project_with_three_docs_shows_two_titles_and_broken_entry_with_reason
     assert!(app.editor.is_some(), "应加载编辑会话");
     let _ = id2;
 
-    // 写作页旧左栏：点击破坏条目不可改变选中态，只在状态栏显示完整原因
+    // 写作页公文滑出面板：点窄栏“公文”打开，点击破坏条目不可改变选中态，只在状态栏显示完整原因
+    click_text(&mut ctx, &mut target, &mut app, "打开公文列表");
+    frame_n(&mut ctx, &mut target, &mut app, 4);
     let selected_before = app.sidebar_state.selected_doc.clone();
     let broken_in_shell = find_text_contains_rect(&ctx, &id3)
-        .expect("旧左栏应显示破坏条目");
+        .expect("公文滑出面板应显示破坏条目");
     click_at(
         &mut ctx,
         &mut target,
@@ -435,12 +438,11 @@ fn new_doc_dialog_rejects_blank_and_creates_selected_document() {
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
     frame_n(&mut ctx, &mut target, &mut app, 4);
     app.open_project_from_library(&root).expect("打开项目");
-    // 过渡测试：新建公文对话框仍属于旧写作外壳（S5.4 前不在项目页提供新建入口），
-    // 这里直接切到写作页验证旧对话框行为未被本步破坏。
-    app.screen = Screen::Writing;
+    // S5.5：新建公文入口已迁到项目页（写作页不再保留左侧常驻栏与“新建公文”）。
     frame_n(&mut ctx, &mut target, &mut app, 4);
+    assert_eq!(app.screen, Screen::Project, "打开项目后先停在项目页");
 
-    // 无公文空态：主区与左栏都给出说明与“新建公文”入口
+    // 无公文空态：说明与“新建公文”入口
     assert!(all_text_contains(&ctx, "这个项目还没有公文"), "无公文空态应说明");
     // 打开新建公文对话框
     click_text(&mut ctx, &mut target, &mut app, "新建公文");
@@ -451,7 +453,7 @@ fn new_doc_dialog_rejects_blank_and_creates_selected_document() {
     );
 
     // 空标题（纯空白）拒绝并提示，不关闭、不创建
-    app.sidebar_state.new_doc_title = "   ".to_owned();
+    app.project_page.new_doc_title = "   ".to_owned();
     frame_n(&mut ctx, &mut target, &mut app, 2);
     click_text(&mut ctx, &mut target, &mut app, "新建");
     frame_n(&mut ctx, &mut target, &mut app, 4);
@@ -461,15 +463,16 @@ fn new_doc_dialog_rejects_blank_and_creates_selected_document() {
     );
     assert_eq!(app.workspace.as_ref().unwrap().documents.len(), 0);
     assert!(
-        app.sidebar_state.new_doc_error.is_some(),
+        app.project_page.new_doc_error.is_some(),
         "错误状态保留在对话框内"
     );
 
-    // 输入合法标题并创建
-    app.sidebar_state.new_doc_title = "关于做好年度总结的通知".to_owned();
+    // 输入合法标题并创建；成功后自动进入写作页
+    app.project_page.new_doc_title = "关于做好年度总结的通知".to_owned();
     frame_n(&mut ctx, &mut target, &mut app, 2);
     click_text(&mut ctx, &mut target, &mut app, "新建");
     frame_n(&mut ctx, &mut target, &mut app, 6);
+    assert_eq!(app.screen, Screen::Writing, "新建成功后进入写作页");
 
     let ws = app.workspace.as_ref().unwrap();
     assert_eq!(ws.documents.len(), 1, "列表应刷新出新建公文");
@@ -493,7 +496,7 @@ fn new_doc_dialog_rejects_blank_and_creates_selected_document() {
     let attr = std::fs::read_to_string(doc_dir.join("属性.toml")).unwrap();
     assert!(attr.contains(&new_id), "{attr}");
     assert!(root.join(".dnx").is_dir());
-    let _ = NEW_DOC_DIALOG_KEY;
+    let _ = (ProjectWorkspace::refresh, project_page::NEW_DOC_DIALOG_KEY);
 }
 
 #[test]
@@ -560,5 +563,5 @@ fn new_project_dialog_creates_project_under_chosen_parent() {
         all_text_contains(&ctx, "这个项目还没有公文"),
         "项目页应显示无公文空态"
     );
-    let _ = (ProjectWorkspace::refresh, NEW_DOC_DIALOG_KEY);
+    let _ = (ProjectWorkspace::refresh, project_page::NEW_DOC_DIALOG_KEY);
 }

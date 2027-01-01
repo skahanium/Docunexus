@@ -273,8 +273,9 @@ impl Fixture {
         self.root.join("project.toml")
     }
 
-    fn open_drawer(&mut self) {
-        click_text(&mut self.ctx, &mut self.target, &mut self.app, "抽屉");
+    /// S5.5：文档属性改为顶栏“属性”按钮打开的悬浮面板。
+    fn open_attributes(&mut self) {
+        click_text(&mut self.ctx, &mut self.target, &mut self.app, "属性");
         frame_n(&mut self.ctx, &mut self.target, &mut self.app, 4);
     }
 
@@ -315,7 +316,7 @@ fn project_defaults() -> ProjectMeta {
 #[test]
 fn inherited_signature_shows_caption_disabled_input_and_prefills_when_checked() {
     let mut fx = open_fixture("inherited", "正文", project_defaults());
-    fx.open_drawer();
+    fx.open_attributes();
 
     assert!(
         all_text_contains(&fx.ctx, "继承自项目默认：某某办公室"),
@@ -353,7 +354,7 @@ fn inherited_signature_shows_caption_disabled_input_and_prefills_when_checked() 
 #[test]
 fn editing_date_saves_after_debounce_and_recomputes_validation_with_missing_char_warning() {
     let mut fx = open_fixture("date-save", "# 标题\n\n正文", project_defaults());
-    fx.open_drawer();
+    fx.open_attributes();
 
     // 缺字字符：测试字体未覆盖的扩展 B 区字符（逐码点找，不依赖具体字体）。
     let fonts = fx.app.fonts.as_ref().expect("字体集已加载");
@@ -414,6 +415,10 @@ fn editing_date_saves_after_debounce_and_recomputes_validation_with_missing_char
         "校验应报日期缺字警告：{:?}",
         session.draft.diagnostics
     );
+    // S5.5：属性面板是模态悬浮层，先关闭再核对写作页状态栏与保存状态。
+    click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "关闭文档属性");
+    frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
+    assert!(!fx.app.writing_ui.properties_open, "点 × 应关闭属性面板");
     assert!(
         all_text_contains(&fx.ctx, "成文日期：") && all_text_contains(&fx.ctx, "缺字"),
         "状态栏应显示缺字诊断"
@@ -435,8 +440,8 @@ fn attribute_save_keeps_editor_undo_history() {
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 2);
     assert_eq!(fx.buffer(), "初始正文改动");
 
-    // 打开抽屉，勾选成文日期并输入文字，等待到点保存属性
-    fx.open_drawer();
+    // 打开属性悬浮面板，勾选成文日期并输入文字，等待到点保存属性
+    fx.open_attributes();
     let boxes = attribute_checkboxes(&fx.ctx);
     fx.click_node(&boxes[2]);
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
@@ -453,7 +458,11 @@ fn attribute_save_keeps_editor_undo_history() {
     );
     assert_eq!(fx.app.editor.as_ref().unwrap().meta_save_state(), &SaveState::Clean);
 
-    // 回到编辑器让正文获得焦点，注入 Undo：正文回退到输入之前，撤销历史仍在（C-49）。
+    // S5.5：属性面板是模态悬浮层，先点 × 关闭，再回编辑器让正文获得焦点，
+    // 注入 Undo：正文回退到输入之前，撤销历史仍在（C-49）。
+    click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "关闭文档属性");
+    frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
+    assert!(!fx.app.writing_ui.properties_open, "点 × 应关闭属性面板");
     let textarea = node_by_name(&fx.ctx, "初始正文改动")
         .or_else(|| {
             nodes(&fx.ctx)
@@ -530,9 +539,7 @@ fn project_settings_dialog_saves_defaults_refreshes_project_name_and_inherited_c
     click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "测试公文");
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 6);
     assert_eq!(fx.app.screen, Screen::Writing);
-    fx.open_drawer();
-    click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "属性");
-    frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
+    fx.open_attributes();
     assert!(
         all_text_contains(&fx.ctx, "继承自项目默认：某某办公室（新）"),
         "项目默认保存后属性页继承说明应更新"
@@ -566,7 +573,7 @@ fn project_settings_dialog_saves_defaults_refreshes_project_name_and_inherited_c
 #[test]
 fn empty_effective_title_shows_error_caption_but_still_saves_meta() {
     let mut fx = open_fixture("empty-title", "正文", project_defaults());
-    fx.open_drawer();
+    fx.open_attributes();
     // 清空文档级标题（有效标题 = 文档级空串，不再回落项目默认）。
     let session = fx.app.editor.as_mut().unwrap();
     session.doc_meta.title = Some(String::new());
@@ -641,13 +648,22 @@ fn cleared_title_stays_openable_and_listed_after_switching_documents() {
     );
 
     // 切到 B 再切回 A：清空标题的公文必须仍能打开，否则作者没有入口把标题补回来。
+    // S5.5：公文列表改为窄栏“公文”打开的左侧滑出面板。
+    click_text(&mut ctx, &mut target, &mut app, "打开公文列表");
+    frame_n(&mut ctx, &mut target, &mut app, 4);
     click_text(&mut ctx, &mut target, &mut app, "B文档");
     frame_n(&mut ctx, &mut target, &mut app, 6);
     assert_eq!(app.editor.as_ref().unwrap().doc_id, id_b);
+    assert!(
+        app.writing_ui.left_panel.is_none(),
+        "切换公文成功后滑出面板应关闭"
+    );
 
+    click_text(&mut ctx, &mut target, &mut app, "打开公文列表");
+    frame_n(&mut ctx, &mut target, &mut app, 4);
     assert!(
         all_text_contains(&ctx, UNTITLED_DOC_LABEL),
-        "左导航应把空标题公文显示为占位文案而不是损坏条目"
+        "公文列表应把空标题公文显示为占位文案而不是损坏条目"
     );
     click_text(&mut ctx, &mut target, &mut app, UNTITLED_DOC_LABEL);
     frame_n(&mut ctx, &mut target, &mut app, 6);
@@ -664,8 +680,8 @@ fn cleared_title_stays_openable_and_listed_after_switching_documents() {
         app.sidebar_state.status_bar
     );
 
-    // 属性页仍给出错误说明，作者可以在这里把标题补回来。
-    click_text(&mut ctx, &mut target, &mut app, "抽屉");
+    // 属性面板仍给出错误说明，作者可以在这里把标题补回来。
+    click_text(&mut ctx, &mut target, &mut app, "属性");
     frame_n(&mut ctx, &mut target, &mut app, 4);
     assert!(all_text_contains(&ctx, "标题为空，导出时会被拒绝"));
 }
@@ -673,7 +689,7 @@ fn cleared_title_stays_openable_and_listed_after_switching_documents() {
 #[test]
 fn whitespace_only_title_is_not_reported_as_export_rejected() {
     let mut fx = open_fixture("whitespace-title", "正文", project_defaults());
-    fx.open_drawer();
+    fx.open_attributes();
     {
         let session = fx.app.editor.as_mut().unwrap();
         session.doc_meta.title = Some("   ".to_owned());

@@ -22,6 +22,7 @@ use crate::project;
 use crate::settings::{AppSettings, SettingsError, ThemePreference, load_settings, save_settings};
 
 pub mod editor;
+pub mod editor_screen;
 // 界面层的导出对话框（`export`）与编排层的导出（`crate::export`）同名不同层：
 // 本模块里的 `export::` 指界面层，编排层一律写全路径 `crate::export::`。
 pub mod export;
@@ -145,6 +146,8 @@ pub struct DnxApp {
     pub library: LibraryUi,
     /// 项目页骨架的公文列表缓存。
     pub project_page: project_page::ProjectPageState,
+    /// 写作页界面状态（S5.5：左侧滑出面板、文档属性悬浮面板）。
+    pub writing_ui: editor_screen::WritingUi,
     /// 可复用字体配置表单。
     pub font_form: FontSetupForm,
     /// 应用外壳状态。
@@ -204,8 +207,6 @@ pub struct DnxApp {
     /// 需要弹对话框告知作者的配置损坏原因（`ui.toml` 读不出等）。
     pub config_notice: Option<String>,
     config_notice_dialog_opened: bool,
-    /// 侧栏请求在本帧打开的目录选择对话框 key。
-    pending_folder_request: Option<&'static str>,
 }
 
 impl DnxApp {
@@ -281,6 +282,7 @@ impl DnxApp {
             screen: Screen::Home,
             library: LibraryUi::default(),
             project_page: project_page::ProjectPageState::default(),
+            writing_ui: editor_screen::WritingUi::default(),
             font_form,
             shell: ShellState::default(),
             sidebar_state: SidebarState::default(),
@@ -311,7 +313,6 @@ impl DnxApp {
             history_dirty: false,
             config_notice,
             config_notice_dialog_opened: false,
-            pending_folder_request: None,
         };
 
         // 字体门禁通过后固定进入首页项目库：按 S5.1 规则做一次 last_project 迁移并读取摘要，
@@ -385,6 +386,7 @@ impl DnxApp {
         self.workspace = None;
         self.project_attrs = None;
         self.project_page.reset();
+        self.writing_ui.reset();
         self.repo = None;
         self.repo_error = None;
         self.shell.drawer_open = false;
@@ -493,6 +495,8 @@ impl DnxApp {
             .as_ref()
             .is_some_and(|session| session.doc_id == doc_id)
         {
+            self.writing_ui.reset();
+            self.shell.drawer_open = false;
             self.screen = Screen::Writing;
             self.history_dirty = true;
             Ok(())
@@ -737,6 +741,7 @@ impl DnxApp {
         self.refresh_project_page_data();
         self.history_dirty = true;
         self.shell.drawer_open = false;
+        self.writing_ui.reset();
         self.library.error = None;
         self.screen = Screen::Project;
         Ok(())
@@ -2002,51 +2007,21 @@ impl DnxApp {
     }
 
     /// 处理目录选择对话框的结果：`dir` 为选中的目录。`key` 为首页的
-    /// [`home::OPEN_EXISTING_DIALOG_KEY`] / [`home::NEW_PROJECT_PARENT_DIALOG_KEY`]，或旧写作壳的
-    /// [`sidebar::OPEN_FOLDER_DIALOG_KEY`] / [`sidebar::NEW_PROJECT_PARENT_DIALOG_KEY`]。
+    /// [`home::OPEN_EXISTING_DIALOG_KEY`] / [`home::NEW_PROJECT_PARENT_DIALOG_KEY`]。
     ///
     /// 界面层文件对话框回调与离屏测试都走这一条路径。
     pub fn handle_folder_dialog_result(&mut self, key: &str, dir: &Path) {
         match key {
             home::OPEN_EXISTING_DIALOG_KEY => {
                 let _ = self.open_project_from_library(dir);
-                return;
             }
             home::NEW_PROJECT_PARENT_DIALOG_KEY => {
                 self.library.pending_new_project_parent = Some(dir.to_path_buf());
                 self.library.new_project_name.clear();
                 self.library.new_project_error = None;
-                return;
             }
             _ => {}
         }
-        match key {
-            sidebar::OPEN_FOLDER_DIALOG_KEY => {
-                // 切换项目前先把正文与两类属性同步落盘（S4.5 §3.4）；失败则不切换项目。
-                if let Err(err) = self.flush() {
-                    self.sidebar_state.status_bar = format!("保存失败，未切换项目：{err}");
-                    return;
-                }
-                match sidebar::open_project_dir(dir, &self.settings_path, &mut self.sidebar_state)
-                {
-                    Ok(ws) => {
-                        self.workspace = Some(ws);
-                        self.sync_project_attrs();
-                        self.sync_repo();
-                    }
-                    Err(msg) => self.sidebar_state.status_bar = msg,
-                }
-            }
-            sidebar::NEW_PROJECT_PARENT_DIALOG_KEY => {
-                self.sidebar_state.pending_new_project_parent = Some(dir.to_path_buf());
-                self.sidebar_state.new_project_name.clear();
-                self.sidebar_state.new_project_error = None;
-                self.sidebar_state.open_new_project_dialog = true;
-            }
-            _ => {}
-        }
-        self.sync_shell_project_name();
-        self.sync_editor_with_selection();
     }
     /// 渲染首页项目库（S5.3 §3.2）：界面结果转交导航/编排方法，并处理首页的文件对话框回调。
     pub(crate) fn show_home_screen(&mut self, ui: &mut Ui<'_>, tokens: &theme::Tokens) {
@@ -2200,9 +2175,29 @@ impl DnxApp {
         editor::schedule_wake_if_needed(ui, &mut self.editor_ui, next_due);
     }
 
-    /// 渲染写作页（过渡期沿用阶段 4 旧外壳；S5.5 整体替换）。
+    /// 渲染写作页（S5.5 C 方向写作页外框：窄图标栏、写作顶栏、纸面编辑区、左侧滑出、
+    /// 文档属性悬浮面板；旧右侧抽屉只暂留历史/设置）。
     pub(crate) fn show_writing_screen(&mut self, ui: &mut Ui<'_>, tokens: &theme::Tokens) {
         let ui_fonts = self.ui_fonts;
+        // 离开写作页或重置后，若属性对话框还留着上一轮的打开状态则先关闭。
+        if !self.writing_ui.properties_open
+            && ui.is_dialog_open(editor_screen::META_PANEL_KEY)
+        {
+            ui.close_dialog(editor_screen::META_PANEL_KEY);
+        }
+        // 进入写作页必须有当前项目与编辑会话：缺失时显示简短空态（无可编辑输入框），
+        // 由作者返回项目页选择公文。
+        if self.workspace.is_none() || self.editor.is_none() {
+            let back = editor_screen::show_writing_empty_state(ui, tokens, ui_fonts);
+            if back {
+                if self.workspace.is_some() {
+                    let _ = self.back_to_project();
+                } else {
+                    self.screen = Screen::Home;
+                }
+            }
+            return;
+        }
         if self.shell.drawer_open
             && self.shell.drawer_tab == shell::DrawerTab::Settings
             && self.shell.settings_subtab == shell::SettingsSubtab::General
@@ -2232,9 +2227,10 @@ impl DnxApp {
             .iter()
             .filter(|i| !i.choice.is_builtin())
             .count();
-        let outcome = shell::show_shell(
+        let outcome = editor_screen::show_editor_screen(
             ui,
-            shell::ShellArgs {
+            editor_screen::EditorScreenArgs {
+                writing: &mut self.writing_ui,
                 state: &mut self.shell,
                 theme_pref: self.settings.theme,
                 ui_fonts,
@@ -2246,11 +2242,11 @@ impl DnxApp {
                 project_attrs: &mut self.project_attrs,
                 history: &mut self.history_ui,
                 history_snapshot: &self.history_snapshot,
-                templates: &mut self.templates_ui,
                 commit_enabled,
                 commit_blocked_reason: commit_blocked_reason.clone(),
                 workspace_dirty,
                 export_enabled,
+                templates: &mut self.templates_ui,
                 font_form: &mut self.font_form,
                 fonts_toml: &self.fonts_toml_path,
                 font_status: &self.font_validation_status,
@@ -2263,6 +2259,20 @@ impl DnxApp {
             },
             tokens,
         );
+        if outcome.back_clicked {
+            let left = self.back_to_project();
+            if left.is_ok() {
+                self.shell.drawer_open = false;
+                if ui.is_dialog_open(editor_screen::META_PANEL_KEY) {
+                    ui.close_dialog(editor_screen::META_PANEL_KEY);
+                }
+            }
+        }
+        if let Some(doc_id) = outcome.doc_clicked.clone() {
+            if self.open_document_in_current_project(&doc_id).is_ok() {
+                self.writing_ui.left_panel = None;
+            }
+        }
         if let Some(next) = outcome.theme_changed {
             self.persist_theme(next);
         }
@@ -2345,56 +2355,6 @@ impl DnxApp {
             self.open_export_dialog();
             ui.open_dialog(export::EXPORT_DIALOG_KEY);
         }
-        if let Some(req) = outcome.folder_dialog_request {
-            self.pending_folder_request = Some(req);
-        }
-        if let Some(req) = self.pending_folder_request.take() {
-            let title = match req {
-                sidebar::OPEN_FOLDER_DIALOG_KEY => "打开项目目录",
-                sidebar::NEW_PROJECT_PARENT_DIALOG_KEY => "选择新建项目的父目录",
-                _ => "选择目录",
-            };
-            ui.show_file_dialog(req, FileDialog::open_folder().title(title));
-        }
-
-        if let Some(paths) = ui.file_dialog_result(sidebar::OPEN_FOLDER_DIALOG_KEY) {
-            if let Some(dir) = paths.first() {
-                self.handle_folder_dialog_result(sidebar::OPEN_FOLDER_DIALOG_KEY, dir);
-            }
-        }
-        if let Some(paths) = ui.file_dialog_result(sidebar::NEW_PROJECT_PARENT_DIALOG_KEY) {
-            if let Some(dir) = paths.first() {
-                self.handle_folder_dialog_result(
-                    sidebar::NEW_PROJECT_PARENT_DIALOG_KEY,
-                    dir,
-                );
-            }
-        }
-
-        let old_root = self.workspace.as_ref().map(|ws| ws.root.clone());
-        let mut flushed_outcome: Option<FlushOutcome> = None;
-        let mut before_switch = || {
-            attrs::flush_all(&mut self.editor, &mut self.project_attrs)
-                .map(|outcome| {
-                    flushed_outcome = Some(outcome);
-                })
-                .map_err(|err| err.to_string())
-        };
-        sidebar::show_project_dialogs(
-            ui,
-            &mut self.workspace,
-            &mut self.sidebar_state,
-            &self.settings_path,
-            &mut before_switch,
-            tokens,
-        );
-        if let Some(outcome) = flushed_outcome
-            && self.workspace.as_ref().map(|ws| ws.root.clone()) == old_root
-        {
-            self.apply_flush_outcome(outcome);
-            self.history_dirty = true;
-        }
-
         // 历史相关对话框（S4.6）：提交说明、回滚 / 删标签确认、清除历史两次确认、写锁提示。
         inspector::show_history_dialogs(ui, &mut self.history_ui, tokens);
         for request in std::mem::take(&mut self.history_ui.requests) {

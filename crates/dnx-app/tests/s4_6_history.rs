@@ -288,14 +288,19 @@ impl Fixture {
         self.app.history_snapshot.commits.len()
     }
 
-    fn open_drawer(&mut self) {
-        click_text(&mut self.ctx, &mut self.target, &mut self.app, "抽屉");
-        frame_n(&mut self.ctx, &mut self.target, &mut self.app, 4);
-    }
-
-    fn open_history_tab(&mut self) {
-        click_text(&mut self.ctx, &mut self.target, &mut self.app, "历史");
-        frame_n(&mut self.ctx, &mut self.target, &mut self.app, 4);
+    /// S5.5：顶栏“历史”按钮直接打开旧抽屉的历史页（开关语义，已在该页时不重复点）。
+    fn open_history_drawer(&mut self) {
+        let already = self.app.shell.drawer_open
+            && self.app.shell.drawer_tab == dnx_app::ui::shell::DrawerTab::History;
+        if !already {
+            click_text(&mut self.ctx, &mut self.target, &mut self.app, "历史");
+            frame_n(&mut self.ctx, &mut self.target, &mut self.app, 4);
+        }
+        assert!(
+            self.app.shell.drawer_open
+                && self.app.shell.drawer_tab == dnx_app::ui::shell::DrawerTab::History,
+            "顶栏“历史”应打开旧抽屉历史页"
+        );
     }
 
     fn click_editor(&mut self) {
@@ -370,8 +375,7 @@ fn three_commits_list_newest_first_and_blank_message_shows_placeholder() {
         "列表新的在前；说明为空的那条在最末"
     );
 
-    fx.open_drawer();
-    fx.open_history_tab();
+    fx.open_history_drawer();
     assert!(all_text_contains(&fx.ctx, "提交总数：3"));
     assert!(all_text_contains(&fx.ctx, "第三次提交"));
     assert!(all_text_contains(&fx.ctx, "第二次提交"));
@@ -409,8 +413,7 @@ fn selecting_a_commit_shows_diff_prefixes_and_keeps_absent_apart_from_blank() {
     fx.commit_via_ui(Some("第二版"));
     assert_eq!(fx.commits(), 2);
 
-    fx.open_drawer();
-    fx.open_history_tab();
+    fx.open_history_drawer();
     click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "第二版");
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
 
@@ -440,8 +443,7 @@ fn purge_needs_two_confirmations_and_keeps_workspace_when_unchecked() {
     fx.commit_via_ui(Some("首个提交"));
     assert_eq!(fx.commits(), 1);
 
-    fx.open_drawer();
-    fx.open_history_tab();
+    fx.open_history_drawer();
     click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "彻底清除历史");
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
     assert!(
@@ -542,8 +544,7 @@ fn rollback_with_uncommitted_changes_asks_first_and_cancel_keeps_workspace() {
     let dirty_body = std::fs::read(fx.body_file()).unwrap();
     assert_ne!(dirty_body, v1_body, "工作区应与最新提交不同");
 
-    fx.open_drawer();
-    fx.open_history_tab();
+    fx.open_history_drawer();
     click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "回滚到此版本");
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
     assert!(
@@ -581,8 +582,7 @@ fn tagging_a_selected_commit_and_deleting_it_with_confirmation() {
     fx.commit_via_ui(Some("带标签的提交"));
     assert_eq!(fx.commits(), 1);
 
-    fx.open_drawer();
-    fx.open_history_tab();
+    fx.open_history_drawer();
     click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "带标签的提交");
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
 
@@ -639,8 +639,7 @@ fn purge_with_workspace_deletion_returns_to_no_open_document() {
     assert_eq!(fx.commits(), 1);
     assert!(fx.body_file().is_file());
 
-    fx.open_drawer();
-    fx.open_history_tab();
+    fx.open_history_drawer();
     click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "彻底清除历史");
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
     click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "继续");
@@ -662,8 +661,16 @@ fn purge_with_workspace_deletion_returns_to_no_open_document() {
     assert!(fx.app.editor.is_none(), "应回到“没有打开公文”");
     assert!(fx.app.sidebar_state.selected_doc.is_none());
     assert_eq!(fx.commits(), 0, "历史为空");
+    // S5.5：写作页不再有常驻左栏，无可编辑公文时显示简短空态并给出返回项目页入口。
+    assert!(
+        all_text_contains(&fx.ctx, "没有可编辑的公文"),
+        "写作页应显示无可编辑公文空态"
+    );
+    click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "返回项目页");
+    frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 6);
+    assert_eq!(fx.app.screen, dnx_app::ui::Screen::Project, "应返回项目页");
     assert!(
         all_text_contains(&fx.ctx, "这个项目还没有公文"),
-        "文档列表应刷新为空态"
+        "项目页文档列表应刷新为空态"
     );
 }
