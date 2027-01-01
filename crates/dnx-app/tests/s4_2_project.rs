@@ -8,11 +8,10 @@ use std::time::SystemTime;
 use cpui::{Context, FontSet, Offscreen, Theme};
 use dnx_app::project;
 use dnx_app::settings::{ThemePreference, load_settings, save_settings};
-use dnx_app::ui::sidebar::{
-    NEW_DOC_DIALOG_KEY, NEW_PROJECT_DIALOG_KEY, NEW_PROJECT_PARENT_DIALOG_KEY,
-    OPEN_FOLDER_DIALOG_KEY, ProjectWorkspace,
-};
-use dnx_app::ui::{AppStage, DnxApp, shell::EMPTY_PROJECT_LABEL};
+use dnx_app::library::{self, RegistryLoad};
+use dnx_app::ui::home;
+use dnx_app::ui::sidebar::{NEW_DOC_DIALOG_KEY, ProjectWorkspace};
+use dnx_app::ui::{AppStage, DnxApp, Screen};
 use dnx_font::{FontConfig, FontFaceIndices, LoadedFont};
 
 fn new_context_and_target(theme: Theme) -> (Context, Offscreen) {
@@ -206,24 +205,25 @@ fn no_project_renders_empty_state_with_two_entry_buttons() {
     let fonts_toml = write_valid_fonts(&dir);
     let mut app = DnxApp::new(dir.join("ui.toml"), fonts_toml, dir.join("templates"));
     assert_eq!(app.stage, AppStage::Shell);
+    assert_eq!(app.screen, Screen::Home, "启动固定进入首页项目库");
     assert!(app.workspace.is_none(), "无 last_project 时工作区为空");
 
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
     frame_n(&mut ctx, &mut target, &mut app, 4);
 
-    // 顶栏与左栏都显示“未打开项目”；空态有两个入口按钮，且文字真实渲染出来
-    for text in [EMPTY_PROJECT_LABEL, "打开项目", "新建项目"] {
+    // 首页品牌、标题、空态与两个入口按钮，且文字真实渲染出来
+    for text in ["Docunexus", "项目库", "还没有项目", "打开已有项目", "新建项目"] {
         let rect = find_exact_text_rect(&ctx, text)
             .or_else(|| find_text_contains_rect(&ctx, text))
-            .unwrap_or_else(|| panic!("空态应渲染文字 `{text}`"));
+            .unwrap_or_else(|| panic!("首页空态应渲染文字 `{text}`"));
         assert!(
             max_luminance_spread(&target, rect) > 0.25,
-            "空态文字 `{text}` 应清晰可见"
+            "首页空态文字 `{text}` 应清晰可见"
         );
     }
     assert!(
-        all_text_contains(&ctx, "打开一个已有项目，或新建一个项目开始写作"),
-        "空态应有居中说明"
+        all_text_contains(&ctx, "新建一个项目，或打开磁盘上已有的项目文件夹。"),
+        "首页空态应有说明"
     );
 }
 
@@ -245,13 +245,14 @@ fn opening_project_with_three_docs_shows_two_titles_and_broken_entry_with_reason
 
     let mut app = DnxApp::new(settings.clone(), fonts_toml, outer.join("templates"));
     assert_eq!(app.stage, AppStage::Shell);
+    assert_eq!(app.screen, Screen::Home, "启动固定进入首页");
     assert!(app.workspace.is_none());
 
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
     frame_n(&mut ctx, &mut target, &mut app, 4);
 
-    // 点“打开项目”按钮 → 产生 OpenFolder 文件对话框请求
-    let r = find_exact_text_rect(&ctx, "打开项目").expect("应有打开项目入口");
+    // 点“打开已有项目”按钮 → 产生 OpenFolder 文件对话框请求
+    let r = find_exact_text_rect(&ctx, "打开已有项目").expect("应有打开已有项目入口");
     ctx.input.pointer = Some(((r.0 + r.2) / 2.0, (r.1 + r.3) / 2.0));
     ctx.input.down = true;
     ctx.input.pressed = true;
@@ -264,55 +265,100 @@ fn opening_project_with_three_docs_shows_two_titles_and_broken_entry_with_reason
     ctx.input.pointer = None;
     assert!(
         out.file_dialog.is_some(),
-        "点击打开项目应请求目录选择对话框"
+        "点击打开已有项目应请求目录选择对话框"
     );
     assert_eq!(
         out.file_dialog.as_ref().unwrap().1.kind,
         cpui::FileDialogKind::OpenFolder
     );
 
-    // 模拟目录对话框选中项目根
-    app.handle_folder_dialog_result(OPEN_FOLDER_DIALOG_KEY, &root);
+    // 模拟目录对话框选中项目根 → 登记到项目库并进入项目页骨架
+    app.handle_folder_dialog_result(home::OPEN_EXISTING_DIALOG_KEY, &root);
     frame_n(&mut ctx, &mut target, &mut app, 6);
+    assert_eq!(app.screen, Screen::Project, "打开成功应进入项目页");
 
     let ws = app.workspace.as_ref().expect("打开后应有工作区");
     assert_eq!(ws.name, "年度项目");
-    // 项目打开后仍保留切换入口（打开其他项目 / 新建项目）
-    assert!(
-        all_text_contains(&ctx, "新建项目"),
-        "项目打开后仍应有新建项目入口"
-    );
     assert_eq!(ws.documents.len(), 3, "两份正常 + 一份破坏");
     assert!(root.join(".dnx").is_dir(), "打开项目时幂等初始化 .dnx");
     assert_eq!(
         load_settings(&settings).unwrap().last_project.as_deref(),
         Some(root.to_string_lossy().as_ref())
     );
+    match library::load_registry(&library::registry_path(&settings)) {
+        RegistryLoad::Loaded(registry) => assert!(
+            registry.paths.iter().any(|p| library::paths_match(p, &root)),
+            "打开已有项目应登记: {:?}",
+            registry.paths
+        ),
+        other => panic!("登记表应合法: {other:?}"),
+    }
 
-    // 列表渲染：两个标题都能找到；破坏条目带原因且用存在
+    // 项目页：返回入口、两个标题、成文日期、破坏条目带原因；无项目设置 / 新建公文 / 历史
+    assert!(all_text_contains(&ctx, "返回项目库"), "项目页应有返回项目库入口");
     for title in ["关于甲事项的通知", "关于乙事项的通知"] {
         let rect = find_text_contains_rect(&ctx, title)
-            .unwrap_or_else(|| panic!("列表应显示标题 {title}"));
+            .unwrap_or_else(|| panic!("项目页应显示标题 {title}"));
         assert!(max_luminance_spread(&target, rect) > 0.25, "{title} 应可见");
     }
+    assert!(all_text_contains(&ctx, "成文日期："), "项目页应显示成文日期");
     let broken_rect = find_text_contains_rect(&ctx, &id3)
-        .unwrap_or_else(|| panic!("列表应显示破坏条目的目录名 {id3}"));
+        .unwrap_or_else(|| panic!("项目页应显示破坏条目的目录名 {id3}"));
     assert!(
         max_luminance_spread(&target, broken_rect) > 0.2,
-        "破坏条目文字应渲染出来（次要色）"
+        "破坏条目文字应渲染出来（错误色）"
     );
     let broken_reason_present = all_text_contains(&ctx, "属性") || all_text_contains(&ctx, "TOML");
     assert!(broken_reason_present, "破坏条目应带原因说明");
+    for forbidden in ["历史", "提交记录", "版本数", "新建公文", "项目设置", "设置"] {
+        assert!(
+            !all_text_contains(&ctx, forbidden),
+            "项目页骨架不应出现 `{forbidden}`"
+        );
+    }
+    assert!(app.editor.is_none(), "进入项目页不自动打开公文");
+    assert!(app.sidebar_state.selected_doc.is_none());
 
-    // 当前正常公文默认被选中（第一份正常条目）；点击破坏条目不可改变选中态，只在状态栏显示完整原因
-    let selected_before = app.sidebar_state.selected_doc.clone();
-    assert!(selected_before.is_some(), "打开项目后应默认选中第一份正常公文");
+    // 点击可读公文进入现有写作页（旧外壳）
     click_at(
         &mut ctx,
         &mut target,
         &mut app,
         (broken_rect.0 + broken_rect.2) / 2.0,
         (broken_rect.1 + broken_rect.3) / 2.0,
+    );
+    frame_n(&mut ctx, &mut target, &mut app, 4);
+    assert_eq!(app.screen, Screen::Project, "点击损坏条目不应打开公文");
+    assert!(app.editor.is_none(), "损坏条目不可打开");
+
+    let doc_rect = find_text_contains_rect(&ctx, "关于甲事项的通知").expect("应显示可读公文标题");
+    click_at(
+        &mut ctx,
+        &mut target,
+        &mut app,
+        (doc_rect.0 + doc_rect.2) / 2.0,
+        (doc_rect.1 + doc_rect.3) / 2.0,
+    );
+    frame_n(&mut ctx, &mut target, &mut app, 6);
+    assert_eq!(app.screen, Screen::Writing, "点击可读公文应进入现有写作页");
+    assert_eq!(
+        app.sidebar_state.selected_doc.as_deref(),
+        Some(id1.as_str()),
+        "点击的公文应被选中"
+    );
+    assert!(app.editor.is_some(), "应加载编辑会话");
+    let _ = id2;
+
+    // 写作页旧左栏：点击破坏条目不可改变选中态，只在状态栏显示完整原因
+    let selected_before = app.sidebar_state.selected_doc.clone();
+    let broken_in_shell = find_text_contains_rect(&ctx, &id3)
+        .expect("旧左栏应显示破坏条目");
+    click_at(
+        &mut ctx,
+        &mut target,
+        &mut app,
+        (broken_in_shell.0 + broken_in_shell.2) / 2.0,
+        (broken_in_shell.1 + broken_in_shell.3) / 2.0,
     );
     frame_n(&mut ctx, &mut target, &mut app, 4);
     assert_eq!(
@@ -324,7 +370,6 @@ fn opening_project_with_three_docs_shows_two_titles_and_broken_entry_with_reason
         "状态栏应显示破坏条目完整原因: {}",
         app.sidebar_state.status_bar
     );
-    let _ = (id1, id2);
 }
 
 #[test]
@@ -342,7 +387,8 @@ fn last_project_pointing_to_missing_dir_shows_empty_state_without_crash() {
 
     let mut app = DnxApp::new(settings_path.clone(), fonts_toml, dir.join("templates"));
     assert_eq!(app.stage, AppStage::Shell);
-    assert!(app.workspace.is_none(), "失效 last_project 应回落空态");
+    assert_eq!(app.screen, Screen::Home, "失效 last_project 也应进入首页");
+    assert!(app.workspace.is_none(), "启动不再自动打开项目");
     assert!(
         app.config_notice.is_none(),
         "last_project 失效不得弹配置损坏对话框"
@@ -351,10 +397,10 @@ fn last_project_pointing_to_missing_dir_shows_empty_state_without_crash() {
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
     frame_n(&mut ctx, &mut target, &mut app, 6);
 
-    for text in [EMPTY_PROJECT_LABEL, "打开项目", "新建项目"] {
+    for text in ["Docunexus", "项目库", "还没有项目", "打开已有项目", "新建项目"] {
         assert!(
             all_text_contains(&ctx, text),
-            "失效 last_project 后应显示空态文字 `{text}`"
+            "失效 last_project 后应显示首页空态文字 `{text}`"
         );
     }
     assert_eq!(app.theme_preference(), ThemePreference::Dark, "主题偏好应保留");
@@ -366,6 +412,13 @@ fn last_project_pointing_to_missing_dir_shows_empty_state_without_crash() {
         cleaned.default_template.as_deref(),
         Some("内部稿"),
         "清理时不得改坏其他配置"
+    );
+    assert!(
+        matches!(
+            library::load_registry(&library::registry_path(&settings_path)),
+            RegistryLoad::Missing
+        ),
+        "无效 last_project 不创建登记表"
     );
 }
 
@@ -379,7 +432,10 @@ fn new_doc_dialog_rejects_blank_and_creates_selected_document() {
     let mut app = DnxApp::new(settings, fonts_toml, outer.join("templates"));
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
     frame_n(&mut ctx, &mut target, &mut app, 4);
-    app.handle_folder_dialog_result(OPEN_FOLDER_DIALOG_KEY, &root);
+    app.open_project_from_library(&root).expect("打开项目");
+    // 过渡测试：新建公文对话框仍属于旧写作外壳（S5.4 前不在项目页提供新建入口），
+    // 这里直接切到写作页验证旧对话框行为未被本步破坏。
+    app.screen = Screen::Writing;
     frame_n(&mut ctx, &mut target, &mut app, 4);
 
     // 无公文空态：主区与左栏都给出说明与“新建公文”入口
@@ -464,18 +520,23 @@ fn new_project_dialog_creates_project_under_chosen_parent() {
     ctx.input.pointer = None;
     assert!(out.file_dialog.is_some(), "新建项目应打开父目录选择对话框");
 
-    app.handle_folder_dialog_result(NEW_PROJECT_PARENT_DIALOG_KEY, &parent);
+    app.handle_folder_dialog_result(home::NEW_PROJECT_PARENT_DIALOG_KEY, &parent);
     frame_n(&mut ctx, &mut target, &mut app, 6);
     assert!(
         all_text_contains(&ctx, "项目将新建在该父目录下"),
         "选完父目录后应弹出新建项目名称对话框"
     );
+    assert!(
+        all_text_contains(&ctx, &parent.to_string_lossy()),
+        "新建项目对话框应显示所选父目录"
+    );
 
-    app.sidebar_state.new_project_name = "二〇二六年度项目".to_owned();
+    app.library.new_project_name = "二〇二六年度项目".to_owned();
     frame_n(&mut ctx, &mut target, &mut app, 2);
     click_text(&mut ctx, &mut target, &mut app, "创建项目");
     frame_n(&mut ctx, &mut target, &mut app, 6);
 
+    assert_eq!(app.screen, Screen::Project, "创建成功后应进入项目页");
     let ws = app.workspace.as_ref().expect("创建成功后应打开新项目");
     let root = parent.join("二〇二六年度项目");
     assert_eq!(ws.root, root);
@@ -487,6 +548,15 @@ fn new_project_dialog_creates_project_under_chosen_parent() {
         load_settings(&settings).unwrap().last_project.as_deref(),
         Some(root.to_string_lossy().as_ref())
     );
-    assert!(all_text_contains(&ctx, "已新建项目"));
-    let _ = (NEW_PROJECT_DIALOG_KEY, NEW_PROJECT_PARENT_DIALOG_KEY, ProjectWorkspace::refresh);
+    match library::load_registry(&library::registry_path(&settings)) {
+        RegistryLoad::Loaded(registry) => {
+            assert_eq!(registry.paths, vec![root.clone()], "新项目应登记到项目库")
+        }
+        other => panic!("登记表应合法: {other:?}"),
+    }
+    assert!(
+        all_text_contains(&ctx, "这个项目还没有公文"),
+        "项目页应显示无公文空态"
+    );
+    let _ = (ProjectWorkspace::refresh, NEW_DOC_DIALOG_KEY);
 }

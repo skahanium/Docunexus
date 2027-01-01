@@ -17,6 +17,7 @@ use crate::autosave::SaveError;
 use crate::draft::EditorSession;
 use crate::export::{ExportError, ExportInputs, ExportOutcome, TemplateChoice, VersionExportInputs, TemplateForm};
 use crate::history::{self, HistoryError, HistoryRequest, HistorySnapshot, PendingOp};
+use crate::library::{self, ProjectSummary, RegistryLoad};
 use crate::project;
 use crate::settings::{AppSettings, SettingsError, ThemePreference, load_settings, save_settings};
 
@@ -25,7 +26,9 @@ pub mod editor;
 // 本模块里的 `export::` 指界面层，编排层一律写全路径 `crate::export::`。
 pub mod export;
 pub mod font_gate;
+pub mod home;
 pub mod inspector;
+pub mod project_page;
 pub mod shell;
 pub mod sidebar;
 pub mod theme;
@@ -48,6 +51,77 @@ pub enum AppStage {
     Shell,
 }
 
+/// 顶层屏幕（S5.3 §3.1）：首页项目库、项目页、写作页（过渡期由旧外壳承载）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    /// 首页项目库。
+    Home,
+    /// 项目页骨架（S5.3 只做入口）。
+    Project,
+    /// 写作页（旧外壳过渡实现）。
+    Writing,
+}
+
+/// 首页的两个视图。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HomeView {
+    /// 项目视图。
+    #[default]
+    Projects,
+    /// 标签视图。
+    Tags,
+}
+
+/// 项目列表排序方式（只作用于本次会话）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProjectSort {
+    /// 最近修改倒序（默认）。
+    #[default]
+    Recent,
+    /// 按项目名升序。
+    Name,
+}
+
+/// 待确认“从项目库移除”的项目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRemove {
+    /// 项目根目录。
+    pub root: PathBuf,
+    /// 显示用项目名。
+    pub name: String,
+}
+
+/// 首页项目库的会话状态（不写入 `ui.toml`；摘要只在进入/返回/登记/移除后刷新，不每帧扫盘）。
+#[derive(Debug, Default)]
+pub struct LibraryUi {
+    /// 当前首页视图（项目 / 标签）。
+    pub view: HomeView,
+    /// 搜索词（匹配项目名、说明、项目标签；不搜正文）。
+    pub search: String,
+    /// 当前标签筛选（项目标签首次写法；`None` 为全部）。
+    pub tag_filter: Option<String>,
+    /// 项目列表排序方式。
+    pub sort: ProjectSort,
+    /// 缓存的登记表项目摘要。
+    pub summaries: Vec<ProjectSummary>,
+    /// 登记表损坏原因（明显但不阻断；原文件保留、列表按空处理）。
+    pub registry_corrupt: Option<String>,
+    /// `ui.toml` 的 `last_project`（只用于首页“上次打开”标记，不自动打开）。
+    pub last_project: Option<String>,
+    /// 最近一次操作失败的原因（带路径 / 名称，面向作者）。
+    pub error: Option<String>,
+    /// 最近一次操作的成功提示。
+    pub message: Option<String>,
+    /// 等待确认“从项目库移除”的项目。
+    pub pending_remove: Option<PendingRemove>,
+    /// 新建项目：已选好的父目录（`Some` 时显示名称对话框）。
+    pub pending_new_project_parent: Option<PathBuf>,
+    /// 新建项目对话框里的名称输入。
+    pub new_project_name: String,
+    /// 新建项目对话框里的内联错误。
+    pub new_project_error: Option<String>,
+}
+
 /// 应用顶层 `App` 状态。
 pub struct DnxApp {
     settings_path: PathBuf,
@@ -65,6 +139,12 @@ pub struct DnxApp {
     pub templates_ui: inspector::TemplatesUi,
     /// 当前阶段。
     pub stage: AppStage,
+    /// 当前顶层屏幕（字体门禁通过后固定从首页开始；`last_project` 不自动打开项目）。
+    pub screen: Screen,
+    /// 首页项目库的会话状态与摘要缓存。
+    pub library: LibraryUi,
+    /// 项目页骨架的公文列表缓存。
+    pub project_page: project_page::ProjectPageState,
     /// 可复用字体配置表单。
     pub font_form: FontSetupForm,
     /// 应用外壳状态。
@@ -198,6 +278,9 @@ impl DnxApp {
             templates_ui: inspector::TemplatesUi::default(),
             settings,
             stage,
+            screen: Screen::Home,
+            library: LibraryUi::default(),
+            project_page: project_page::ProjectPageState::default(),
             font_form,
             shell: ShellState::default(),
             sidebar_state: SidebarState::default(),
@@ -231,22 +314,368 @@ impl DnxApp {
             pending_folder_request: None,
         };
 
-        // 字体门禁通过后处理 last_project：目录已不存在或不再是项目时清键显示空态，不报错。
+        // 字体门禁通过后固定进入首页项目库：按 S5.1 规则做一次 last_project 迁移并读取摘要，
+        // 不再自动打开上次项目或写作页（S5.3 §3.1、§3.4）。
         app.apply_template_selection();
         if app.stage == AppStage::Shell {
-            app.restore_last_project();
+            app.enter_home_after_startup();
         }
         app
     }
 
-    fn restore_last_project(&mut self) {
-        self.workspace =
-            sidebar::restore_last_project(&self.settings_path, &mut self.sidebar_state);
-        self.sync_project_attrs();
-        self.sync_repo();
+    /// 字体门禁通过后的启动收尾：固定进入首页项目库；迁移 `last_project`（仅登记表缺失时）
+    /// 并读取首页摘要。`last_project` 只保留作“上次打开”标记。
+    fn enter_home_after_startup(&mut self) {
+        self.screen = Screen::Home;
+        self.clear_open_project_view();
+        self.project_page.rows.clear();
+        let registry_path = library::registry_path(&self.settings_path);
+        if let Err(err) = library::migrate_last_project(&self.settings_path, &registry_path) {
+            self.library.error = Some(format!("启动时整理项目库失败：{err}"));
+        }
+        self.refresh_library_summaries();
+    }
+
+    /// 重新读取登记表与首页摘要（只在进入首页、从项目页/写作页返回、登记或移除项目后调用，
+    /// 不每帧扫盘）。登记表损坏时记下原因并按空列表处理；`last_project` 只用于“上次打开”标记。
+    pub fn refresh_library_summaries(&mut self) {
+        let registry_path = library::registry_path(&self.settings_path);
+        match library::load_registry(&registry_path) {
+            RegistryLoad::Loaded(registry) => {
+                self.library.registry_corrupt = None;
+                self.library.summaries = library::list_project_summaries(&registry);
+            }
+            RegistryLoad::Missing => {
+                self.library.registry_corrupt = None;
+                self.library.summaries.clear();
+            }
+            RegistryLoad::Corrupt { reason } => {
+                self.library.registry_corrupt = Some(reason);
+                self.library.summaries.clear();
+            }
+        }
+        self.library.last_project = load_settings(&self.settings_path)
+            .ok()
+            .and_then(|settings| settings.last_project);
+        if let Some(filter) = self.library.tag_filter.clone() {
+            let exists = self.library.summaries.iter().any(|summary| {
+                matches!(summary.state, library::ProjectSummaryState::Ok)
+                    && summary
+                        .tags
+                        .iter()
+                        .any(|tag| tag.to_lowercase() == filter.to_lowercase())
+            });
+            if !exists {
+                self.library.tag_filter = None;
+            }
+        }
+    }
+
+    /// 关闭当前项目视图（丢弃编辑会话与属性草稿引用、清掉版本库句柄与抽屉状态）。
+    ///
+    /// 调用前必须已经按现有规则 `flush()` 成功（或本来就没有打开项目）；不清除 `LibraryUi`
+    /// 的提示与错误。
+    fn clear_open_project_view(&mut self) {
+        if let Some(session) = self.editor.as_mut() {
+            session.cancel_pending_saves();
+        }
+        self.editor = None;
+        self.editor_ui.find.close();
+        self.sidebar_state.selected_doc = None;
+        self.workspace = None;
+        self.project_attrs = None;
+        self.repo = None;
+        self.repo_error = None;
+        self.shell.drawer_open = false;
+        self.history_ui.selected = None;
+        self.history_ui.diff = None;
+        self.history_ui.diff_error = None;
         self.sync_shell_project_name();
-        self.sync_editor_with_selection();
         self.history_dirty = true;
+    }
+
+    /// 从首页项目库打开一个项目：先 `flush()`，再经 `library::open_project` 校验并登记，
+    /// 成功后进入项目页骨架（不自动打开公文，不进入写作页）。
+    ///
+    /// 失败时停留在当前屏幕并在 [`LibraryUi::error`] 显示带路径 / 原因的错误，不登记无效路径。
+    /// 项目打开成功但登记表写入失败时项目仍打开并进入项目页，同时提示
+    /// “项目已打开，但未能登记到项目库”。
+    pub fn open_project_from_library(&mut self, root: &Path) -> Result<(), String> {
+        self.library.error = None;
+        if let Err(err) = self.flush() {
+            let message = format!("保存失败，未打开项目：{err}");
+            self.library.error = Some(message.clone());
+            self.sidebar_state.status_bar = message.clone();
+            return Err(message);
+        }
+        let registry_path = library::registry_path(&self.settings_path);
+        match library::open_project(root, &self.settings_path, &registry_path) {
+            Ok(opened) => {
+                self.clear_open_project_view();
+                self.workspace = Some(ProjectWorkspace::from_project(&opened.project));
+                self.project_page.rows = project_page::load_doc_rows(&opened.project.root);
+                self.sync_project_attrs();
+                self.sync_repo();
+                self.sync_shell_project_name();
+                self.sync_editor_with_selection();
+                let mut warning: Option<String> = None;
+                if let Some(err) = opened.registry_error {
+                    warning = Some(format!("项目已打开，但未能登记到项目库：{err}"));
+                }
+                if let Some(settings_warning) = opened.project.settings_warning.as_deref() {
+                    let text = format!("项目已打开，但未能保存“上次打开”标记：{settings_warning}");
+                    warning = Some(match warning {
+                        Some(existing) => format!("{existing}；{text}"),
+                        None => text,
+                    });
+                }
+                if let Some(message) = &warning {
+                    self.library.error = Some(message.clone());
+                    self.sidebar_state.status_bar = message.clone();
+                }
+                self.library.message = None;
+                self.library.pending_remove = None;
+                self.history_dirty = true;
+                self.refresh_library_summaries();
+                self.screen = Screen::Project;
+                Ok(())
+            }
+            Err(err) => {
+                let message = err.to_string();
+                self.library.error = Some(message.clone());
+                self.sidebar_state.status_bar = message.clone();
+                Err(message)
+            }
+        }
+    }
+
+    /// 从项目页打开当前项目里的一份可读公文（进入现有写作页）。
+    ///
+    /// 切换前遵守现有 `flush()`：保存失败不切换；公文不在当前项目或载入失败时留在项目页并
+    /// 在 [`LibraryUi::error`] 显示带路径 / 原因的错误。
+    pub fn open_document_in_current_project(&mut self, doc_id: &str) -> Result<(), String> {
+        self.library.error = None;
+        let Some(workspace) = self.workspace.as_ref() else {
+            let message = "尚未打开项目，无法打开公文".to_owned();
+            self.library.error = Some(message.clone());
+            return Err(message);
+        };
+        let root = workspace.root.clone();
+        let exists = workspace.documents.iter().any(|entry| {
+            matches!(
+                entry,
+                project::DocumentEntry::Normal { doc_id: id, .. } if id == doc_id
+            )
+        });
+        if !exists {
+            let message = format!(
+                "无法打开公文：项目 {} 中没有名为 {doc_id} 的可读公文",
+                root.display()
+            );
+            self.library.error = Some(message.clone());
+            self.sidebar_state.status_bar = message.clone();
+            return Err(message);
+        }
+        if self.editor.is_some() {
+            if let Err(err) = self.flush() {
+                let message = format!("保存失败，未切换公文：{err}");
+                self.library.error = Some(message.clone());
+                self.sidebar_state.status_bar = message.clone();
+                return Err(message);
+            }
+        }
+        let previous = self.sidebar_state.selected_doc.clone();
+        self.sidebar_state.selected_doc = Some(doc_id.to_owned());
+        self.sync_editor_with_selection();
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|session| session.doc_id == doc_id)
+        {
+            self.screen = Screen::Writing;
+            self.history_dirty = true;
+            Ok(())
+        } else if self.editor.is_some() {
+            // 原有 `flush()` 失败：`sync_editor_with_selection` 已恢复原选中公文并提示。
+            self.sidebar_state.selected_doc = previous;
+            let message = if self.sidebar_state.status_bar.is_empty() {
+                format!("保存失败，未切换公文：{doc_id}")
+            } else {
+                self.sidebar_state.status_bar.clone()
+            };
+            self.library.error = Some(message.clone());
+            Err(message)
+        } else {
+            let message = if self.sidebar_state.status_bar.starts_with("打开公文失败") {
+                self.sidebar_state.status_bar.clone()
+            } else {
+                format!("打开公文失败：{doc_id}")
+            };
+            self.sidebar_state.selected_doc = None;
+            self.library.error = Some(message.clone());
+            Err(message)
+        }
+    }
+
+    /// 首页新建项目对话框确认（父目录已选、名称来自 [`LibraryUi::new_project_name`]）：
+    /// 经 `library::create_project` 创建并登记，成功后进入项目页骨架。
+    ///
+    /// 名称不合法 / 目标目录已存在且非空 / 创建失败时把原因留在对话框内联错误里，不覆盖文件；
+    /// 目录已创建但登记表写入失败时项目仍按创建结果打开，并提示
+    /// “项目已创建，但未能登记到项目库”。
+    fn create_project_from_home(&mut self) -> Result<(), String> {
+        let Some(parent) = self.library.pending_new_project_parent.clone() else {
+            let message = "请先选择父目录".to_owned();
+            self.library.new_project_error = Some(message.clone());
+            return Err(message);
+        };
+        if let Err(err) = self.flush() {
+            let message = format!("保存失败，未新建项目：{err}");
+            self.library.new_project_error = Some(message.clone());
+            return Err(message);
+        }
+        let name = self.library.new_project_name.clone();
+        let registry_path = library::registry_path(&self.settings_path);
+        match library::create_project(&parent, &name, &self.settings_path, &registry_path) {
+            Ok(opened) => {
+                self.clear_open_project_view();
+                self.workspace = Some(ProjectWorkspace::from_project(&opened.project));
+                self.project_page.rows = project_page::load_doc_rows(&opened.project.root);
+                self.sync_project_attrs();
+                self.sync_repo();
+                self.sync_shell_project_name();
+                self.sync_editor_with_selection();
+                self.library.pending_new_project_parent = None;
+                self.library.new_project_name.clear();
+                self.library.new_project_error = None;
+                self.library.pending_remove = None;
+                self.library.error = opened
+                    .registry_error
+                    .map(|err| format!("项目已创建，但未能登记到项目库：{err}"));
+                self.library.message = None;
+                self.history_dirty = true;
+                self.refresh_library_summaries();
+                self.screen = Screen::Project;
+                Ok(())
+            }
+            Err(err) => {
+                let message = err.to_string();
+                self.library.new_project_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// 从项目库移除一个项目的登记（绝不删除项目文件夹与文件）。
+    ///
+    /// 若移除的是当前打开的项目，先回首页并关闭当前项目视图；写盘失败时保留列表并显示原因。
+    pub fn remove_project_from_library(&mut self, root: &Path) -> Result<(), String> {
+        self.library.error = None;
+        let is_current = self
+            .workspace
+            .as_ref()
+            .is_some_and(|workspace| library::paths_match(&workspace.root, root));
+        if is_current
+            && let Err(err) = self.back_to_home()
+        {
+            let message = format!("保存失败，未从项目库移除：{err}");
+            self.library.error = Some(message.clone());
+            return Err(message);
+        }
+        let summary = self
+            .library
+            .summaries
+            .iter()
+            .find(|summary| library::paths_match(&summary.root, root));
+        let name = summary
+            .map(|summary| summary.name.clone())
+            .unwrap_or_else(|| {
+                root.file_name()
+                    .map(|value| value.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| root.display().to_string())
+            });
+        let broken = summary.is_some_and(|summary| {
+            matches!(summary.state, library::ProjectSummaryState::Broken { .. })
+        });
+        let registry_path = library::registry_path(&self.settings_path);
+        match library::remove_project(root, &self.settings_path, &registry_path) {
+            Ok(()) => {
+                self.library.error = None;
+                self.library.message = Some(if broken {
+                    format!(
+                        "已从项目库移除「{name}」。只移除了登记，未删除任何项目文件夹和文件；登记路径：{}",
+                        root.display()
+                    )
+                } else {
+                    format!(
+                        "已从项目库移除「{name}」。只移除了登记，项目文件夹和其中的文件仍保留在原位置：{}",
+                        root.display()
+                    )
+                });
+                self.refresh_library_summaries();
+                Ok(())
+            }
+            Err(err) => {
+                let message = err.to_string();
+                self.library.error = Some(message.clone());
+                self.refresh_library_summaries();
+                Err(message)
+            }
+        }
+    }
+
+    /// 返回首页项目库：先按现有规则 `flush()`（失败则停留并提示），成功后关闭当前项目视图、
+    /// 刷新首页摘要。`last_project` 只影响“上次打开”标记。
+    pub fn back_to_home(&mut self) -> Result<(), String> {
+        if let Err(err) = self.flush() {
+            let message = format!("保存失败，未返回项目库：{err}");
+            self.library.error = Some(message.clone());
+            self.sidebar_state.status_bar = message.clone();
+            return Err(message);
+        }
+        self.clear_open_project_view();
+        self.project_page.rows.clear();
+        self.library.error = None;
+        self.screen = Screen::Home;
+        self.refresh_library_summaries();
+        Ok(())
+    }
+
+    /// 从写作页返回项目页：先 `flush()`（失败则停留并提示），成功后关闭编辑会话、刷新公文列表
+    /// 与生效成文日期缓存。
+    pub fn back_to_project(&mut self) -> Result<(), String> {
+        if let Err(err) = self.flush() {
+            let message = format!("保存失败，未返回项目页：{err}");
+            self.library.error = Some(message.clone());
+            self.sidebar_state.status_bar = message.clone();
+            return Err(message);
+        }
+        let Some(root) = self.workspace.as_ref().map(|workspace| workspace.root.clone()) else {
+            self.screen = Screen::Home;
+            self.project_page.rows.clear();
+            self.refresh_library_summaries();
+            let message = "尚未打开项目，已返回项目库".to_owned();
+            self.library.error = Some(message.clone());
+            return Err(message);
+        };
+        if let Some(session) = self.editor.as_mut() {
+            session.cancel_pending_saves();
+        }
+        self.editor = None;
+        self.editor_ui.find.close();
+        self.sidebar_state.selected_doc = None;
+        if let Some(workspace) = self.workspace.as_mut() {
+            workspace.refresh();
+            if let Some(attrs) = self.project_attrs.as_ref() {
+                workspace.name = attrs.display_name();
+            }
+        }
+        self.project_page.rows = project_page::load_doc_rows(&root);
+        self.history_dirty = true;
+        self.shell.drawer_open = false;
+        self.library.error = None;
+        self.screen = Screen::Project;
+        Ok(())
     }
 
     /// 让版本库句柄跟随当前工作区：工作区为空时清空；项目换了才重新打开（`Repository::open`
@@ -1503,11 +1932,25 @@ impl DnxApp {
         }
     }
 
-    /// 处理目录选择对话框的结果：`key` 为 [`sidebar::OPEN_FOLDER_DIALOG_KEY`] 或
-    /// [`sidebar::NEW_PROJECT_PARENT_DIALOG_KEY`]，`dir` 为选中的目录。
+    /// 处理目录选择对话框的结果：`dir` 为选中的目录。`key` 为首页的
+    /// [`home::OPEN_EXISTING_DIALOG_KEY`] / [`home::NEW_PROJECT_PARENT_DIALOG_KEY`]，或旧写作壳的
+    /// [`sidebar::OPEN_FOLDER_DIALOG_KEY`] / [`sidebar::NEW_PROJECT_PARENT_DIALOG_KEY`]。
     ///
     /// 界面层文件对话框回调与离屏测试都走这一条路径。
     pub fn handle_folder_dialog_result(&mut self, key: &str, dir: &Path) {
+        match key {
+            home::OPEN_EXISTING_DIALOG_KEY => {
+                let _ = self.open_project_from_library(dir);
+                return;
+            }
+            home::NEW_PROJECT_PARENT_DIALOG_KEY => {
+                self.library.pending_new_project_parent = Some(dir.to_path_buf());
+                self.library.new_project_name.clear();
+                self.library.new_project_error = None;
+                return;
+            }
+            _ => {}
+        }
         match key {
             sidebar::OPEN_FOLDER_DIALOG_KEY => {
                 // 切换项目前先把正文与两类属性同步落盘（S4.5 §3.4）；失败则不切换项目。
@@ -1536,6 +1979,360 @@ impl DnxApp {
         self.sync_shell_project_name();
         self.sync_editor_with_selection();
     }
+    /// 渲染首页项目库（S5.3 §3.2）：界面结果转交导航/编排方法，并处理首页的文件对话框回调。
+    pub(crate) fn show_home_screen(&mut self, ui: &mut Ui<'_>, tokens: &theme::Tokens) {
+        let outcome = home::show_home(ui, &mut self.library, tokens, self.ui_fonts);
+        if let Some(key) = outcome.folder_request {
+            let title = match key {
+                home::OPEN_EXISTING_DIALOG_KEY => "打开已有项目",
+                home::NEW_PROJECT_PARENT_DIALOG_KEY => "选择新建项目的父目录",
+                _ => "选择目录",
+            };
+            ui.show_file_dialog(key, FileDialog::open_folder().title(title));
+        }
+        if let Some(root) = outcome.open_project {
+            let _ = self.open_project_from_library(&root);
+        }
+        if outcome.submit_new_project && self.create_project_from_home().is_ok() {
+            ui.close_dialog(home::NEW_PROJECT_DIALOG_KEY);
+        }
+        if let Some(root) = outcome.remove_confirmed {
+            let _ = self.remove_project_from_library(&root);
+        }
+        if let Some(paths) = ui.file_dialog_result(home::OPEN_EXISTING_DIALOG_KEY)
+            && let Some(dir) = paths.first()
+        {
+            let _ = self.open_project_from_library(dir);
+        }
+        if let Some(paths) = ui.file_dialog_result(home::NEW_PROJECT_PARENT_DIALOG_KEY)
+            && let Some(dir) = paths.first()
+        {
+            self.library.pending_new_project_parent = Some(dir.clone());
+            self.library.new_project_name.clear();
+            self.library.new_project_error = None;
+        }
+    }
+
+    /// 渲染项目页骨架（S5.3 §3.3）：返回项目库或打开可读公文。
+    pub(crate) fn show_project_screen(&mut self, ui: &mut Ui<'_>, tokens: &theme::Tokens) {
+        let Some(workspace) = self.workspace.as_ref() else {
+            self.project_page.rows.clear();
+            self.library.error = Some("尚未打开项目，已返回项目库".to_owned());
+            self.screen = Screen::Home;
+            self.refresh_library_summaries();
+            return;
+        };
+        let name = workspace.name.clone();
+        let outcome = project_page::show_project_page(
+            ui,
+            project_page::ProjectPageArgs {
+                project_name: name.as_str(),
+                rows: &self.project_page.rows,
+                error: self.library.error.as_deref(),
+                tokens,
+                ui_fonts: self.ui_fonts,
+            },
+        );
+        if outcome.back_clicked {
+            let _ = self.back_to_home();
+        } else if let Some(doc_id) = outcome.open_doc {
+            let _ = self.open_document_in_current_project(&doc_id);
+        }
+    }
+
+
+    /// 渲染写作页（过渡期沿用阶段 4 旧外壳；S5.5 整体替换）。
+    pub(crate) fn show_writing_screen(&mut self, ui: &mut Ui<'_>, tokens: &theme::Tokens) {
+        let ui_fonts = self.ui_fonts;
+        if self.shell.drawer_open
+            && self.shell.drawer_tab == shell::DrawerTab::Settings
+            && self.shell.settings_subtab == shell::SettingsSubtab::General
+            && self.last_settings_general_open != Some(true)
+        {
+            self.recheck_fonts_status();
+            self.templates_ui.refreshed_once = true;
+            self.refresh_templates_library();
+            self.font_form = FontSetupForm::from_config_file(&self.fonts_toml_path);
+        }
+        self.last_settings_general_open = Some(
+            self.shell.drawer_open
+                && self.shell.drawer_tab == shell::DrawerTab::Settings
+                && self.shell.settings_subtab == shell::SettingsSubtab::General,
+        );
+        self.tick_autosave();
+        if self.history_dirty {
+            self.refresh_history();
+        }
+        let (commit_enabled, commit_blocked_reason) = self.commit_button_state();
+        let workspace_dirty = self.workspace_dirty();
+        let export_enabled = self.editor.is_some();
+        let has_project = self.workspace.is_some();
+        let custom_template_count = self
+            .templates_ui
+            .items
+            .iter()
+            .filter(|i| !i.choice.is_builtin())
+            .count();
+        let outcome = shell::show_shell(
+            ui,
+            shell::ShellArgs {
+                state: &mut self.shell,
+                theme_pref: self.settings.theme,
+                ui_fonts,
+                workspace: &mut self.workspace,
+                sidebar: &mut self.sidebar_state,
+                fonts: self.editor_fonts.as_ref().or(self.fonts.as_ref()),
+                editor: &mut self.editor,
+                editor_ui: &mut self.editor_ui,
+                project_attrs: &mut self.project_attrs,
+                history: &mut self.history_ui,
+                history_snapshot: &self.history_snapshot,
+                templates: &mut self.templates_ui,
+                commit_enabled,
+                commit_blocked_reason: commit_blocked_reason.clone(),
+                workspace_dirty,
+                export_enabled,
+                font_form: &mut self.font_form,
+                fonts_toml: &self.fonts_toml_path,
+                font_status: &self.font_validation_status,
+                font_status_ok: self.font_validation_ok,
+                theme_save_warning: self.theme_save_warning.as_deref(),
+                backup_message: self.backup_message.as_deref(),
+                backup_error: self.backup_error.as_deref(),
+                has_project,
+                custom_template_count,
+            },
+            tokens,
+        );
+        if let Some(next) = outcome.theme_changed {
+            self.persist_theme(next);
+        }
+        if outcome.font_saved {
+            self.reload_fonts_after_settings_save();
+        }
+        if outcome.recheck_fonts_clicked {
+            self.recheck_fonts_status();
+        }
+        if outcome.backup_export_clicked {
+            self.backup_message = None;
+            self.backup_error = None;
+            ui.show_file_dialog(
+                inspector::BACKUP_EXPORT_SAVE_KEY,
+                FileDialog::save_file()
+                    .title("导出项目属性备份")
+                    .file_name("属性备份.toml")
+                    .filter("TOML 属性备份", &["toml"]),
+            );
+        }
+        if outcome.backup_restore_clicked {
+            self.backup_message = None;
+            self.backup_error = None;
+            ui.show_file_dialog(
+                inspector::BACKUP_OPEN_FILE_KEY,
+                FileDialog::open_file()
+                    .title("选择要恢复的属性备份")
+                    .filter("TOML 属性备份", &["toml"]),
+            );
+        }
+        if let Some(paths) = ui.file_dialog_result(inspector::BACKUP_EXPORT_SAVE_KEY)
+            && let Some(target) = paths.first()
+        {
+            self.handle_backup_export_save_result(target);
+        }
+        if let Some(paths) = ui.file_dialog_result(inspector::BACKUP_OPEN_FILE_KEY)
+            && let Some(selected) = paths.first()
+        {
+            self.handle_backup_open_result(selected);
+        }
+        for request in std::mem::take(&mut self.templates_ui.requests) {
+            self.handle_template_request(request);
+        }
+        inspector::show_template_dialogs(ui, &mut self.templates_ui, tokens);
+
+        if self.pending_backup_restore_confirm {
+            self.pending_backup_restore_confirm = false;
+            ui.open_dialog(inspector::BACKUP_RESTORE_CONFIRM_KEY);
+        }
+        if let Some(pending) = self.pending_restore_backup.clone()
+            && ui.is_dialog_open(inspector::BACKUP_RESTORE_CONFIRM_KEY)
+        {
+            let confirmed = ui
+                .alert_dialog(
+                    inspector::BACKUP_RESTORE_CONFIRM_KEY,
+                    "从备份恢复项目属性？",
+                )
+                .description(
+                    "将覆盖项目属性与全部公文的属性；正文、资源与版本历史不受影响。未保存的属性草稿会被丢弃。",
+                )
+                .confirm("确认恢复")
+                .cancel("取消")
+                .danger()
+                .confirmed();
+            if confirmed {
+                self.confirm_restore_backup();
+            }
+            if !ui.is_dialog_open(inspector::BACKUP_RESTORE_CONFIRM_KEY) {
+                self.pending_restore_backup = None;
+            }
+            let _ = pending;
+        } else if self.pending_restore_backup.is_some() {
+            self.pending_restore_backup = None;
+        }
+        if outcome.commit_clicked {
+            ui.open_dialog(inspector::COMMIT_DIALOG_KEY);
+        }
+        if outcome.export_clicked {
+            // 打开导出对话框：列模板、选默认模板、立即跑一次校验（S4.7 §3.2）。
+            self.open_export_dialog();
+            ui.open_dialog(export::EXPORT_DIALOG_KEY);
+        }
+        if let Some(req) = outcome.folder_dialog_request {
+            self.pending_folder_request = Some(req);
+        }
+        if let Some(req) = self.pending_folder_request.take() {
+            let title = match req {
+                sidebar::OPEN_FOLDER_DIALOG_KEY => "打开项目目录",
+                sidebar::NEW_PROJECT_PARENT_DIALOG_KEY => "选择新建项目的父目录",
+                _ => "选择目录",
+            };
+            ui.show_file_dialog(req, FileDialog::open_folder().title(title));
+        }
+
+        if let Some(paths) = ui.file_dialog_result(sidebar::OPEN_FOLDER_DIALOG_KEY) {
+            if let Some(dir) = paths.first() {
+                self.handle_folder_dialog_result(sidebar::OPEN_FOLDER_DIALOG_KEY, dir);
+            }
+        }
+        if let Some(paths) = ui.file_dialog_result(sidebar::NEW_PROJECT_PARENT_DIALOG_KEY) {
+            if let Some(dir) = paths.first() {
+                self.handle_folder_dialog_result(
+                    sidebar::NEW_PROJECT_PARENT_DIALOG_KEY,
+                    dir,
+                );
+            }
+        }
+
+        let old_root = self.workspace.as_ref().map(|ws| ws.root.clone());
+        let mut flushed_outcome: Option<FlushOutcome> = None;
+        let mut before_switch = || {
+            attrs::flush_all(&mut self.editor, &mut self.project_attrs)
+                .map(|outcome| {
+                    flushed_outcome = Some(outcome);
+                })
+                .map_err(|err| err.to_string())
+        };
+        sidebar::show_project_dialogs(
+            ui,
+            &mut self.workspace,
+            &mut self.sidebar_state,
+            &self.settings_path,
+            &mut before_switch,
+            tokens,
+        );
+        if let Some(outcome) = flushed_outcome
+            && self.workspace.as_ref().map(|ws| ws.root.clone()) == old_root
+        {
+            self.apply_flush_outcome(outcome);
+            self.history_dirty = true;
+        }
+
+        // 历史相关对话框（S4.6）：提交说明、回滚 / 删标签确认、清除历史两次确认、写锁提示。
+        inspector::show_history_dialogs(ui, &mut self.history_ui, tokens);
+        for request in std::mem::take(&mut self.history_ui.requests) {
+            self.handle_history_request(request);
+        }
+        if self.history_ui.commit_close {
+            self.history_ui.commit_close = false;
+            ui.close_dialog(inspector::COMMIT_DIALOG_KEY);
+        }
+        if self.history_ui.commit_reopen {
+            self.history_ui.commit_reopen = false;
+            ui.open_dialog(inspector::COMMIT_DIALOG_KEY);
+        }
+        if self.history_ui.lock.is_none() {
+            ui.close_dialog(inspector::LOCK_DIALOG_KEY);
+        }
+
+        // 导出对话框与待补要素清单（S4.7 §3.2 §3.3）。
+        export::show_export_dialog(ui, &mut self.export_ui, tokens);
+        export::show_missing_items_dialog(ui, &mut self.export_ui, tokens);
+        for request in std::mem::take(&mut self.export_ui.requests) {
+            self.handle_export_request(request);
+        }
+        if self.export_ui.close_requested {
+            self.export_ui.close_requested = false;
+            ui.close_dialog(export::EXPORT_DIALOG_KEY);
+        }
+        if self.pending_export_save {
+            self.pending_export_save = false;
+            // 默认文件名在请求时就已算好并存进 `export_ui.save_default_name`
+            // （当前生效标题 + `.docx`）；这里原样交给对话框。
+            let name = self.export_ui.save_default_name.clone().unwrap_or_else(|| {
+                crate::export::default_file_name(&self.effective_title())
+            });
+            ui.show_file_dialog(
+                export::EXPORT_SAVE_KEY,
+                FileDialog::save_file()
+                    .title("导出 docx")
+                    .file_name(name)
+                    .filter("Word 文档", &["docx"]),
+            );
+        }
+        if let Some(commit) = self.pending_version_save.take() {
+            self.awaiting_version_export = Some(commit);
+            let name = crate::export::default_file_name(&format!(
+                "{}-{}",
+                self.effective_title(),
+                &commit.to_hex()[..8]
+            ));
+            self.export_ui.save_default_name = Some(name.clone());
+            ui.show_file_dialog(
+                export::VERSION_SAVE_KEY,
+                FileDialog::save_file()
+                    .title("把历史版本另存为 docx")
+                    .file_name(name)
+                    .filter("Word 文档", &["docx"]),
+            );
+        }
+        if let Some(paths) = ui.file_dialog_result(export::EXPORT_SAVE_KEY) {
+            if let Some(target) = paths.first() {
+                self.handle_export_save_result(target);
+            }
+        }
+        if let Some(paths) = ui.file_dialog_result(export::VERSION_SAVE_KEY) {
+            if let Some(target) = paths.first() {
+                self.handle_version_save_result(target);
+            }
+        }
+
+        // Ctrl+S（S4.4 §3.4）：统一落盘正文与两类属性。
+        if self.editor_ui.flush_requested {
+            self.editor_ui.flush_requested = false;
+            if let Err(err) = self.flush() {
+                self.sidebar_state.status_bar = format!("保存失败：{err}");
+            }
+        }
+
+        self.sync_project_attrs();
+        self.sync_repo();
+        self.sync_shell_project_name();
+        self.sync_editor_with_selection();
+        if self.history_dirty {
+            self.refresh_history();
+        }
+
+        // 到点唤醒排程：正文 / 文档属性 / 项目属性三者取最早到点时刻（S4.5 §3.2 §3.3）。
+        let next_due = [
+            self.editor.as_ref().and_then(|session| session.due()),
+            self.editor.as_ref().and_then(|session| session.meta_due()),
+            self.project_attrs.as_ref().and_then(|attrs| attrs.due()),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        editor::schedule_wake_if_needed(ui, &mut self.editor_ui, next_due);
+    }
+
 }
 
 impl App for DnxApp {
@@ -1583,7 +2380,7 @@ impl App for DnxApp {
                             self.fonts = Some(set);
                             self.apply_template_selection();
                             self.stage = AppStage::Shell;
-                            self.restore_last_project();
+                            self.enter_home_after_startup();
                         }
                         None => {
                             self.font_form.messages.push(
@@ -1594,293 +2391,7 @@ impl App for DnxApp {
                 }
             }
             AppStage::Shell => {
-                if self.shell.drawer_open
-                    && self.shell.drawer_tab == shell::DrawerTab::Settings
-                    && self.shell.settings_subtab == shell::SettingsSubtab::General
-                    && self.last_settings_general_open != Some(true)
-                {
-                    self.recheck_fonts_status();
-                    self.templates_ui.refreshed_once = true;
-                    self.refresh_templates_library();
-                    self.font_form = FontSetupForm::from_config_file(&self.fonts_toml_path);
-                }
-                self.last_settings_general_open = Some(
-                    self.shell.drawer_open
-                        && self.shell.drawer_tab == shell::DrawerTab::Settings
-                        && self.shell.settings_subtab == shell::SettingsSubtab::General,
-                );
-                self.tick_autosave();
-                if self.history_dirty {
-                    self.refresh_history();
-                }
-                let (commit_enabled, commit_blocked_reason) = self.commit_button_state();
-                let workspace_dirty = self.workspace_dirty();
-                let export_enabled = self.editor.is_some();
-                let has_project = self.workspace.is_some();
-                let custom_template_count = self
-                    .templates_ui
-                    .items
-                    .iter()
-                    .filter(|i| !i.choice.is_builtin())
-                    .count();
-                let outcome = shell::show_shell(
-                    ui,
-                    shell::ShellArgs {
-                        state: &mut self.shell,
-                        theme_pref: self.settings.theme,
-                        ui_fonts,
-                        workspace: &mut self.workspace,
-                        sidebar: &mut self.sidebar_state,
-                        fonts: self.editor_fonts.as_ref().or(self.fonts.as_ref()),
-                        editor: &mut self.editor,
-                        editor_ui: &mut self.editor_ui,
-                        project_attrs: &mut self.project_attrs,
-                        history: &mut self.history_ui,
-                        history_snapshot: &self.history_snapshot,
-                        templates: &mut self.templates_ui,
-                        commit_enabled,
-                        commit_blocked_reason: commit_blocked_reason.clone(),
-                        workspace_dirty,
-                        export_enabled,
-                        font_form: &mut self.font_form,
-                        fonts_toml: &self.fonts_toml_path,
-                        font_status: &self.font_validation_status,
-                        font_status_ok: self.font_validation_ok,
-                        theme_save_warning: self.theme_save_warning.as_deref(),
-                        backup_message: self.backup_message.as_deref(),
-                        backup_error: self.backup_error.as_deref(),
-                        has_project,
-                        custom_template_count,
-                    },
-                    &tokens,
-                );
-                if let Some(next) = outcome.theme_changed {
-                    self.persist_theme(next);
-                }
-                if outcome.font_saved {
-                    self.reload_fonts_after_settings_save();
-                }
-                if outcome.recheck_fonts_clicked {
-                    self.recheck_fonts_status();
-                }
-                if outcome.backup_export_clicked {
-                    self.backup_message = None;
-                    self.backup_error = None;
-                    ui.show_file_dialog(
-                        inspector::BACKUP_EXPORT_SAVE_KEY,
-                        FileDialog::save_file()
-                            .title("导出项目属性备份")
-                            .file_name("属性备份.toml")
-                            .filter("TOML 属性备份", &["toml"]),
-                    );
-                }
-                if outcome.backup_restore_clicked {
-                    self.backup_message = None;
-                    self.backup_error = None;
-                    ui.show_file_dialog(
-                        inspector::BACKUP_OPEN_FILE_KEY,
-                        FileDialog::open_file()
-                            .title("选择要恢复的属性备份")
-                            .filter("TOML 属性备份", &["toml"]),
-                    );
-                }
-                if let Some(paths) = ui.file_dialog_result(inspector::BACKUP_EXPORT_SAVE_KEY)
-                    && let Some(target) = paths.first()
-                {
-                    self.handle_backup_export_save_result(target);
-                }
-                if let Some(paths) = ui.file_dialog_result(inspector::BACKUP_OPEN_FILE_KEY)
-                    && let Some(selected) = paths.first()
-                {
-                    self.handle_backup_open_result(selected);
-                }
-                for request in std::mem::take(&mut self.templates_ui.requests) {
-                    self.handle_template_request(request);
-                }
-                inspector::show_template_dialogs(ui, &mut self.templates_ui, &tokens);
-
-                if self.pending_backup_restore_confirm {
-                    self.pending_backup_restore_confirm = false;
-                    ui.open_dialog(inspector::BACKUP_RESTORE_CONFIRM_KEY);
-                }
-                if let Some(pending) = self.pending_restore_backup.clone()
-                    && ui.is_dialog_open(inspector::BACKUP_RESTORE_CONFIRM_KEY)
-                {
-                    let confirmed = ui
-                        .alert_dialog(
-                            inspector::BACKUP_RESTORE_CONFIRM_KEY,
-                            "从备份恢复项目属性？",
-                        )
-                        .description(
-                            "将覆盖项目属性与全部公文的属性；正文、资源与版本历史不受影响。未保存的属性草稿会被丢弃。",
-                        )
-                        .confirm("确认恢复")
-                        .cancel("取消")
-                        .danger()
-                        .confirmed();
-                    if confirmed {
-                        self.confirm_restore_backup();
-                    }
-                    if !ui.is_dialog_open(inspector::BACKUP_RESTORE_CONFIRM_KEY) {
-                        self.pending_restore_backup = None;
-                    }
-                    let _ = pending;
-                } else if self.pending_restore_backup.is_some() {
-                    self.pending_restore_backup = None;
-                }
-                if outcome.commit_clicked {
-                    ui.open_dialog(inspector::COMMIT_DIALOG_KEY);
-                }
-                if outcome.export_clicked {
-                    // 打开导出对话框：列模板、选默认模板、立即跑一次校验（S4.7 §3.2）。
-                    self.open_export_dialog();
-                    ui.open_dialog(export::EXPORT_DIALOG_KEY);
-                }
-                if let Some(req) = outcome.folder_dialog_request {
-                    self.pending_folder_request = Some(req);
-                }
-                if let Some(req) = self.pending_folder_request.take() {
-                    let title = match req {
-                        sidebar::OPEN_FOLDER_DIALOG_KEY => "打开项目目录",
-                        sidebar::NEW_PROJECT_PARENT_DIALOG_KEY => "选择新建项目的父目录",
-                        _ => "选择目录",
-                    };
-                    ui.show_file_dialog(req, FileDialog::open_folder().title(title));
-                }
-
-                if let Some(paths) = ui.file_dialog_result(sidebar::OPEN_FOLDER_DIALOG_KEY) {
-                    if let Some(dir) = paths.first() {
-                        self.handle_folder_dialog_result(sidebar::OPEN_FOLDER_DIALOG_KEY, dir);
-                    }
-                }
-                if let Some(paths) = ui.file_dialog_result(sidebar::NEW_PROJECT_PARENT_DIALOG_KEY) {
-                    if let Some(dir) = paths.first() {
-                        self.handle_folder_dialog_result(
-                            sidebar::NEW_PROJECT_PARENT_DIALOG_KEY,
-                            dir,
-                        );
-                    }
-                }
-
-                let old_root = self.workspace.as_ref().map(|ws| ws.root.clone());
-                let mut flushed_outcome: Option<FlushOutcome> = None;
-                let mut before_switch = || {
-                    attrs::flush_all(&mut self.editor, &mut self.project_attrs)
-                        .map(|outcome| {
-                            flushed_outcome = Some(outcome);
-                        })
-                        .map_err(|err| err.to_string())
-                };
-                sidebar::show_project_dialogs(
-                    ui,
-                    &mut self.workspace,
-                    &mut self.sidebar_state,
-                    &self.settings_path,
-                    &mut before_switch,
-                    &tokens,
-                );
-                if let Some(outcome) = flushed_outcome
-                    && self.workspace.as_ref().map(|ws| ws.root.clone()) == old_root
-                {
-                    self.apply_flush_outcome(outcome);
-                    self.history_dirty = true;
-                }
-
-                // 历史相关对话框（S4.6）：提交说明、回滚 / 删标签确认、清除历史两次确认、写锁提示。
-                inspector::show_history_dialogs(ui, &mut self.history_ui, &tokens);
-                for request in std::mem::take(&mut self.history_ui.requests) {
-                    self.handle_history_request(request);
-                }
-                if self.history_ui.commit_close {
-                    self.history_ui.commit_close = false;
-                    ui.close_dialog(inspector::COMMIT_DIALOG_KEY);
-                }
-                if self.history_ui.commit_reopen {
-                    self.history_ui.commit_reopen = false;
-                    ui.open_dialog(inspector::COMMIT_DIALOG_KEY);
-                }
-                if self.history_ui.lock.is_none() {
-                    ui.close_dialog(inspector::LOCK_DIALOG_KEY);
-                }
-
-                // 导出对话框与待补要素清单（S4.7 §3.2 §3.3）。
-                export::show_export_dialog(ui, &mut self.export_ui, &tokens);
-                export::show_missing_items_dialog(ui, &mut self.export_ui, &tokens);
-                for request in std::mem::take(&mut self.export_ui.requests) {
-                    self.handle_export_request(request);
-                }
-                if self.export_ui.close_requested {
-                    self.export_ui.close_requested = false;
-                    ui.close_dialog(export::EXPORT_DIALOG_KEY);
-                }
-                if self.pending_export_save {
-                    self.pending_export_save = false;
-                    // 默认文件名在请求时就已算好并存进 `export_ui.save_default_name`
-                    // （当前生效标题 + `.docx`）；这里原样交给对话框。
-                    let name = self.export_ui.save_default_name.clone().unwrap_or_else(|| {
-                        crate::export::default_file_name(&self.effective_title())
-                    });
-                    ui.show_file_dialog(
-                        export::EXPORT_SAVE_KEY,
-                        FileDialog::save_file()
-                            .title("导出 docx")
-                            .file_name(name)
-                            .filter("Word 文档", &["docx"]),
-                    );
-                }
-                if let Some(commit) = self.pending_version_save.take() {
-                    self.awaiting_version_export = Some(commit);
-                    let name = crate::export::default_file_name(&format!(
-                        "{}-{}",
-                        self.effective_title(),
-                        &commit.to_hex()[..8]
-                    ));
-                    self.export_ui.save_default_name = Some(name.clone());
-                    ui.show_file_dialog(
-                        export::VERSION_SAVE_KEY,
-                        FileDialog::save_file()
-                            .title("把历史版本另存为 docx")
-                            .file_name(name)
-                            .filter("Word 文档", &["docx"]),
-                    );
-                }
-                if let Some(paths) = ui.file_dialog_result(export::EXPORT_SAVE_KEY) {
-                    if let Some(target) = paths.first() {
-                        self.handle_export_save_result(target);
-                    }
-                }
-                if let Some(paths) = ui.file_dialog_result(export::VERSION_SAVE_KEY) {
-                    if let Some(target) = paths.first() {
-                        self.handle_version_save_result(target);
-                    }
-                }
-
-                // Ctrl+S（S4.4 §3.4）：统一落盘正文与两类属性。
-                if self.editor_ui.flush_requested {
-                    self.editor_ui.flush_requested = false;
-                    if let Err(err) = self.flush() {
-                        self.sidebar_state.status_bar = format!("保存失败：{err}");
-                    }
-                }
-
-                self.sync_project_attrs();
-                self.sync_repo();
-                self.sync_shell_project_name();
-                self.sync_editor_with_selection();
-                if self.history_dirty {
-                    self.refresh_history();
-                }
-
-                // 到点唤醒排程：正文 / 文档属性 / 项目属性三者取最早到点时刻（S4.5 §3.2 §3.3）。
-                let next_due = [
-                    self.editor.as_ref().and_then(|session| session.due()),
-                    self.editor.as_ref().and_then(|session| session.meta_due()),
-                    self.project_attrs.as_ref().and_then(|attrs| attrs.due()),
-                ]
-                .into_iter()
-                .flatten()
-                .min();
-                editor::schedule_wake_if_needed(ui, &mut self.editor_ui, next_due);
+                shell::show_screen(self, ui, &tokens);
             }
         }
     }

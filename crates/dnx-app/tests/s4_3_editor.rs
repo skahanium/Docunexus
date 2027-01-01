@@ -8,7 +8,6 @@ use std::time::SystemTime;
 use cpui::{Color, Context, FontSet, Offscreen, Theme};
 use dnx_app::project;
 use dnx_app::ui::editor::band_plan;
-use dnx_app::ui::sidebar::OPEN_FOLDER_DIALOG_KEY;
 use dnx_app::ui::theme::Tokens;
 use dnx_app::ui::{AppStage, DnxApp};
 use dnx_font::{FontConfig, FontFaceIndices, LoadedFont, registered_names};
@@ -184,7 +183,16 @@ fn open_app_with_document(body: &str, title: &str) -> (TempDir, DnxApp, Context,
     let mut app = DnxApp::new(settings, fonts_toml, dir.join("templates"));
     assert_eq!(app.stage, AppStage::Shell);
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
-    app.handle_folder_dialog_result(OPEN_FOLDER_DIALOG_KEY, &root);
+    app.open_project_from_library(&root).expect("打开项目");
+    let first_doc = app
+        .workspace
+        .as_ref()
+        .expect("已打开工作区")
+        .documents
+        .iter()
+        .find_map(|e| e.doc_id().map(str::to_owned))
+        .expect("应有一份可读公文");
+    app.open_document_in_current_project(&first_doc).expect("打开第一份公文");
     frame_n(&mut ctx, &mut target, &mut app, 6);
     assert!(app.editor.is_some(), "打开项目后应加载第一份正常公文到编辑会话");
     (dir, app, ctx, target, doc_id)
@@ -468,7 +476,16 @@ fn selecting_another_document_loads_its_body_into_editor() {
 
     let mut app = DnxApp::new(settings, fonts_toml, outer.join("templates"));
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
-    app.handle_folder_dialog_result(OPEN_FOLDER_DIALOG_KEY, &root);
+    app.open_project_from_library(&root).expect("打开项目");
+    let first_doc = app
+        .workspace
+        .as_ref()
+        .expect("已打开工作区")
+        .documents
+        .iter()
+        .find_map(|e| e.doc_id().map(str::to_owned))
+        .expect("应有一份可读公文");
+    app.open_document_in_current_project(&first_doc).expect("打开第一份公文");
     frame_n(&mut ctx, &mut target, &mut app, 6);
 
     let first_id = app.editor.as_ref().expect("编辑会话").doc_id.clone();

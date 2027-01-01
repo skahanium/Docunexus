@@ -9,7 +9,7 @@ use cpui::accesskit::Role;
 use cpui::{Context, FontSet, Key, Offscreen, Theme};
 use dnx_app::autosave::SaveState;
 use dnx_app::project;
-use dnx_app::ui::sidebar::{OPEN_FOLDER_DIALOG_KEY, UNTITLED_DOC_LABEL};
+use dnx_app::ui::sidebar::UNTITLED_DOC_LABEL;
 use dnx_app::ui::{AppStage, DnxApp};
 use dnx_core::FontRole;
 use dnx_doc::{ProjectMeta, load_doc_meta, save_project_meta};
@@ -237,7 +237,16 @@ fn open_fixture(tag: &str, body: &str, project_meta: ProjectMeta) -> Fixture {
     let mut app = DnxApp::new(settings, fonts_toml, dir.join("templates"));
     assert_eq!(app.stage, AppStage::Shell);
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
-    app.handle_folder_dialog_result(OPEN_FOLDER_DIALOG_KEY, &root);
+    app.open_project_from_library(&root).expect("打开项目");
+    let first_doc = app
+        .workspace
+        .as_ref()
+        .expect("已打开工作区")
+        .documents
+        .iter()
+        .find_map(|e| e.doc_id().map(str::to_owned))
+        .expect("应有一份可读公文");
+    app.open_document_in_current_project(&first_doc).expect("打开第一份公文");
     frame_n(&mut ctx, &mut target, &mut app, 6);
     assert!(app.editor.is_some(), "打开项目后应加载公文到编辑会话");
     assert_eq!(app.editor.as_ref().unwrap().doc_id, doc_id);
@@ -591,7 +600,16 @@ fn cleared_title_stays_openable_and_listed_after_switching_documents() {
 
     let mut app = DnxApp::new(settings, fonts_toml, dir.join("templates"));
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
-    app.handle_folder_dialog_result(OPEN_FOLDER_DIALOG_KEY, &root);
+    app.open_project_from_library(&root).expect("打开项目");
+    let first_doc = app
+        .workspace
+        .as_ref()
+        .expect("已打开工作区")
+        .documents
+        .iter()
+        .find_map(|e| e.doc_id().map(str::to_owned))
+        .expect("应有一份可读公文");
+    app.open_document_in_current_project(&first_doc).expect("打开第一份公文");
     frame_n(&mut ctx, &mut target, &mut app, 6);
     assert_eq!(app.editor.as_ref().unwrap().doc_id, id_a);
 

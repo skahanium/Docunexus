@@ -225,15 +225,22 @@ fn valid_fonts_config_renders_shell_directly_without_font_gate() {
 
     let mut app = DnxApp::new(dir.join("ui.toml"), fonts_toml, dir.join("templates"));
     assert_eq!(app.stage, AppStage::Shell, "有效字体配置应直接进外壳");
+    assert_eq!(app.screen, dnx_app::ui::Screen::Home, "启动固定进入首页项目库");
 
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
     frame_n(&mut ctx, &mut target, &mut app, 4);
 
-    assert!(all_text_contains(&ctx, EMPTY_PROJECT_LABEL), "外壳顶栏应在");
-    assert!(all_text_contains(&ctx, "打开项目"), "左导航空态入口应在");
-    assert!(all_text_contains(&ctx, "新建项目"), "左导航新建项目入口应在");
-    assert!(all_text_contains(&ctx, "结构大纲"), "结构大纲容器应在");
-    assert!(all_text_contains(&ctx, "尚未打开项目"), "主编辑区空态说明应在");
+    assert!(all_text_contains(&ctx, "Docunexus"), "品牌名应在");
+    assert!(all_text_contains(&ctx, "项目库"), "首页项目库标题应在");
+    assert!(all_text_contains(&ctx, "项目"), "项目视图入口应在");
+    assert!(all_text_contains(&ctx, "标签"), "标签视图入口应在");
+    assert!(all_text_contains(&ctx, "打开已有项目"), "打开已有项目入口应在");
+    assert!(all_text_contains(&ctx, "新建项目"), "新建项目入口应在");
+    assert!(all_text_contains(&ctx, "还没有项目"), "空登记表应显示空态");
+    assert!(
+        !all_text_contains(&ctx, EMPTY_PROJECT_LABEL),
+        "启动不再直接进入旧写作外壳"
+    );
     assert!(!all_text_contains(&ctx, "不内置、也不分发公文字体"));
 }
 
@@ -295,6 +302,19 @@ fn theme_switch_changes_ink_hash_and_text_remains_legible_in_both_themes() {
         fonts_toml.clone(),
         dir.join("templates"),
     );
+    // 准备一个项目与一份公文并进入写作页（沿用旧外壳），以便通过抽屉设置切换主题。
+    let root = dir.join("主题项目");
+    dnx_app::project::create_project(&root, "主题项目", &settings_path).expect("建项目");
+    let doc_id = dnx_app::project::create_document(
+        &root,
+        "测试公文",
+        std::time::SystemTime::now(),
+    )
+    .expect("建公文");
+    app.open_project_from_library(&root).expect("打开项目");
+    app.open_document_in_current_project(&doc_id).expect("打开公文");
+    assert_eq!(app.screen, dnx_app::ui::Screen::Writing);
+
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
     assert_eq!(
         ctx.appearance(),
@@ -375,7 +395,7 @@ fn theme_switch_changes_ink_hash_and_text_remains_legible_in_both_themes() {
     assert_ne!(light_hash, dark_hash, "深浅主题整体墨迹哈希应改变");
 
     // 深色主题下各区域文字都能找到且对比清晰（没有深色字配深底色）
-    for label in [EMPTY_PROJECT_LABEL, "打开项目", "结构大纲", "尚未打开项目", "外观主题"] {
+    for label in ["主题项目", "测试公文", "结构大纲", "导出", "外观主题"] {
         let rect = find_text_rect(&ctx, label)
             .unwrap_or_else(|| panic!("深色主题下应能找到文字 {label}"));
         let spread = max_luminance_spread(&target, rect);
@@ -430,13 +450,17 @@ fn app_font_set_renders_font_gate_and_shell_titles_without_panicking() {
     frame_n(&mut shell_ctx, &mut shell_target, &mut shell, 4);
     assert_eq!(shell_ctx.appearance(), Appearance::Light);
     assert!(
-        all_text_contains(&shell_ctx, EMPTY_PROJECT_LABEL),
-        "外壳顶栏项目名占位应可见"
+        all_text_contains(&shell_ctx, "Docunexus"),
+        "首页品牌名应可见"
     );
-    let headline = find_text_rect(&shell_ctx, "尚未打开项目").expect("空态标题应在");
+    assert!(
+        all_text_contains(&shell_ctx, "还没有项目"),
+        "首页空态说明应可见"
+    );
+    let headline = find_text_rect(&shell_ctx, "项目库").expect("首页项目库标题应在");
     assert!(
         max_luminance_spread(&shell_target, headline) > 0.3,
-        "空态展示字体标题应有清晰墨迹"
+        "首页展示字体标题应有清晰墨迹"
     );
 }
 
@@ -493,7 +517,13 @@ fn filling_valid_fonts_and_clicking_save_enters_shell_persists_and_reopens_into_
 
     assert_eq!(app.stage, AppStage::Shell, "点击保存并继续后应进入外壳");
     assert!(fonts_toml.exists(), "验证通过后应写出 fonts.toml");
-    assert!(all_text_contains(&ctx, EMPTY_PROJECT_LABEL), "外壳顶栏应可见");
+    assert_eq!(
+        app.screen,
+        dnx_app::ui::Screen::Home,
+        "门禁通过后应进入首页项目库"
+    );
+    assert!(all_text_contains(&ctx, "Docunexus"), "首页品牌应可见");
+    assert!(all_text_contains(&ctx, "还没有项目"), "首页空态应可见");
     assert!(!all_text_contains(&ctx, "不内置、也不分发公文字体"), "不应再显示字体页");
 
     // 重开应用：直接进外壳

@@ -64,6 +64,8 @@ pub const SPACE_7: f32 = 48.0;
 
 /// 首页 / 项目页顶部导航高度 56。
 pub const HOME_TOPNAV_HEIGHT: f32 = 56.0;
+/// 首页顶部导航搜索框宽度 280。
+pub const HOME_SEARCH_WIDTH: f32 = 280.0;
 /// 写作页窄图标栏宽度 64。
 pub const WRITING_ICONBAR_WIDTH: f32 = 64.0;
 /// 写作顶栏高度 48。
@@ -855,6 +857,7 @@ mod tests {
         assert_eq!(ROW_HEIGHT, 28.0);
         assert_eq!(SPACE_7, 48.0);
         assert_eq!(HOME_TOPNAV_HEIGHT, 56.0);
+        assert_eq!(HOME_SEARCH_WIDTH, 280.0);
         assert_eq!(WRITING_ICONBAR_WIDTH, 64.0);
         assert_eq!(WRITING_TOPBAR_HEIGHT, 48.0);
         assert_eq!(HISTORY_SIDEBAR_WIDTH, 300.0);

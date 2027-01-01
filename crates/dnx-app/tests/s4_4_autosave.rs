@@ -8,7 +8,6 @@ use std::time::{Duration, Instant, SystemTime};
 use cpui::{App, Color, Context, FontSet, Key, Offscreen, Shortcut, Theme, Window};
 use dnx_app::autosave::{DEBOUNCE, SaveState};
 use dnx_app::project;
-use dnx_app::ui::sidebar::OPEN_FOLDER_DIALOG_KEY;
 use dnx_app::ui::theme::Tokens;
 use dnx_app::ui::{AppStage, DnxApp};
 use dnx_core::Span;
@@ -189,7 +188,16 @@ fn open_fixture(tag: &str, body: &str) -> Fixture {
     let mut app = DnxApp::new(settings, fonts_toml, dir.join("templates"));
     assert_eq!(app.stage, AppStage::Shell);
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
-    app.handle_folder_dialog_result(OPEN_FOLDER_DIALOG_KEY, &root);
+    app.open_project_from_library(&root).expect("打开项目");
+    let first_doc = app
+        .workspace
+        .as_ref()
+        .expect("已打开工作区")
+        .documents
+        .iter()
+        .find_map(|e| e.doc_id().map(str::to_owned))
+        .expect("应有一份可读公文");
+    app.open_document_in_current_project(&first_doc).expect("打开第一份公文");
     frame_n(&mut ctx, &mut target, &mut app, 6);
     assert!(app.editor.is_some(), "打开项目后应加载公文到编辑会话");
     assert_eq!(app.editor.as_ref().unwrap().doc_id, doc_id);
@@ -532,7 +540,16 @@ fn switching_document_flushes_pending_body_and_blocks_on_failure() {
 
     let mut app = DnxApp::new(settings, fonts_toml, dir.join("templates"));
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
-    app.handle_folder_dialog_result(OPEN_FOLDER_DIALOG_KEY, &root);
+    app.open_project_from_library(&root).expect("打开项目");
+    let first_doc = app
+        .workspace
+        .as_ref()
+        .expect("已打开工作区")
+        .documents
+        .iter()
+        .find_map(|e| e.doc_id().map(str::to_owned))
+        .expect("应有一份可读公文");
+    app.open_document_in_current_project(&first_doc).expect("打开第一份公文");
     frame_n(&mut ctx, &mut target, &mut app, 6);
     // Alpha文档 按标题排序在前，打开项目时默认选中
     assert_eq!(app.editor.as_ref().unwrap().doc_id, id_alpha);

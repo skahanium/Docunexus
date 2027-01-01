@@ -253,10 +253,16 @@ fn open_fixture(tag: &str, body: &str) -> Fixture {
     let mut app = DnxApp::new(settings.clone(), fonts_toml, templates.clone());
     assert_eq!(app.stage, AppStage::Shell);
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
-    app.handle_folder_dialog_result(
-        dnx_app::ui::sidebar::OPEN_FOLDER_DIALOG_KEY,
-        &root,
-    );
+    app.open_project_from_library(&root).expect("打开项目");
+    let first_doc = app
+        .workspace
+        .as_ref()
+        .expect("已打开工作区")
+        .documents
+        .iter()
+        .find_map(|e| e.doc_id().map(str::to_owned))
+        .expect("应有一份可读公文");
+    app.open_document_in_current_project(&first_doc).expect("打开第一份公文");
     frame_n(&mut ctx, &mut target, &mut app, 6);
     assert!(app.editor.is_some(), "打开项目后应加载公文到编辑会话");
     Fixture {

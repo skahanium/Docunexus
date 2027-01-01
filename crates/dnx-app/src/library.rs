@@ -292,6 +292,12 @@ pub fn unregister(registry: &mut ProjectRegistry, path: &Path) -> bool {
     }
 }
 
+/// 比较两个路径是否指向同一位置（与登记表去重同一口径：存在时 canonicalize，否则绝对路径，
+/// 统一分隔符并忽略大小写）。首页“上次打开”标记与“移除的是不是当前项目”都用这一份比较。
+pub fn paths_match(a: &Path, b: &Path) -> bool {
+    comparison_key(a) == comparison_key(b)
+}
+
 /// 项目摘要的可用状态。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectSummaryState {

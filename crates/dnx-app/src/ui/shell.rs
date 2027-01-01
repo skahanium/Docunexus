@@ -180,6 +180,16 @@ fn merge_save_states(
     (has_target, pending, failure)
 }
 
+/// 顶层屏幕分发（S5.3 §3.1）：`Home` → 首页项目库，`Project` → 项目页骨架，
+/// `Writing` → 过渡期沿用阶段 4 写作外壳（S5.5 整体替换）。
+pub fn show_screen(app: &mut super::DnxApp, ui: &mut Ui<'_>, tokens: &Tokens) {
+    match app.screen {
+        super::Screen::Home => app.show_home_screen(ui, tokens),
+        super::Screen::Project => app.show_project_screen(ui, tokens),
+        super::Screen::Writing => app.show_writing_screen(ui, tokens),
+    }
+}
+
 /// 渲染外壳。
 pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> ShellOutcome {
     let ShellArgs {
