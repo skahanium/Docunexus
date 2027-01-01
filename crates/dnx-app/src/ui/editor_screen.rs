@@ -30,8 +30,8 @@ use super::sidebar::{
     show_outline_panel,
 };
 use super::theme::{
-    BORDER_WIDTH, EDITOR_READING_WIDTH, ICONBAR_BUTTON_SIZE, RADIUS_MD, RADIUS_SM, ROW_HEIGHT,
-    SPACE_2, SPACE_3, SPACE_4, TEXT_BODY, TEXT_CAPTION, TEXT_META, TEXT_SECTION, Tokens, UiFonts,
+    BORDER_WIDTH, EDITOR_READING_WIDTH, ICONBAR_BUTTON_SIZE, RADIUS_MD, RADIUS_SM, SPACE_2, SPACE_3,
+    SPACE_4, STATUS_BAR_HEIGHT, TEXT_BODY, TEXT_CAPTION, TEXT_META, TEXT_SECTION, Tokens, UiFonts,
     WRITING_ICONBAR_WIDTH, WRITING_TOPBAR_HEIGHT,
 };
 
@@ -537,7 +537,7 @@ pub fn show_editor_screen(
                         // 底部状态栏 28：失败原因优先，其次提交不可用，再其次侧栏反馈。
                         ui.row()
                             .w_fill()
-                            .h(ROW_HEIGHT)
+                            .h(STATUS_BAR_HEIGHT)
                             .px(SPACE_3)
                             .items_center()
                             .bg(tokens.surface_alt)

@@ -106,6 +106,8 @@ pub const SETTINGS_ROW_HEIGHT: f32 = 48.0;
 pub const HISTORY_ROW_HEIGHT: f32 = 48.0;
 /// 列表行高度 32。
 pub const LIST_ROW_HEIGHT: f32 = 32.0;
+/// 写作页底部状态栏高度 28（沿用 S4 外壳状态栏高度）。
+pub const STATUS_BAR_HEIGHT: f32 = 28.0;
 
 /// 左侧栏宽度 240（S4 旧布局过渡期兼容保留；新页面改用 C 布局常量）。
 pub const SIDEBAR_WIDTH: f32 = 240.0;
@@ -132,7 +134,7 @@ pub const FOCUS_RING_WIDTH: f32 = 2.0;
 pub const WINDOW_WIDTH: f32 = 1280.0;
 /// 窗口默认高度 800。
 pub const WINDOW_HEIGHT: f32 = 800.0;
-/// 窗口最小宽度 960（侧栏 240 + 抽屉 360 + 最小编辑区 360）。
+/// 窗口最小宽度 960（C 方向最小可用宽度：写作窄栏 64 + 纸面阅读列 / 可选抽屉）。
 pub const WINDOW_MIN_WIDTH: f32 = 960.0;
 /// 窗口最小高度 600。
 pub const WINDOW_MIN_HEIGHT: f32 = 600.0;
@@ -855,6 +857,8 @@ mod tests {
         assert_eq!(DRAWER_WIDTH, 360.0);
         assert_eq!(TOPBAR_HEIGHT, 44.0);
         assert_eq!(ROW_HEIGHT, 28.0);
+        assert_eq!(LIST_ROW_HEIGHT, 32.0);
+        assert_eq!(STATUS_BAR_HEIGHT, 28.0);
         assert_eq!(SPACE_7, 48.0);
         assert_eq!(HOME_TOPNAV_HEIGHT, 56.0);
         assert_eq!(HOME_SEARCH_WIDTH, 280.0);
