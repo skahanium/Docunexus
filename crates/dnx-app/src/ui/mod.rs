@@ -1,7 +1,7 @@
 //! 界面层：唯一允许导入 cpui 的模块树（C-56）。
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use cpui::{App, FileDialog, Options, Ui, Window};
 use dnx_core::{Spec, Template};
@@ -384,6 +384,7 @@ impl DnxApp {
         self.sidebar_state.selected_doc = None;
         self.workspace = None;
         self.project_attrs = None;
+        self.project_page.reset();
         self.repo = None;
         self.repo_error = None;
         self.shell.drawer_open = false;
@@ -413,7 +414,7 @@ impl DnxApp {
             Ok(opened) => {
                 self.clear_open_project_view();
                 self.workspace = Some(ProjectWorkspace::from_project(&opened.project));
-                self.project_page.rows = project_page::load_doc_rows(&opened.project.root);
+                self.refresh_project_page_data();
                 self.sync_project_attrs();
                 self.sync_repo();
                 self.sync_shell_project_name();
@@ -540,7 +541,7 @@ impl DnxApp {
             Ok(opened) => {
                 self.clear_open_project_view();
                 self.workspace = Some(ProjectWorkspace::from_project(&opened.project));
-                self.project_page.rows = project_page::load_doc_rows(&opened.project.root);
+                self.refresh_project_page_data();
                 self.sync_project_attrs();
                 self.sync_repo();
                 self.sync_shell_project_name();
@@ -566,9 +567,68 @@ impl DnxApp {
         }
     }
 
+    /// 从磁盘刷新项目页缓存（公文行、说明、标签）；不重置打开中的对话框。
+    fn refresh_project_page_data(&mut self) {
+        match self.workspace.as_ref().map(|workspace| workspace.root.clone()) {
+            Some(root) => self.project_page.refresh_from_disk(&root),
+            None => self.project_page.reset(),
+        }
+    }
+
+    /// 在项目页“新建公文”对话框确认：校验标题非空，经 `project::create_document` 创建
+    /// （`doc-id`、空 `正文.md`、`属性.toml` 只写 `doc-id` 与标题），成功后刷新列表并进入
+    /// 现有写作页；失败时不产生半份公文，错误留在对话框内联提示。
+    pub fn create_document_in_current_project(&mut self) -> Result<String, String> {
+        let Some(root) = self.workspace.as_ref().map(|workspace| workspace.root.clone())
+        else {
+            let message = "尚未打开项目，无法新建公文".to_owned();
+            self.project_page.new_doc_error = Some(message.clone());
+            return Err(message);
+        };
+        let title = self.project_page.new_doc_title.clone();
+        if let Err(err) = self.flush() {
+            let message = format!("保存失败，未新建公文：{err}");
+            self.project_page.new_doc_error = Some(message.clone());
+            self.sidebar_state.status_bar = message.clone();
+            return Err(message);
+        }
+        match project::create_document(&root, &title, SystemTime::now()) {
+            Ok(doc_id) => {
+                self.project_page.new_doc_open = false;
+                self.project_page.new_doc_title.clear();
+                self.project_page.new_doc_error = None;
+                // 成功后清除可能残留的旧失败提示（例如上一次空白标题被拒）。
+                self.sidebar_state.status_bar.clear();
+                if let Some(workspace) = self.workspace.as_mut() {
+                    workspace.refresh();
+                }
+                self.refresh_project_page_data();
+                self.sync_repo();
+                self.sync_shell_project_name();
+                self.history_dirty = true;
+                self.library.error = None;
+                match self.open_document_in_current_project(&doc_id) {
+                    Ok(()) => Ok(doc_id),
+                    Err(err) => {
+                        self.project_page.new_doc_error = Some(err.clone());
+                        Err(err)
+                    }
+                }
+            }
+            Err(err) => {
+                let message = err.to_string();
+                self.project_page.new_doc_error = Some(message.clone());
+                self.sidebar_state.status_bar = message.clone();
+                Err(message)
+            }
+        }
+    }
+
     /// 从项目库移除一个项目的登记（绝不删除项目文件夹与文件）。
     ///
-    /// 若移除的是当前打开的项目，先回首页并关闭当前项目视图；写盘失败时保留列表并显示原因。
+    /// 与首页行尾移除共用同一编排（S5.4 §3.3.4）：若移除的是当前打开的项目，先 `flush()`
+    /// 并尝试移除登记，成功后再关闭当前项目视图回首页；任一写盘失败都保留项目页与登记条目
+    /// 并显示带路径 / 原因的错误。
     pub fn remove_project_from_library(&mut self, root: &Path) -> Result<(), String> {
         self.library.error = None;
         let is_current = self
@@ -576,10 +636,11 @@ impl DnxApp {
             .as_ref()
             .is_some_and(|workspace| library::paths_match(&workspace.root, root));
         if is_current
-            && let Err(err) = self.back_to_home()
+            && let Err(err) = self.flush()
         {
             let message = format!("保存失败，未从项目库移除：{err}");
             self.library.error = Some(message.clone());
+            self.sidebar_state.status_bar = message.clone();
             return Err(message);
         }
         let summary = self
@@ -600,6 +661,9 @@ impl DnxApp {
         let registry_path = library::registry_path(&self.settings_path);
         match library::remove_project(root, &self.settings_path, &registry_path) {
             Ok(()) => {
+                if is_current {
+                    let _ = self.back_to_home();
+                }
                 self.library.error = None;
                 self.library.message = Some(if broken {
                     format!(
@@ -650,14 +714,14 @@ impl DnxApp {
             self.sidebar_state.status_bar = message.clone();
             return Err(message);
         }
-        let Some(root) = self.workspace.as_ref().map(|workspace| workspace.root.clone()) else {
+        if self.workspace.is_none() {
             self.screen = Screen::Home;
-            self.project_page.rows.clear();
+            self.project_page.reset();
             self.refresh_library_summaries();
             let message = "尚未打开项目，已返回项目库".to_owned();
             self.library.error = Some(message.clone());
             return Err(message);
-        };
+        }
         if let Some(session) = self.editor.as_mut() {
             session.cancel_pending_saves();
         }
@@ -670,7 +734,7 @@ impl DnxApp {
                 workspace.name = attrs.display_name();
             }
         }
-        self.project_page.rows = project_page::load_doc_rows(&root);
+        self.refresh_project_page_data();
         self.history_dirty = true;
         self.shell.drawer_open = false;
         self.library.error = None;
@@ -764,10 +828,15 @@ impl DnxApp {
                     workspace.refresh();
                 }
             }
+            // 保存成功后重新读取项目页头部 / 公文列表（默认成文日期可能改变生效日期），
+            // 并刷新首页摘要与标签筛选（S5.4 §3.3.3）。保存失败时不会走到这里。
+            self.refresh_project_page_data();
+            self.refresh_library_summaries();
         } else if outcome.doc_meta_saved {
             if let Some(workspace) = self.workspace.as_mut() {
                 workspace.refresh();
             }
+            self.refresh_project_page_data();
         }
         self.sync_shell_project_name();
     }
@@ -2013,10 +2082,13 @@ impl DnxApp {
         }
     }
 
-    /// 渲染项目页骨架（S5.3 §3.3）：返回项目库或打开可读公文。
+    /// 渲染项目页（S5.4 §3.1 ~ §3.4）：完整项目头部与公文列表、新建公文、项目设置对话框
+    /// 与“从项目库移除”入口。项目设置的 400 ms 防抖在本屏也通过 `tick_autosave` 与到点
+    /// 唤醒排程生效。
     pub(crate) fn show_project_screen(&mut self, ui: &mut Ui<'_>, tokens: &theme::Tokens) {
+        self.tick_autosave();
         let Some(workspace) = self.workspace.as_ref() else {
-            self.project_page.rows.clear();
+            self.project_page.reset();
             self.library.error = Some("尚未打开项目，已返回项目库".to_owned());
             self.screen = Screen::Home;
             self.refresh_library_summaries();
@@ -2027,8 +2099,9 @@ impl DnxApp {
             ui,
             project_page::ProjectPageArgs {
                 project_name: name.as_str(),
-                rows: &self.project_page.rows,
+                page: &mut self.project_page,
                 error: self.library.error.as_deref(),
+                attrs: self.project_attrs.as_mut(),
                 tokens,
                 ui_fonts: self.ui_fonts,
             },
@@ -2037,9 +2110,95 @@ impl DnxApp {
             let _ = self.back_to_home();
         } else if let Some(doc_id) = outcome.open_doc {
             let _ = self.open_document_in_current_project(&doc_id);
+        } else if self.screen == Screen::Project {
+            if outcome.new_doc_clicked {
+                self.project_page.new_doc_open = true;
+                self.project_page.new_doc_title.clear();
+                self.project_page.new_doc_error = None;
+            }
+            if outcome.submit_new_doc {
+                match self.create_document_in_current_project() {
+                    Ok(_) => {
+                        ui.close_dialog(project_page::NEW_DOC_DIALOG_KEY);
+                    }
+                    Err(_) => {
+                        // 错误已写入 new_doc_error；对话框保持打开，草稿标题保留。
+                    }
+                }
+            }
+            if outcome.settings_clicked {
+                self.project_page.settings_open = true;
+                self.project_page.settings_error = None;
+            }
+            if outcome.close_settings_clicked {
+                match self.flush() {
+                    Ok(_) => {
+                        self.project_page.settings_open = false;
+                        self.project_page.settings_error = None;
+                        ui.close_dialog(project_page::SETTINGS_DIALOG_KEY);
+                    }
+                    Err(err) => {
+                        let message = format!("保存失败，项目设置未关闭：{err}");
+                        self.project_page.settings_error = Some(message.clone());
+                        self.sidebar_state.status_bar = message;
+                    }
+                }
+            }
+            if outcome.settings_dismissed {
+                match self.flush() {
+                    Ok(_) => {
+                        self.project_page.settings_open = false;
+                        self.project_page.settings_error = None;
+                    }
+                    Err(err) => {
+                        // Esc / 遮罩关闭也要先落盘；失败时不清草稿，下一帧重新打开对话框。
+                        let message = format!("保存失败，项目设置未关闭：{err}");
+                        self.project_page.settings_error = Some(message.clone());
+                        self.sidebar_state.status_bar = message;
+                    }
+                }
+            }
+            if outcome.remove_clicked {
+                match self.flush() {
+                    Ok(_) => {
+                        self.project_page.settings_open = false;
+                        self.project_page.settings_error = None;
+                        ui.close_dialog(project_page::SETTINGS_DIALOG_KEY);
+                        if let Some(ws) = self.workspace.as_ref() {
+                            self.library.pending_remove = Some(PendingRemove {
+                                root: ws.root.clone(),
+                                name: ws.name.clone(),
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        let message = format!("保存失败，未从项目库移除：{err}");
+                        self.project_page.settings_error = Some(message.clone());
+                        self.sidebar_state.status_bar = message;
+                    }
+                }
+            }
         }
-    }
 
+        // 项目设置底部与首页行尾共用同一个移除确认对话框与编排方法。
+        if self.screen == Screen::Project
+            && self.workspace.is_some()
+            && let Some(root) = home::show_remove_confirm_dialog(ui, &mut self.library)
+        {
+            let _ = self.remove_project_from_library(&root);
+        }
+
+        // 到点唤醒排程：正文 / 文档属性 / 项目属性三者取最早到点时刻（项目设置防抖在项目页生效）。
+        let next_due = [
+            self.editor.as_ref().and_then(|session| session.due()),
+            self.editor.as_ref().and_then(|session| session.meta_due()),
+            self.project_attrs.as_ref().and_then(|attrs| attrs.due()),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        editor::schedule_wake_if_needed(ui, &mut self.editor_ui, next_due);
+    }
 
     /// 渲染写作页（过渡期沿用阶段 4 旧外壳；S5.5 整体替换）。
     pub(crate) fn show_writing_screen(&mut self, ui: &mut Ui<'_>, tokens: &theme::Tokens) {

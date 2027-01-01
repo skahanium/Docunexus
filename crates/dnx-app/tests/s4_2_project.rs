@@ -294,7 +294,7 @@ fn opening_project_with_three_docs_shows_two_titles_and_broken_entry_with_reason
         other => panic!("登记表应合法: {other:?}"),
     }
 
-    // 项目页：返回入口、两个标题、成文日期、破坏条目带原因；无项目设置 / 新建公文 / 历史
+    // 项目页：返回入口、两个标题、成文日期、破坏条目带原因；有新建公文/项目设置，无历史等
     assert!(all_text_contains(&ctx, "返回项目库"), "项目页应有返回项目库入口");
     for title in ["关于甲事项的通知", "关于乙事项的通知"] {
         let rect = find_text_contains_rect(&ctx, title)
@@ -310,12 +310,14 @@ fn opening_project_with_three_docs_shows_two_titles_and_broken_entry_with_reason
     );
     let broken_reason_present = all_text_contains(&ctx, "属性") || all_text_contains(&ctx, "TOML");
     assert!(broken_reason_present, "破坏条目应带原因说明");
-    for forbidden in ["历史", "提交记录", "版本数", "新建公文", "项目设置", "设置"] {
+    for forbidden in ["历史", "提交记录", "版本数", "齿轮", "字体", "导出", "公文标签"] {
         assert!(
             !all_text_contains(&ctx, forbidden),
-            "项目页骨架不应出现 `{forbidden}`"
+            "项目页不应出现 `{forbidden}`"
         );
     }
+    assert!(all_text_contains(&ctx, "新建公文"), "项目页应有新建公文入口");
+    assert!(all_text_contains(&ctx, "项目设置"), "项目页应有项目设置入口");
     assert!(app.editor.is_none(), "进入项目页不自动打开公文");
     assert!(app.sidebar_state.selected_doc.is_none());
 

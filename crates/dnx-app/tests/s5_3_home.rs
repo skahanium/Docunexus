@@ -366,8 +366,8 @@ fn open_remove_dialog(ctx: &mut Context, target: &mut Offscreen, app: &mut DnxAp
     frame_n(ctx, target, app, 4);
 }
 
-/// 首页与项目页都不得出现历史、设置/齿轮、字体引导、新建公文等后续步骤入口。
-fn assert_forbidden(ctx: &Context, where_: &str) {
+/// 首页不得出现历史、设置/齿轮、字体引导、新建公文、项目设置等后续步骤入口。
+fn assert_home_forbidden(ctx: &Context, where_: &str) {
     for word in [
         "历史",
         "提交",
@@ -379,6 +379,26 @@ fn assert_forbidden(ctx: &Context, where_: &str) {
         "齿轮",
         "项目设置",
         "导出",
+    ] {
+        assert!(
+            !all_text_contains(ctx, word),
+            "{where_} 不应出现 `{word}`"
+        );
+    }
+}
+
+/// 项目页（S5.4）允许“新建公文”“项目设置”与项目标签，但仍不得出现历史、提交、
+/// 设置齿轮、字体引导、导出或公文标签。
+fn assert_project_forbidden(ctx: &Context, where_: &str) {
+    for word in [
+        "历史",
+        "提交",
+        "提交记录",
+        "版本数",
+        "齿轮",
+        "字体",
+        "导出",
+        "公文标签",
     ] {
         assert!(
             !all_text_contains(ctx, word),
@@ -452,7 +472,7 @@ fn startup_is_home_with_valid_last_project_migrated_not_auto_opened() {
         (last_rect.1 - name_y).abs() < 64.0,
         "上次打开标记应位于对应项目行内"
     );
-    assert_forbidden(&ctx, "首页");
+    assert_home_forbidden(&ctx, "首页");
 }
 
 #[test]
@@ -604,7 +624,7 @@ fn home_rows_show_project_metadata_and_search_filter_sort_work() {
     // 项目行不显示公文标题（不混入单篇/公文信息）。
     assert!(!all_text_contains(&ctx, "Alpha公文一"));
     assert!(!all_text_contains(&ctx, "Beta内部公文"));
-    assert_forbidden(&ctx, "首页");
+    assert_home_forbidden(&ctx, "首页");
 
     let beta_y = row_y(&ctx, "Beta项目");
     let alpha_y = row_y(&ctx, "Alpha项目");
@@ -829,7 +849,7 @@ fn new_project_from_home_creates_registers_and_opens_empty_project_page() {
         &ctx,
         "创建公文后，这里会列出每份公文的标题与成文日期。"
     ));
-    assert_forbidden(&ctx, "项目页");
+    assert_project_forbidden(&ctx, "项目页");
 
     // 返回项目库：首页列出新项目并带“上次打开”。
     click_text_top(&mut ctx, &mut target, &mut app, "返回项目库");
@@ -1050,7 +1070,7 @@ fn invalid_entries_are_listed_last_with_reason_and_remove_keeps_files() {
     assert!(all_text_contains(&ctx, "从项目库移除「不存在项目」？"));
     assert!(all_text_contains(
         &ctx,
-        "只从项目库列表移除，不删除项目文件夹和其中的文件。项目位置："
+        "只从项目库列表移除，不删除项目文件夹和其中的公文、历史与资源。项目位置："
     ));
     assert!(all_text_contains(
         &ctx,
@@ -1226,9 +1246,12 @@ fn project_page_shows_effective_dates_broken_docs_and_navigates_to_writing() {
         row1_y < broken_rect.1 && row2_y < broken_rect.1,
         "损坏公文排在正常公文之后"
     );
-    assert_forbidden(&ctx, "项目页");
-    assert!(!all_text_contains(&ctx, "公文标签"));
-    assert!(!all_text_contains(&ctx, "项目标签甲"), "项目页骨架不显示项目标签");
+    assert_project_forbidden(&ctx, "项目页");
+    assert!(all_text_contains(&ctx, "用于项目页测试"), "项目页显示项目说明");
+    assert!(all_text_contains(&ctx, "项目标签甲"), "项目页显示项目标签");
+    assert!(all_text_contains(&ctx, "文档数：2"), "文档数只计可读公文，不含损坏条目");
+    assert!(all_text_contains(&ctx, "新建公文"), "项目页应有新建公文入口");
+    assert!(all_text_contains(&ctx, "项目设置"), "项目页应有项目设置入口");
 
     // 点击损坏公文不可打开。
     let (bx, by) = rect_center(broken_rect);
@@ -1289,7 +1312,7 @@ fn home_and_project_screens_have_no_history_settings_or_font_guidance() {
     ] {
         assert!(all_text_contains(&ctx, required), "首页应出现 `{required}`");
     }
-    assert_forbidden(&ctx, "首页");
+    assert_home_forbidden(&ctx, "首页");
     for extra in [
         "项目设置",
         "齿轮",
@@ -1308,19 +1331,21 @@ fn home_and_project_screens_have_no_history_settings_or_font_guidance() {
     app.handle_folder_dialog_result(home::OPEN_EXISTING_DIALOG_KEY, &root);
     frame_n(&mut ctx, &mut target, &mut app, 6);
     assert_eq!(app.screen, Screen::Project);
-    for required in ["返回项目库", "扫描项目", "扫描公文标题", "成文日期："] {
+    for required in [
+        "返回项目库",
+        "扫描项目",
+        "中性说明文本",
+        "分类甲",
+        "文档数：1",
+        "扫描公文标题",
+        "成文日期：",
+        "新建公文",
+        "项目设置",
+    ] {
         assert!(all_text_contains(&ctx, required), "项目页应出现 `{required}`");
     }
-    assert_forbidden(&ctx, "项目页");
-    for extra in [
-        "项目设置",
-        "新建公文",
-        "齿轮",
-        "项目标签",
-        "公文标签",
-        "字体配置",
-        "字体引导",
-    ] {
+    assert_project_forbidden(&ctx, "项目页");
+    for extra in ["齿轮", "项目标签", "公文标签", "字体配置", "字体引导"] {
         assert!(!all_text_contains(&ctx, extra), "项目页不应出现 `{extra}`");
     }
     let _ = doc_id;

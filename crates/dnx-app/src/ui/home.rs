@@ -497,7 +497,9 @@ pub fn show_home(
         });
 
     show_new_project_dialog(ui, library, &mut outcome, tokens);
-    show_remove_confirm_dialog(ui, library, &mut outcome);
+    if let Some(root) = show_remove_confirm_dialog(ui, library) {
+        outcome.remove_confirmed = Some(root);
+    }
 
     outcome
 }
@@ -696,19 +698,16 @@ fn show_new_project_dialog(
     }
 }
 
-fn show_remove_confirm_dialog(
-    ui: &mut Ui<'_>,
-    library: &mut LibraryUi,
-    outcome: &mut HomeOutcome,
-) {
-    let Some(pending) = library.pending_remove.clone() else {
-        return;
-    };
+/// 首页行尾菜单与项目设置底部共用的“从项目库移除”确认对话框（S5.4 §3.3.4）：
+/// 确认后取走 `pending_remove` 并返回项目根目录，由顶层统一调用
+/// [`super::DnxApp::remove_project_from_library`]。取消或关闭则清掉待移除状态。
+pub(crate) fn show_remove_confirm_dialog(ui: &mut Ui<'_>, library: &mut LibraryUi) -> Option<PathBuf> {
+    let pending = library.pending_remove.clone()?;
     if !ui.is_dialog_open(REMOVE_CONFIRM_DIALOG_KEY) {
         ui.open_dialog(REMOVE_CONFIRM_DIALOG_KEY);
     }
     let description = format!(
-        "只从项目库列表移除，不删除项目文件夹和其中的文件。项目位置：{}",
+        "只从项目库列表移除，不删除项目文件夹和其中的公文、历史与资源。项目位置：{}",
         pending.root.display()
     );
     let confirmed = ui
@@ -721,12 +720,12 @@ fn show_remove_confirm_dialog(
         .cancel("取消")
         .confirmed();
     if confirmed {
-        if let Some(done) = library.pending_remove.take() {
-            outcome.remove_confirmed = Some(done.root);
-        }
-    } else if ui.dialog_dismissed(REMOVE_CONFIRM_DIALOG_KEY)
+        return library.pending_remove.take().map(|done| done.root);
+    }
+    if ui.dialog_dismissed(REMOVE_CONFIRM_DIALOG_KEY)
         || !ui.is_dialog_open(REMOVE_CONFIRM_DIALOG_KEY)
     {
         library.pending_remove = None;
     }
+    None
 }

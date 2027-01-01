@@ -10,7 +10,7 @@ use cpui::{Context, FontSet, Key, Offscreen, Theme};
 use dnx_app::autosave::SaveState;
 use dnx_app::project;
 use dnx_app::ui::sidebar::UNTITLED_DOC_LABEL;
-use dnx_app::ui::{AppStage, DnxApp};
+use dnx_app::ui::{AppStage, DnxApp, Screen};
 use dnx_core::FontRole;
 use dnx_doc::{ProjectMeta, load_doc_meta, save_project_meta};
 use dnx_font::{FontConfig, FontFaceIndices, LoadedFont, registered_names};
@@ -478,15 +478,18 @@ fn attribute_save_keeps_editor_undo_history() {
 }
 
 #[test]
-fn settings_project_section_saves_defaults_refreshes_project_name_and_inherited_caption() {
+fn project_settings_dialog_saves_defaults_refreshes_project_name_and_inherited_caption() {
     let mut fx = open_fixture("project-settings", "正文", project_defaults());
-    fx.open_drawer();
-    click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "设置");
+    // S5.4：项目级属性入口迁到项目页顶部“项目设置”，旧设置抽屉不再有项目分区。
+    fx.app.back_to_project().expect("返回项目页");
+    frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 6);
+    assert_eq!(fx.app.screen, Screen::Project);
+    click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "项目设置");
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
-    for label in ["外观主题", "项目", "项目名称", "默认标题", "默认署名", "默认成文日期"] {
+    for label in ["项目名称", "说明", "标签", "默认标题", "默认署名", "默认成文日期"] {
         assert!(
             all_text_contains(&fx.ctx, label),
-            "设置抽屉应显示 `{label}`"
+            "项目设置对话框应显示 `{label}`"
         );
     }
 
@@ -520,7 +523,14 @@ fn settings_project_section_saves_defaults_refreshes_project_name_and_inherited_
         &SaveState::Clean
     );
 
-    // 切回属性页：文档未勾选署名，应显示新的项目默认值（生效属性已变化）。
+    // 关闭项目设置，从项目页重新打开该公文，切回属性页：应显示新的项目默认值。
+    click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "关闭");
+    frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
+    assert!(!fx.app.project_page.settings_open, "关闭前 flush 成功后对话框关闭");
+    click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "测试公文");
+    frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 6);
+    assert_eq!(fx.app.screen, Screen::Writing);
+    fx.open_drawer();
     click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "属性");
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
     assert!(
@@ -528,8 +538,10 @@ fn settings_project_section_saves_defaults_refreshes_project_name_and_inherited_
         "项目默认保存后属性页继承说明应更新"
     );
 
-    // 修改项目名称：保存后左导航顶部项目名刷新。
-    click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "设置");
+    // 返回项目页修改项目名称：保存后项目页与外壳项目名刷新。
+    fx.app.back_to_project().expect("返回项目页");
+    frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 6);
+    click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "项目设置");
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
     let name_input = node_by_name(&fx.ctx, "项目名称").expect("项目名称输入框");
     fx.click_node(&name_input);
@@ -542,7 +554,7 @@ fn settings_project_section_saves_defaults_refreshes_project_name_and_inherited_
     assert_eq!(fx.app.shell.project_name.as_deref(), Some("测试项目改名"));
     assert!(
         all_text_contains(&fx.ctx, "测试项目改名"),
-        "左导航顶部项目名应刷新"
+        "项目页头部项目名应刷新"
     );
     assert!(
         std::fs::read_to_string(fx.project_toml())

@@ -302,21 +302,30 @@ impl Fixture {
 }
 
 #[test]
-fn settings_page_renders_font_project_template_backup_and_theme_sections() {
-    let mut fx = open_fixture("five-sections");
+fn settings_page_renders_global_sections_without_project_section() {
+    let mut fx = open_fixture("four-sections");
     fx.open_settings_general();
 
-    // 五个分区标题都在设置常规页里。
-    for section in ["主题", "字体", "项目", "模板", "备份"] {
+    // S5.4：旧设置抽屉只保留主题、字体、模板、备份四个全局分区，不再有“项目”分区。
+    for section in ["主题", "字体", "模板", "备份"] {
         let present = nodes(&fx.ctx)
             .iter()
             .any(|n| n.label == section || n.value == section)
             || all_text_contains(&fx.ctx, section);
         assert!(present, "设置页应渲染出「{section}」分区");
     }
+    assert!(
+        !nodes(&fx.ctx)
+            .iter()
+            .any(|n| n.label == "项目" || n.value == "项目"),
+        "旧设置抽屉不应再出现“项目”分区"
+    );
     // 各分区实际控件/内容可见。
     assert!(all_text_contains(&fx.ctx, "外观主题"), "主题分区应有外观主题下拉");
-    assert!(all_text_contains(&fx.ctx, "项目名称"), "项目分区应有项目四项");
+    assert!(
+        !all_text_contains(&fx.ctx, "项目名称"),
+        "旧设置抽屉不再提供项目属性编辑入口"
+    );
     assert!(all_text_contains(&fx.ctx, "导出备份"), "备份分区应有导出按钮");
     assert!(all_text_contains(&fx.ctx, "从备份恢复"), "备份分区应有恢复按钮");
     assert!(all_text_contains(&fx.ctx, "管理模板库"), "模板分区应有进入模板库入口");

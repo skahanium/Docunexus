@@ -1,9 +1,11 @@
 //! 项目级属性草稿与自动保存（S4.5 §3.3，编排层，不依赖 cpui）。
 //!
-//! 设置抽屉的“项目”分区编辑 `project.toml` 的四个可留空字段：项目名称、默认标题、
-//! 默认署名、默认成文日期。输入框文本留在 [`ProjectAttrs`] 里（持久 `String`，直接绑到
-//! cpui `text_input`，不因每帧重建丢失光标与撤销历史）；留空（纯空白）即该键不写。
-//! 改动经防抖（与正文、文档属性共用 400 ms）到点保存，写前留 `project.toml.bak`。
+//! 项目页“项目设置”对话框编辑 `project.toml` 的六个可留空字段：项目名称、说明、标签、
+//! 默认标题、默认署名、默认成文日期（S5.4 §3.3）。输入框文本留在 [`ProjectAttrs`] 里
+//! （持久 `String`，直接绑到 cpui `text_input`，不因每帧重建丢失光标与撤销历史）；留空
+//! （纯空白）即该键不写；标签按半角 `,` / 全角 `，` 拆分后交给
+//! `dnx_doc::normalize_project_tags` 规范化。改动经防抖（与正文、文档属性共用 400 ms）
+//! 到点保存，写前留 `project.toml.bak`。
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -13,20 +15,24 @@ use dnx_doc::{BackupSummary, ProjectMeta, RestoreSummary, export_meta_backup, lo
 use crate::autosave::{self, Debouncer, SaveError, SaveState};
 use crate::draft::EditorSession;
 
-/// 项目级属性草稿：项目根目录、四个输入框文本、当前草稿与自动保存防抖状态机。
+/// 项目级属性草稿：项目根目录、六个输入框文本、当前草稿与自动保存防抖状态机。
 #[derive(Debug)]
 pub struct ProjectAttrs {
     /// 项目根目录（定位 `project.toml` 与刷新显示名）。
     pub root: PathBuf,
-    /// 当前草稿（由四个输入框文本转换，留空即该键不写）。
+    /// 当前草稿（由六个输入框文本转换，留空即该键不写）。
     pub meta: ProjectMeta,
-    /// 设置抽屉输入框：项目名称。
+    /// 项目设置对话框输入框：项目名称。
     pub name: String,
-    /// 设置抽屉输入框：默认标题。
+    /// 项目设置对话框输入框：项目说明。
+    pub description: String,
+    /// 项目设置对话框输入框：标签（逗号分隔文本）。
+    pub tags_text: String,
+    /// 项目设置对话框输入框：默认标题。
     pub title: String,
-    /// 设置抽屉输入框：默认署名。
+    /// 项目设置对话框输入框：默认署名。
     pub signature: String,
-    /// 设置抽屉输入框：默认成文日期。
+    /// 项目设置对话框输入框：默认成文日期。
     pub date: String,
     /// 项目属性自动保存防抖状态机。
     pub autosave: Debouncer,
@@ -35,11 +41,13 @@ pub struct ProjectAttrs {
 }
 
 impl ProjectAttrs {
-    /// 用已读取的项目级属性和项目根目录构造草稿。
+    /// 用已读取的项目级属性和项目根目录构造草稿（说明与标签从已有 `ProjectMeta` 回填）。
     pub fn new(root: &Path, meta: ProjectMeta) -> Self {
         Self {
             root: root.to_path_buf(),
             name: meta.name.clone().unwrap_or_default(),
+            description: meta.description.clone().unwrap_or_default(),
+            tags_text: meta.tags.join(", "),
             title: meta.title.clone().unwrap_or_default(),
             signature: meta.signature.clone().unwrap_or_default(),
             date: meta.date.clone().unwrap_or_default(),
@@ -61,7 +69,7 @@ impl ProjectAttrs {
         autosave::project_meta_path(&self.root)
     }
 
-    /// 由四个输入框文本构造项目级属性：留空（纯空白）即该键不写。
+    /// 由六个输入框文本构造项目级属性：留空（纯空白）即该键不写；标签拆分并规范化。
     pub fn meta_from_inputs(&self) -> ProjectMeta {
         fn opt(text: &str) -> Option<String> {
             if text.trim().is_empty() {
@@ -75,9 +83,8 @@ impl ProjectAttrs {
             title: opt(&self.title),
             signature: opt(&self.signature),
             date: opt(&self.date),
-            // 说明与标签本步没有输入框（S5.4 才接入表单）：沿用已加载的原值，保存时不丢。
-            description: self.meta.description.clone(),
-            tags: self.meta.tags.clone(),
+            description: opt(&self.description),
+            tags: parse_tags_text(&self.tags_text),
         }
     }
 
@@ -148,6 +155,16 @@ impl ProjectAttrs {
     pub fn display_name(&self) -> String {
         crate::project::display_name_for(&self.root, &self.meta)
     }
+}
+
+/// 把标签输入框文本按半角 `,` 与全角 `，` 拆分，再经
+/// `dnx_doc::normalize_project_tags` 做 trim、去空、忽略大小写去重并保留首次写法（S5.4 §3.3.2）。
+pub fn parse_tags_text(text: &str) -> Vec<String> {
+    let parts: Vec<String> = text
+        .split([',', '，'])
+        .map(|part| part.to_owned())
+        .collect();
+    dnx_doc::normalize_project_tags(&parts)
 }
 
 // ------------// ---------------------------------------------------------------------------
@@ -278,19 +295,136 @@ mod tests {
     }
 
     #[test]
-    fn meta_from_inputs_keeps_existing_description_and_tags() {
+    fn meta_from_inputs_round_trips_all_fields_and_normalizes_tags() {
         let meta = ProjectMeta {
-            name: Some("旧名".to_owned()),
+            name: Some("项目名".to_owned()),
+            title: Some("默认标题".to_owned()),
+            signature: Some("默认署名".to_owned()),
+            date: Some("2026年12月31日".to_owned()),
             description: Some("项目说明".to_owned()),
             tags: vec!["工作".to_owned(), "年度".to_owned()],
-            ..ProjectMeta::default()
         };
-        let mut attrs = ProjectAttrs::new(Path::new("项目"), meta);
+        let mut attrs = ProjectAttrs::new(Path::new("项目"), meta.clone());
+        assert_eq!(
+            attrs.meta_from_inputs(),
+            meta,
+            "ProjectAttrs::new 回填说明与标签后，原样往返六个字段"
+        );
+
         attrs.name = "新名".to_owned();
+        attrs.description = "新的项目说明".to_owned();
+        attrs.tags_text = " 工作 ，, 年度，工作，Work，work，  ， ".to_owned();
         let next = attrs.meta_from_inputs();
         assert_eq!(next.name.as_deref(), Some("新名"));
-        assert_eq!(next.description.as_deref(), Some("项目说明"), "本步没有说明输入框，保存不丢原值");
-        assert_eq!(next.tags, vec!["工作", "年度"], "本步没有标签输入框，保存不丢原值");
+        assert_eq!(next.title.as_deref(), Some("默认标题"));
+        assert_eq!(next.signature.as_deref(), Some("默认署名"));
+        assert_eq!(next.date.as_deref(), Some("2026年12月31日"));
+        assert_eq!(next.description.as_deref(), Some("新的项目说明"));
+        assert_eq!(
+            next.tags,
+            vec!["工作".to_owned(), "年度".to_owned(), "Work".to_owned()],
+            "半角/全角逗号拆分、trim、去空、忽略大小写去重并保留首次写法"
+        );
+        assert_eq!(parse_tags_text("  "), Vec::<String>::new());
+        assert_eq!(parse_tags_text(""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn blank_description_and_tags_do_not_write_keys_and_read_semantics_kept() {
+        let root = scratch("blank-desc-tags");
+        let project_toml = root.join("project.toml");
+        let mut attrs = ProjectAttrs::new(&root, ProjectMeta::default());
+        attrs.name = "项目".to_owned();
+        attrs.description = "   ".to_owned();
+        attrs.tags_text = " , ， ".to_owned();
+        let meta = attrs.meta_from_inputs();
+        assert_eq!(meta.description, None, "界面留空不写 description 键");
+        assert!(meta.tags.is_empty(), "空标签不写 tags 键");
+        dnx_doc::save_project_meta(&project_toml, &meta).unwrap();
+        let text = fs::read_to_string(&project_toml).unwrap();
+        assert!(!text.contains("description"), "{text}");
+        assert!(!text.contains("tags"), "{text}");
+
+        // 已有文件中显式空串保持 Some("")，缺键保持 None。
+        fs::write(&project_toml, "name = \"项目\"\ndescription = \"\"\n").unwrap();
+        let loaded = load_project_meta(&project_toml).unwrap();
+        assert_eq!(loaded.description.as_deref(), Some(""));
+        assert!(loaded.tags.is_empty());
+        let from_blank = ProjectAttrs::new(&root, loaded);
+        assert_eq!(from_blank.description, "", "显式空串读入表单仍为空输入");
+        assert!(from_blank.meta.description.as_deref() == Some(""), "构造保留读回语义");
+        fs::write(&project_toml, "name = \"老项目\"\n").unwrap();
+        let legacy = load_project_meta(&project_toml).unwrap();
+        assert_eq!(legacy.description, None);
+        assert!(legacy.tags.is_empty());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn save_keeps_bak_of_previous_content_and_failure_keeps_draft_and_file() {
+        let root = scratch("bak-atomic");
+        let project_toml = root.join("project.toml");
+        fs::write(&project_toml, "name = \"初始项目\"\n").unwrap();
+        let before = fs::read(&project_toml).unwrap();
+
+        let meta = load_project_meta(&project_toml).unwrap();
+        let mut attrs = ProjectAttrs::new(&root, meta);
+        let now = Instant::now();
+        attrs.name = "第一次改名".to_owned();
+        assert!(attrs.sync_draft(now));
+        let first = attrs.save_if_due(now + crate::autosave::DEBOUNCE);
+        assert!(matches!(first, Some(Ok(()))), "第一次保存应成功: {first:?}");
+        assert_eq!(
+            fs::read(project_toml.with_extension("toml.bak")).unwrap(),
+            before,
+            "第一次保存的 .bak 是保存前内容"
+        );
+        let first_text = fs::read_to_string(&project_toml).unwrap();
+        assert!(first_text.contains("第一次改名"), "{first_text}");
+
+        attrs.name = "第二次改名".to_owned();
+        let later = now + crate::autosave::DEBOUNCE * 2;
+        assert!(attrs.sync_draft(later));
+        let second = attrs.save_if_due(later + crate::autosave::DEBOUNCE);
+        assert!(matches!(second, Some(Ok(()))), "第二次保存应成功: {second:?}");
+        assert_eq!(
+            fs::read_to_string(project_toml.with_extension("toml.bak")).unwrap(),
+            first_text,
+            "第二次保存的 .bak 是第一次内容"
+        );
+
+        // 写盘失败：草稿保留、磁盘不变、状态为失败。
+        let count_before = attrs.save_count();
+        let disk_before = fs::read(&project_toml).unwrap();
+        let mut perms = fs::metadata(&project_toml).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&project_toml, perms).unwrap();
+        attrs.name = "失败草稿".to_owned();
+        let failed_now = later + crate::autosave::DEBOUNCE * 2;
+        assert!(attrs.sync_draft(failed_now));
+        let failed = attrs.save_if_due(failed_now + crate::autosave::DEBOUNCE);
+        let mut perms = fs::metadata(&project_toml).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(&project_toml, perms).unwrap();
+        let err = match failed {
+            Some(Err(err)) => err,
+            other => panic!("只读 project.toml 保存应失败: {other:?}"),
+        };
+        assert!(
+            err.to_string().contains(&project_toml.to_string_lossy().to_string()),
+            "失败原因应带路径：{err}"
+        );
+        assert_eq!(attrs.name, "失败草稿", "草稿不得丢失");
+        assert_eq!(attrs.meta.name.as_deref(), Some("失败草稿"));
+        assert!(matches!(attrs.save_state(), SaveState::Failed { .. }));
+        assert_eq!(attrs.save_count(), count_before, "失败不计成功保存");
+        assert_eq!(
+            fs::read(&project_toml).unwrap(),
+            disk_before,
+            "保存失败时原文件不得被改写"
+        );
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]

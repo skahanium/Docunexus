@@ -6,8 +6,8 @@
 //!   预填当前生效值。`doc-id` 只读显示在底部。
 //! - 字段不完整不阻止保存：有效标题为空时输入框进入错误态（cpui `Field::error` 的
 //!   danger 边框）并在下方显示“标题为空，导出时会被拒绝”，草稿照常防抖写盘。
-//! - 设置页含外观主题与“项目”分区（项目名称、默认标题、默认署名、默认成文日期四个
-//!   可留空输入框，留空即该键不写）。
+//! - 设置页（旧设置抽屉）只保留主题、备份、模板、字体等全局项；项目属性编辑已迁到
+//!   项目页“项目设置”对话框（S5.4 §3.3.1）。
 //! - 历史页只做显示与收集操作请求：提交列表、选中提交的 diff、标签、回滚、彻底清除历史。
 //!   读盘与写操作都由顶层 `DnxApp` 经 [`crate::history`] 执行；本页不碰 `.dnx/`。
 
@@ -17,7 +17,6 @@ use cpui::{Style, Ui};
 use dnx_doc::{DocMeta, ProjectMeta, format_utc_timestamp};
 use dnx_vcs::{CommitDiff, CommitRecord, ObjectId};
 
-use crate::attrs::ProjectAttrs;
 use crate::autosave::SaveState;
 use crate::draft::EditorSession;
 use crate::history::{
@@ -206,8 +205,6 @@ pub struct SettingsOutcome {
 pub struct SettingsPageArgs<'a> {
     /// 当前主题偏好。
     pub theme_pref: ThemePreference,
-    /// 项目级默认四项草稿。
-    pub project_attrs: Option<&'a mut ProjectAttrs>,
     /// 共享的 S4.1 字体配置表单。
     pub font_form: &'a mut super::font_gate::FontSetupForm,
     /// `fonts.toml` 路径。
@@ -228,13 +225,14 @@ pub struct SettingsPageArgs<'a> {
     pub custom_template_count: usize,
 }
 
-/// 渲染设置抽屉常规子页：主题、项目、备份、模板、字体五个分区（S4.5 §3.3、S4.8 §6.3.1、S4.9 §3）。
+/// 渲染设置抽屉常规子页：主题、备份、模板、字体四个全局分区（S4.8 §6.3.1、S4.9 §3）。
 ///
-/// 顺序保证既有 S4.1 / S4.5 测试在首屏可见且可点：顶部是字体当前验证状态（S4.9 §3.1），
-/// 紧接“主题（外观主题）”与“项目”，再依次是“备份”“模板”“字体”。
+/// S5.4 起旧设置抽屉不再保留“项目”分区（入口只在项目页“项目设置”）；顺序保证既有
+/// S4.1 / S4.8 / S4.9 测试在首屏可见且可点：顶部是字体当前验证状态（S4.9 §3.1），
+/// 紧接“主题（外观主题）”，再依次是“备份”“模板”“字体”。
 pub fn show_settings_page(
     ui: &mut Ui<'_>,
-    mut args: SettingsPageArgs<'_>,
+    args: SettingsPageArgs<'_>,
     tokens: &Tokens,
 ) -> SettingsOutcome {
     let mut outcome = SettingsOutcome::default();
@@ -281,57 +279,7 @@ pub fn show_settings_page(
                     .text_color(tokens.error);
             }
 
-            // 2. 项目（S4.5 原有分区）。
-            ui.text("项目")
-                .text_size(TEXT_SECTION)
-                .text_color(tokens.text);
-            match args.project_attrs.as_deref_mut() {
-                None => {
-                    ui.text("尚未打开项目")
-                        .text_size(TEXT_CAPTION)
-                        .text_color(tokens.text_muted);
-                }
-                Some(attrs) => {
-                    if let Some(reason) = &attrs.load_error {
-                        ui.text(format!(
-                            "项目级属性读取失败，为避免覆盖原文件未写盘：{reason}"
-                        ))
-                        .text_size(TEXT_CAPTION)
-                        .text_color(tokens.error);
-                    }
-                    if let SaveState::Failed { reason } = attrs.save_state() {
-                        ui.text(format!("保存失败：{reason}"))
-                            .text_size(TEXT_CAPTION)
-                            .text_color(tokens.error);
-                    }
-                    let now = Instant::now();
-                    let mut changed = false;
-                    let fields: [(&str, &mut String); 4] = [
-                        ("项目名称", &mut attrs.name),
-                        ("默认标题", &mut attrs.title),
-                        ("默认署名", &mut attrs.signature),
-                        ("默认成文日期", &mut attrs.date),
-                    ];
-                    for (label, value) in fields {
-                        ui.field(label).children(|ui| {
-                            if ui
-                                .text_input(value)
-                                .aria_label(label)
-                                .w_fill()
-                                .h(CONTROL_HEIGHT)
-                                .changed()
-                            {
-                                changed = true;
-                            }
-                        });
-                    }
-                    if changed {
-                        attrs.sync_draft(now);
-                    }
-                }
-            }
-
-            // 3. 备份（C-65 属性备份导出与恢复）。
+            // 2. 备份（C-65 属性备份导出与恢复）。
             ui.text("备份")
                 .text_size(TEXT_SECTION)
                 .text_color(tokens.text);
@@ -364,7 +312,7 @@ pub fn show_settings_page(
                     .text_color(tokens.success);
             }
 
-            // 4. 模板（S4.8 的专门子页入口）。
+            // 3. 模板（S4.8 的专门子页入口）。
             ui.text("模板")
                 .text_size(TEXT_SECTION)
                 .text_color(tokens.text);
@@ -378,7 +326,7 @@ pub fn show_settings_page(
                 outcome.open_templates_subpage_clicked = true;
             }
 
-            // 5. 字体（原样复用 S4.1 表单实例，按钮文字“保存”）。
+            // 4. 字体（原样复用 S4.1 表单实例，按钮文字“保存”）。
             ui.text("字体")
                 .text_size(TEXT_SECTION)
                 .text_color(tokens.text);

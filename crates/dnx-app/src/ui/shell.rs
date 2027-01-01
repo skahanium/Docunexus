@@ -433,7 +433,6 @@ pub fn show_shell(ui: &mut Ui<'_>, args: ShellArgs<'_>, tokens: &Tokens) -> Shel
                                                         ui,
                                                         SettingsPageArgs {
                                                             theme_pref,
-                                                            project_attrs: project_attrs.as_mut(),
                                                             font_form,
                                                             fonts_toml,
                                                             font_status,
