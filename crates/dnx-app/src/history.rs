@@ -103,11 +103,13 @@ pub enum PendingOp {
     },
 }
 
-/// 历史页一帧收集到的操作请求：界面层只收集，顶层 `DnxApp` 在外壳渲染之后执行。
+/// 历史栏 / 历史面板一帧收集到的操作请求：界面层只收集，顶层 `DnxApp` 在外壳渲染之后执行。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HistoryRequest {
-    /// 选中一条提交（显示它的 diff）。
+    /// 选中一条提交（显示它的 diff 并打开历史悬浮面板）。
     Select(ObjectId),
+    /// 按需读取当前选中提交的历史正文全文（S5.6 §3.1；已加载或已失败时复用缓存）。
+    LoadFullText,
     /// 提交当前公文（说明可为空）。
     Commit {
         /// 提交说明。
@@ -147,7 +149,7 @@ pub enum HistoryRequest {
     Refresh,
 }
 
-/// 历史抽屉的只读数据：提交列表（新的在前）、标签与读取失败的原因。
+/// 历史栏 / 历史面板的只读数据：提交列表（新的在前）、标签与读取失败的原因。
 #[derive(Debug, Default, Clone)]
 pub struct HistorySnapshot {
     /// 提交列表，从新到旧。
@@ -194,6 +196,19 @@ pub fn log(repo: &Repository, doc_id: &str) -> Result<Vec<CommitRecord>, VcsErro
 /// 一次提交带来的改动（与它的父提交比较；首个提交全部算新增）。
 pub fn diff_commit(repo: &Repository, commit: ObjectId) -> Result<CommitDiff, VcsError> {
     repo.diff_commit(commit)
+}
+
+/// 只读读取某个提交的历史正文（S5.6 §3.1）：直接从对象库读该提交引用的正文对象并
+/// 按 UTF-8 解码，不检出到临时目录、不写工作区、不调用 `checkout`，也不受当前工作区改动影响。
+///
+/// 正文对象不是合法 UTF-8 时返回 [`VcsError::NotUtf8`]（`what: "正文"`），不替换字符硬算。
+pub fn commit_body(repo: &Repository, commit: ObjectId) -> Result<String, VcsError> {
+    let record = repo.read_commit(commit)?;
+    let bytes = repo.read_blob(record.blob)?;
+    String::from_utf8(bytes).map_err(|_| VcsError::NotUtf8 {
+        id: record.blob,
+        what: "正文",
+    })
 }
 
 /// 某份公文的全部标签。
@@ -601,6 +616,114 @@ mod tests {
         assert!(report.deleted_workspace);
         assert!(!ws.doc_dir.exists(), "公文目录应已删除");
         assert!(ws.repo.log(&ws.doc_id).unwrap().is_empty());
+    }
+
+    /// 对象库全部文件（相对路径 + 字节）快照：用于断言只读操作不改写对象库。
+    fn object_snapshot(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        fn walk(dir: &Path, root: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, root, out);
+                } else if let Ok(bytes) = fs::read(&path) {
+                    out.push((path.strip_prefix(root).unwrap().to_path_buf(), bytes));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&root.join(".dnx").join("objects"), root, &mut out);
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// 对象文件路径：`.dnx/objects/{blob,commit}/<前 2 位>/<后 62 位>`。
+    fn object_path(root: &Path, kind: &str, id: ObjectId) -> PathBuf {
+        let hex = id.to_hex();
+        root.join(".dnx")
+            .join("objects")
+            .join(kind)
+            .join(&hex[..2])
+            .join(&hex[2..])
+    }
+
+    #[test]
+    fn commit_body_reads_the_committed_bytes_consistently_and_ignores_workspace_changes() {
+        let ws = Workspace::new("commit-body-read");
+        // 非 LF 行尾且末行无换行：按提交时落盘的原始字节读取，不做换行归一化。
+        let original: &[u8] = b"line1\r\nline2\r\nlast-line";
+        fs::write(ws.body_path(), original).unwrap();
+        let record = ws
+            .repo
+            .commit(&ws.doc_id, &ws.doc_dir, "原样字节")
+            .unwrap();
+        assert_eq!(
+            commit_body(&ws.repo, record.id).unwrap().as_bytes(),
+            original,
+            "读取结果应与提交时落盘的正文逐字节一致"
+        );
+        assert_eq!(
+            commit_body(&ws.repo, record.id).unwrap(),
+            commit_body(&ws.repo, record.id).unwrap(),
+            "同一提交多次读取应返回同一正文"
+        );
+
+        // 工作区正文被改写后：旧提交仍返回旧正文，且读取前后工作区与对象库都不变。
+        let modified = b"workspace changed\n".to_vec();
+        fs::write(ws.body_path(), &modified).unwrap();
+        let before_ws = fs::read(ws.body_path()).unwrap();
+        let before_objects = object_snapshot(&ws.root);
+        let body = commit_body(&ws.repo, record.id).unwrap();
+        assert_eq!(body.as_bytes(), original, "旧提交应返回旧正文");
+        assert_eq!(fs::read(ws.body_path()).unwrap(), before_ws, "读取不写工作区");
+        assert_eq!(
+            object_snapshot(&ws.root),
+            before_objects,
+            "读取不写对象库"
+        );
+    }
+
+    #[test]
+    fn commit_body_reports_missing_corrupt_and_non_utf8_objects() {
+        let ws = Workspace::new("commit-body-errors");
+        // 不存在的提交。
+        let missing = ObjectId::hash(b"never-committed");
+        let err = commit_body(&ws.repo, missing).expect_err("不存在的提交应报错");
+        assert!(
+            matches!(err, VcsError::ObjectNotFound { .. }),
+            "应是对象不存在：{err}"
+        );
+        assert!(!err.to_string().is_empty());
+
+        // 正文对象被篡改（对象文件字节与 ID 不符）：返回可显示错误，不 panic。
+        let record = ws
+            .repo
+            .commit(&ws.doc_id, &ws.doc_dir, "正常提交")
+            .unwrap();
+        let blob_file = object_path(&ws.root, "blob", record.commit.blob);
+        fs::write(&blob_file, b"tampered bytes").unwrap();
+        let err = commit_body(&ws.repo, record.id).expect_err("损坏对象应报错");
+        assert!(
+            matches!(err, VcsError::CorruptObject { .. }),
+            "应是对象损坏：{err}"
+        );
+        assert!(!err.to_string().is_empty());
+
+        // 非 UTF-8 正文对象：NotUtf8 { what: "正文" }。
+        fs::write(&blob_file, b"normal body\n").unwrap();
+        fs::write(ws.body_path(), b"\xff\xfe invalid utf8\n").unwrap();
+        let bad = ws
+            .repo
+            .commit(&ws.doc_id, &ws.doc_dir, "非 UTF-8 正文")
+            .unwrap();
+        let err = commit_body(&ws.repo, bad.id).expect_err("非 UTF-8 正文应报错");
+        assert!(
+            matches!(err, VcsError::NotUtf8 { what: "正文", .. }),
+            "应返回 NotUtf8 正文：{err}"
+        );
+        assert!(err.to_string().contains("不是合法的 UTF-8"), "{err}");
     }
 
     #[test]

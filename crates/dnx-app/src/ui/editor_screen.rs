@@ -1,8 +1,10 @@
-//! C 方向写作页外框（S5.5 §3）：64px 窄图标栏 + 写作顶栏 + 纸面编辑区 + 左侧滑出
-//! （公文列表 / 结构大纲）+ 文档属性悬浮面板；旧右侧抽屉只暂留“历史 / 设置”。
+//! C 方向写作页外框（S5.5 §3；S5.6 接入右侧历史栏与历史悬浮面板）：64px 窄图标栏 +
+//! 写作顶栏 + 纸面编辑区 + 左侧滑出（公文列表 / 结构大纲）+ 右侧历史栏（默认收起）+
+//! 历史悬浮面板 + 文档属性悬浮面板；旧右侧抽屉只暂留“设置”。
 //!
 //! - 窄图标栏：公文 / 大纲切换左侧滑出面板，底部“设置”暂时打开旧设置抽屉（S5.7 替换）。
-//! - 写作顶栏：返回项目页、项目名与当前生效标题、保存状态、属性、历史、提交、导出。
+//! - 写作顶栏：返回项目页、项目名与当前生效标题、保存状态、属性、历史（右侧历史栏开关）、提交、导出。
+//! - 右侧历史栏：默认收起，宽 300；只读显示当前公文已提交历史，点击条目打开历史悬浮面板。
 //! - 左侧滑出：覆盖编辑区左边缘（不占常驻宽度），遮罩/再次点击/关闭按钮/Esc 收起；
 //!   面板收起时不渲染公文列表与大纲，不保留左侧 240px 空列。
 //! - 文档属性悬浮面板：cpui 模态对话框（约 512px 宽，随内容调整），复用
@@ -20,7 +22,15 @@ use crate::settings::ThemePreference;
 
 use super::editor::{EditorUi, show_editor};
 use super::font_gate::FontSetupForm;
-use super::inspector::{HistoryUi, TemplatesUi, effective_title, show_meta_page};
+use super::history_panel::{
+    HistoryPanelArgs, HistoryPanelTab, show_history_panel, show_history_sidebar,
+};
+use super::inspector::{
+    BACKUP_RESTORE_CONFIRM_KEY, COMMIT_DIALOG_KEY, DELETE_TAG_CONFIRM_KEY, HistoryUi,
+    LOCK_DIALOG_KEY, LOCK_REMOVE_CONFIRM_KEY, PURGE_CONFIRM_KEY, PURGE_FINAL_KEY,
+    ROLLBACK_CONFIRM_KEY, TEMPLATE_DELETE_DIALOG_KEY, TEMPLATE_NAME_DIALOG_KEY, TemplatesUi,
+    effective_title, show_meta_page,
+};
 use super::shell::{
     DrawerTab, EMPTY_PROJECT_LABEL, LegacyDrawerArgs, LegacyDrawerOutcome, ShellState,
     merge_save_states, show_legacy_drawer,
@@ -95,6 +105,16 @@ pub struct WritingUi {
     pub left_panel: Option<LeftPanel>,
     /// 文档属性悬浮面板是否打开。
     pub properties_open: bool,
+    /// 右侧历史栏是否展开；进入公文与切换公文时重置为 `false`（S5.6 §3.1）。
+    pub history_sidebar_open: bool,
+    /// 历史悬浮面板是否打开；仅在历史栏展开且选中了提交时可为 `true`。
+    pub history_panel_open: bool,
+    /// 历史面板详情页（差异默认 / 全文）。
+    pub history_panel_tab: HistoryPanelTab,
+    /// 当前选中提交的历史正文全文（尚未加载为 `None`）。
+    pub full_text: Option<String>,
+    /// 当前选中提交的历史正文读取失败原因。
+    pub full_text_error: Option<String>,
 }
 
 impl WritingUi {
@@ -102,6 +122,21 @@ impl WritingUi {
     pub fn reset(&mut self) {
         self.left_panel = None;
         self.properties_open = false;
+        self.history_sidebar_open = false;
+        self.clear_history_cache();
+    }
+
+    /// 关闭历史悬浮面板并把详情页回到默认“差异”；不清除选中提交或历史栏状态。
+    pub fn close_history_panel(&mut self) {
+        self.history_panel_open = false;
+        self.history_panel_tab = HistoryPanelTab::Diff;
+    }
+
+    /// 清空选中提交的全文缓存与错误，并关闭历史面板（选中变化/清除历史/切换公文时调用）。
+    pub fn clear_history_cache(&mut self) {
+        self.close_history_panel();
+        self.full_text = None;
+        self.full_text_error = None;
     }
 }
 
@@ -237,13 +272,23 @@ pub fn show_editor_screen(
         .unwrap_or_default();
     let caret = editor.as_ref().and_then(|session| session.caret);
     let meta_was_open = writing.properties_open;
+    let history_doc_id: Option<String> = editor.as_ref().map(|session| session.doc_id.clone());
+    // 历史面板只在历史栏展开且选中了提交（且历史可读、有编辑会话）时显示（S5.6 §3.1）。
+    if !writing.history_sidebar_open
+        || history_snapshot.error.is_some()
+        || history.selected.is_none()
+        || editor.is_none()
+    {
+        writing.history_panel_open = false;
+    }
     let mut close_slide = false;
 
-    ui.column()
-        .w_fill()
-        .h_fill()
-        .bg(tokens.bg_window)
-        .children(|ui| {
+    ui.stack().w_fill().h_fill().children(|ui| {
+        ui.column()
+            .w_fill()
+            .h_fill()
+            .bg(tokens.bg_window)
+            .children(|ui| {
             ui.row().w_fill().h_fill().children(|ui| {
                 // 左侧窄图标栏 64：公文 / 大纲 / 底部设置（齿轮，暂开旧设置抽屉）。
                 ui.column()
@@ -286,8 +331,7 @@ pub fn show_editor_screen(
                             };
                         }
                         ui.spacer();
-                        let settings_active =
-                            state.drawer_open && state.drawer_tab == DrawerTab::Settings;
+                        let settings_active = state.drawer_open;
                         if icon_bar_button(
                             ui,
                             IconName::Gear,
@@ -362,14 +406,12 @@ pub fn show_editor_screen(
                                 if ui.button("属性").clicked() {
                                     writing.properties_open = true;
                                 }
-                                let history_active = state.drawer_open
-                                    && state.drawer_tab == DrawerTab::History;
                                 if ui.button("历史").clicked() {
-                                    if history_active {
-                                        state.drawer_open = false;
+                                    if writing.history_sidebar_open {
+                                        writing.history_sidebar_open = false;
+                                        writing.close_history_panel();
                                     } else {
-                                        state.drawer_open = true;
-                                        state.drawer_tab = DrawerTab::History;
+                                        writing.history_sidebar_open = true;
                                     }
                                 }
                                 if ui.button("提交").disabled(!commit_enabled).clicked() {
@@ -505,17 +547,27 @@ pub fn show_editor_screen(
                                 }
                             });
 
+                            // 右侧历史栏 300（S5.6）：展开时占据编辑区右侧空间，默认收起。
+                            if writing.history_sidebar_open {
+                                let sidebar = show_history_sidebar(
+                                    ui,
+                                    &mut *history,
+                                    history_snapshot,
+                                    history_doc_id.as_deref(),
+                                    tokens,
+                                    ui_fonts,
+                                );
+                                if sidebar.collapse_clicked {
+                                    writing.history_sidebar_open = false;
+                                    writing.close_history_panel();
+                                }
+                            }
+
                             if state.drawer_open {
                                 let drawer = show_legacy_drawer(
                                     ui,
                                     LegacyDrawerArgs {
                                         state,
-                                        editor,
-                                        history,
-                                        history_snapshot,
-                                        workspace_dirty,
-                                        commit_enabled,
-                                        commit_blocked_reason: commit_blocked_reason.as_deref(),
                                         theme_pref,
                                         templates,
                                         font_form,
@@ -560,6 +612,70 @@ pub fn show_editor_screen(
             });
         });
 
+        // 历史悬浮面板（S5.6）：压暗主体并覆盖写作页；顶栏 48 保持可点，让顶栏“历史”开关
+        // 再次点击时能同时收起历史栏与面板。点 X、Esc 或遮罩关闭。
+        if writing.history_panel_open {
+            let mut scrim_clicked = false;
+            // 遮罩：左侧窄图标栏整列 + 顶栏以下的主区域；顶栏本身不压暗、不拦截点击。
+            ui.row().w_fill().h_fill().children(|ui| {
+                let (_, left_scrim) = ui
+                    .container(
+                        Style::default()
+                            .w(WRITING_ICONBAR_WIDTH)
+                            .h_fill()
+                            .bg(tokens.overlay),
+                    )
+                    .children_with_response(|_| {});
+                if left_scrim.clicked() {
+                    scrim_clicked = true;
+                }
+                ui.column().w_fill().h_fill().children(|ui| {
+                    ui.container(Style::default().w_fill().h(WRITING_TOPBAR_HEIGHT));
+                    let (_, main_scrim) = ui
+                        .container(Style::default().w_fill().h_fill().bg(tokens.overlay))
+                        .children_with_response(|_| {});
+                    if main_scrim.clicked() {
+                        scrim_clicked = true;
+                    }
+                });
+            });
+            let mut tab = writing.history_panel_tab;
+            let panel_outcome = ui
+                .column()
+                .w_fill()
+                .h_fill()
+                .children(|ui| {
+                    ui.container(Style::default().w_fill().h(WRITING_TOPBAR_HEIGHT));
+                    ui.column()
+                        .w_fill()
+                        .h_fill()
+                        .p(SPACE_4)
+                        .items_center()
+                        .justify_center()
+                        .children(|ui| {
+                            show_history_panel(
+                                ui,
+                                HistoryPanelArgs {
+                                    state: &mut *history,
+                                    snapshot: history_snapshot,
+                                    doc_id: history_doc_id.as_deref().unwrap_or(""),
+                                    workspace_dirty,
+                                    tab: &mut tab,
+                                    full_text: writing.full_text.as_deref(),
+                                    full_text_error: writing.full_text_error.as_deref(),
+                                },
+                                tokens,
+                                ui_fonts,
+                            )
+                        })
+                });
+            writing.history_panel_tab = tab;
+            if scrim_clicked || panel_outcome.close_clicked {
+                writing.close_history_panel();
+            }
+        }
+    });
+
     outcome.theme_changed = legacy_outcome.theme_changed;
     outcome.font_saved = legacy_outcome.font_saved;
     outcome.recheck_fonts_clicked = legacy_outcome.recheck_fonts_clicked;
@@ -603,14 +719,33 @@ pub fn show_editor_screen(
         }
     }
 
-    // 按“属性面板 → 滑出面板 → 其他”的优先级，只让 Esc 关闭最上层：
-    // 属性面板本帧打开/刚被 Esc 关闭时不再关闭滑出面板。
-    if !meta_was_open
-        && !writing.properties_open
-        && writing.left_panel.is_some()
-        && ui.take_key(Key::Escape)
-    {
-        writing.left_panel = None;
+    // 按“属性面板 → 历史面板 → 滑出面板 → 其他”的优先级，只让 Esc 关闭最上层：
+    // 任一模态对话框（属性、提交说明、回滚、删标签、清除历史、写锁、备份、模板、导出、
+    // 配置损坏提示）打开时 Esc 交给对话框，不关闭历史面板或滑出面板。
+    let any_dialog_open = meta_was_open
+        || writing.properties_open
+        || ui.is_dialog_open(META_PANEL_KEY)
+        || ui.is_dialog_open(COMMIT_DIALOG_KEY)
+        || ui.is_dialog_open(ROLLBACK_CONFIRM_KEY)
+        || ui.is_dialog_open(DELETE_TAG_CONFIRM_KEY)
+        || ui.is_dialog_open(PURGE_CONFIRM_KEY)
+        || ui.is_dialog_open(PURGE_FINAL_KEY)
+        || ui.is_dialog_open(LOCK_DIALOG_KEY)
+        || ui.is_dialog_open(LOCK_REMOVE_CONFIRM_KEY)
+        || ui.is_dialog_open(BACKUP_RESTORE_CONFIRM_KEY)
+        || ui.is_dialog_open(TEMPLATE_NAME_DIALOG_KEY)
+        || ui.is_dialog_open(TEMPLATE_DELETE_DIALOG_KEY)
+        || ui.is_dialog_open(super::export::EXPORT_DIALOG_KEY)
+        || ui.is_dialog_open(super::export::MISSING_ITEMS_DIALOG_KEY)
+        || ui.is_dialog_open("ui-config-notice");
+    if !any_dialog_open {
+        if writing.history_panel_open {
+            if ui.take_key(Key::Escape) {
+                writing.close_history_panel();
+            }
+        } else if writing.left_panel.is_some() && ui.take_key(Key::Escape) {
+            writing.left_panel = None;
+        }
     }
 
     outcome

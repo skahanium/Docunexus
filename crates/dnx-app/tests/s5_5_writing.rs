@@ -388,7 +388,7 @@ impl Fixture {
     }
 }
 
-// 1：WritingUi 默认关闭；进入一份公文时旧抽屉默认关闭。
+// 1：WritingUi 默认关闭（含历史栏/面板）；进入一份公文时旧抽屉默认关闭。
 #[test]
 fn writing_ui_defaults_and_enter_document_resets_transient_state() {
     let fresh = WritingUi::default();
@@ -400,12 +400,17 @@ fn writing_ui_defaults_and_enter_document_resets_transient_state() {
     assert!(!fx.app.writing_ui.properties_open);
     assert!(!fx.app.shell.drawer_open, "进入公文时旧抽屉默认关闭");
 
-    // 人为打开滑出、属性与旧抽屉后，再进入另一份公文：全部回到默认关闭。
+    // 人为打开滑出、属性、历史栏/面板与旧抽屉后，再进入另一份公文：全部回到默认关闭。
     let id_b = fx.id_b();
     fx.app.writing_ui.left_panel = Some(LeftPanel::Docs);
     fx.app.writing_ui.properties_open = true;
+    fx.app.writing_ui.history_sidebar_open = true;
+    fx.app.writing_ui.history_panel_open = true;
+    fx.app.writing_ui.history_panel_tab = dnx_app::ui::history_panel::HistoryPanelTab::Full;
+    fx.app.writing_ui.full_text = Some("旧全文".to_owned());
+    fx.app.writing_ui.full_text_error = Some("旧错误".to_owned());
     fx.app.shell.drawer_open = true;
-    fx.app.shell.drawer_tab = DrawerTab::History;
+    fx.app.shell.drawer_tab = DrawerTab::Settings;
     fx.app
         .open_document_in_current_project(&id_b)
         .expect("进入另一份公文");
@@ -414,6 +419,14 @@ fn writing_ui_defaults_and_enter_document_resets_transient_state() {
     assert_eq!(fx.app.editor.as_ref().unwrap().doc_id, id_b);
     assert_eq!(fx.app.writing_ui.left_panel, None);
     assert!(!fx.app.writing_ui.properties_open);
+    assert!(!fx.app.writing_ui.history_sidebar_open, "切换公文时历史栏收起");
+    assert!(!fx.app.writing_ui.history_panel_open, "切换公文时历史面板关闭");
+    assert_eq!(
+        fx.app.writing_ui.history_panel_tab,
+        dnx_app::ui::history_panel::HistoryPanelTab::Diff,
+        "详情页回到默认差异"
+    );
+    assert!(fx.app.writing_ui.full_text.is_none() && fx.app.writing_ui.full_text_error.is_none());
     assert!(!fx.app.shell.drawer_open, "进入公文时旧抽屉默认关闭");
 }
 
@@ -622,9 +635,9 @@ fn writing_page_renders_c_frame_without_persistent_sidebar_or_drawer() {
     assert!(editor.h > 100.0, "编辑区应占据主体高度");
 }
 
-// 3.4：最小窗口（960×600）下纸面阅读列收缩、不横向溢出；打开旧抽屉后阅读列继续收缩。
+// 3.4：最小窗口（960×600）下纸面阅读列收缩、不横向溢出；展开右侧历史栏后阅读列继续收缩。
 #[test]
-fn writing_paper_column_shrinks_at_min_window_and_with_drawer_open() {
+fn writing_paper_column_shrinks_at_min_window_and_with_history_sidebar_open() {
     let mut fx = open_fixture_sized(
         "narrow",
         &[("A文档", A_BODY), ("B文档", B_BODY)],
@@ -647,19 +660,20 @@ fn writing_paper_column_shrinks_at_min_window_and_with_drawer_open() {
     assert!(editor.w <= 820.0 + 1.0, "阅读列最大宽度 820：w={}", editor.w);
     assert!(editor.h > 100.0, "最小窗口下编辑区仍占据主体高度：h={}", editor.h);
 
-    // 打开 360 宽旧抽屉后，编辑区在剩余宽度内收缩而不是横向溢出。
+    // 展开 300 宽右侧历史栏后，编辑区在剩余宽度内收缩而不是横向溢出。
     fx.click_topbar("历史");
-    assert!(fx.app.shell.drawer_open);
+    assert!(fx.app.writing_ui.history_sidebar_open, "顶栏历史应展开右侧历史栏");
+    assert!(!fx.app.shell.drawer_open, "顶栏历史不再打开旧抽屉");
     let editor = editor_node(&fx);
     assert!(
         editor.w < 820.0 - 100.0,
-        "带抽屉的窄窗口中阅读列应明显收缩：w={}",
+        "带历史栏的窄窗口中阅读列应明显收缩：w={}",
         editor.w
     );
     assert!(editor.x >= 64.0, "收缩后仍从窄栏右侧开始：x={}", editor.x);
     assert!(
-        editor.x + editor.w <= 960.0 - 360.0 + 0.5,
-        "编辑区不得越过右侧 360 宽抽屉：right={}",
+        editor.x + editor.w <= 960.0 - 300.0 + 0.5,
+        "编辑区不得越过右侧 300 宽历史栏：right={}",
         editor.x + editor.w
     );
 }
@@ -818,38 +832,38 @@ fn attribute_hover_panel_edits_saves_with_bak_and_drawer_has_no_meta_tab() {
     assert!(!all_text_contains(&fx.ctx, "文档属性"));
     assert_eq!(fx.buffer(), A_BODY);
 
-    // 旧抽屉只保留“历史 / 设置”标签：精确文本“属性”只剩顶栏按钮 1 个。
+    // 右侧历史栏（S5.6）：精确文本“属性”只剩顶栏按钮 1 个。
     fx.click_topbar("历史");
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
-    assert!(fx.app.shell.drawer_open);
-    assert_eq!(fx.app.shell.drawer_tab, DrawerTab::History);
+    assert!(fx.app.writing_ui.history_sidebar_open, "顶栏历史应展开右侧历史栏");
+    assert!(!fx.app.shell.drawer_open, "顶栏历史不再打开旧抽屉");
     assert_eq!(
         count_exact_name(&fx.ctx, "属性"),
         1,
-        "旧抽屉中不应再有“属性”标签；现有名字：{:?}",
+        "历史栏中不应出现“属性”；现有名字：{:?}",
         names(&fx.ctx)
     );
     let only_attr = node_by_name(&fx.ctx, "属性").expect("顶栏属性按钮");
     assert!(only_attr.y < 48.0, "唯一的“属性”入口应是写作顶栏按钮");
 }
 
-// 7：过渡入口：顶栏“历史”打开旧抽屉历史页；底部齿轮打开旧抽屉设置页（S5.6/S5.7 替换）。
+// 7：过渡入口：顶栏“历史”展开右侧历史栏（S5.6）；底部齿轮打开旧抽屉设置页（S5.7 替换）。
 #[test]
-fn legacy_drawer_history_and_settings_transition_entries() {
+fn history_sidebar_and_settings_drawer_transition_entries() {
     let mut fx = open_fixture("legacy-drawer", &[("A文档", A_BODY), ("B文档", B_BODY)]);
 
-    // 顶栏“历史”开关：暂时打开旧抽屉的历史页（S5.6 将替换为右侧历史栏）。
+    // 顶栏“历史”开关：展开右侧历史栏，不打开旧抽屉；再点收起。
     fx.click_topbar("历史");
-    assert!(fx.app.shell.drawer_open, "顶栏历史应打开旧抽屉");
-    assert_eq!(fx.app.shell.drawer_tab, DrawerTab::History);
+    assert!(fx.app.writing_ui.history_sidebar_open, "顶栏历史应展开右侧历史栏");
+    assert!(!fx.app.shell.drawer_open, "顶栏历史不再打开旧抽屉");
     assert!(
         all_text_contains(&fx.ctx, "还没有提交过"),
-        "旧抽屉历史页应显示历史内容；现有名字：{:?}",
+        "历史栏应显示历史内容；现有名字：{:?}",
         names(&fx.ctx)
     );
-    // 再点顶栏“历史”关闭抽屉。
+    // 再点顶栏“历史”收起历史栏。
     fx.click_topbar("历史");
-    assert!(!fx.app.shell.drawer_open, "顶栏历史为开关，再点关闭");
+    assert!(!fx.app.writing_ui.history_sidebar_open, "顶栏历史为开关，再点收起");
 
     // 窄栏底部齿轮：暂时打开旧抽屉设置页（S5.7 将替换为设置悬浮面板）。
     fx.click_narrow("设置");
@@ -918,16 +932,19 @@ fn back_to_project_then_enter_document_resets_frame_state() {
     let mut fx = open_fixture("reset", &[("A文档", A_BODY), ("B文档", B_BODY)]);
     let id_a = fx.id_a();
 
-    // 打开公文滑出面板与旧历史抽屉后，通过顶栏返回项目页：状态全部收起。
+    // 打开公文滑出面板、右侧历史栏与旧设置抽屉后，通过顶栏返回项目页：状态全部收起。
     fx.click_narrow("打开公文列表");
     assert_eq!(fx.app.writing_ui.left_panel, Some(LeftPanel::Docs));
     fx.click_topbar("历史");
+    assert!(fx.app.writing_ui.history_sidebar_open);
+    fx.click_narrow("设置");
     assert!(fx.app.shell.drawer_open);
     fx.click_topbar("返回项目页");
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 6);
     assert_eq!(fx.app.screen, Screen::Project, "应返回项目页");
     assert_eq!(fx.app.writing_ui.left_panel, None);
     assert!(!fx.app.writing_ui.properties_open);
+    assert!(!fx.app.writing_ui.history_sidebar_open);
     assert!(!fx.app.shell.drawer_open);
     assert!(all_text_contains(&fx.ctx, "A文档"), "项目页应列出公文");
 
@@ -943,21 +960,28 @@ fn back_to_project_then_enter_document_resets_frame_state() {
     assert!(!all_text_contains(&fx.ctx, "文档属性"));
     assert!(node_by_name(&fx.ctx, "关闭滑出面板").is_none());
 
-    // 属性面板处于打开状态时离开写作页，重置后再次进入也不残留。
+    // 属性面板、历史栏/面板打开时离开写作页，重置后再次进入也不残留。
     fx.app.writing_ui.properties_open = true;
     fx.app.writing_ui.left_panel = Some(LeftPanel::Docs);
+    fx.app.writing_ui.history_sidebar_open = true;
+    fx.app.writing_ui.history_panel_open = true;
+    fx.app.writing_ui.full_text = Some("旧全文".to_owned());
     fx.app.shell.drawer_open = true;
     fx.app.back_to_project().expect("干净状态返回项目页");
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
     assert_eq!(fx.app.screen, Screen::Project);
     assert_eq!(fx.app.writing_ui.left_panel, None);
     assert!(!fx.app.writing_ui.properties_open);
+    assert!(!fx.app.writing_ui.history_sidebar_open);
+    assert!(!fx.app.writing_ui.history_panel_open);
+    assert!(fx.app.writing_ui.full_text.is_none());
     assert!(!fx.app.shell.drawer_open);
     fx.click("A文档");
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 6);
     assert_eq!(fx.app.screen, Screen::Writing);
     assert!(!fx.app.writing_ui.properties_open);
     assert!(!all_text_contains(&fx.ctx, "文档属性"));
+    assert!(!fx.app.writing_ui.history_sidebar_open);
     assert!(!fx.app.shell.drawer_open);
 }
 

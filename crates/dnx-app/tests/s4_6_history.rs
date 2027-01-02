@@ -122,6 +122,48 @@ fn click_text(ctx: &mut Context, target: &mut Offscreen, app: &mut DnxApp, exact
     click_at(ctx, target, app, x, y);
 }
 
+/// 点击名字匹配的按钮角色节点（避免点到同名文本）。
+fn click_button(ctx: &mut Context, target: &mut Offscreen, app: &mut DnxApp, exact: &str) {
+    let node = nodes(ctx)
+        .into_iter()
+        .find(|node| node.role == Role::Button && node.name() == exact)
+        .unwrap_or_else(|| {
+            let names: Vec<String> = nodes(ctx)
+                .into_iter()
+                .filter(|node| node.role == Role::Button)
+                .map(|node| node.name().to_owned())
+                .filter(|name| !name.is_empty())
+                .collect();
+            panic!("可访问性树里应能找到按钮 `{exact}`；现有按钮：{names:?}");
+        });
+    let (x, y) = node.center();
+    click_at(ctx, target, app, x, y);
+}
+
+/// 在指定横向范围内的同名节点里点击（区分历史栏与面板左列）。
+fn click_text_in_x(
+    ctx: &mut Context,
+    target: &mut Offscreen,
+    app: &mut DnxApp,
+    exact: &str,
+    min_x: f32,
+    max_x: f32,
+) {
+    let node = nodes(ctx)
+        .into_iter()
+        .find(|node| node.name() == exact && node.x >= min_x && node.x <= max_x)
+        .unwrap_or_else(|| {
+            let names: Vec<String> = nodes(ctx)
+                .into_iter()
+                .map(|node| node.name().to_owned())
+                .filter(|name| !name.is_empty())
+                .collect();
+            panic!("横向范围 {min_x}..{max_x} 内应能找到 `{exact}`；现有名字：{names:?}");
+        });
+    let (x, y) = node.center();
+    click_at(ctx, target, app, x, y);
+}
+
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -288,18 +330,34 @@ impl Fixture {
         self.app.history_snapshot.commits.len()
     }
 
-    /// S5.5：顶栏“历史”按钮直接打开旧抽屉的历史页（开关语义，已在该页时不重复点）。
-    fn open_history_drawer(&mut self) {
-        let already = self.app.shell.drawer_open
-            && self.app.shell.drawer_tab == dnx_app::ui::shell::DrawerTab::History;
-        if !already {
-            click_text(&mut self.ctx, &mut self.target, &mut self.app, "历史");
+    /// S5.6：顶栏“历史”开关右侧历史栏（默认收起），不再打开旧抽屉。
+    fn open_history_sidebar(&mut self) {
+        if !self.app.writing_ui.history_sidebar_open {
+            click_button(&mut self.ctx, &mut self.target, &mut self.app, "历史");
             frame_n(&mut self.ctx, &mut self.target, &mut self.app, 4);
         }
         assert!(
-            self.app.shell.drawer_open
-                && self.app.shell.drawer_tab == dnx_app::ui::shell::DrawerTab::History,
-            "顶栏“历史”应打开旧抽屉历史页"
+            self.app.writing_ui.history_sidebar_open,
+            "顶栏“历史”应展开右侧历史栏"
+        );
+        assert!(!self.app.shell.drawer_open, "顶栏“历史”不应再打开旧抽屉");
+    }
+
+    /// 在右侧历史栏点击一条提交，打开历史悬浮面板。
+    fn open_history_panel(&mut self, message: &str) {
+        self.open_history_sidebar();
+        click_text_in_x(
+            &mut self.ctx,
+            &mut self.target,
+            &mut self.app,
+            message,
+            900.0,
+            1280.0,
+        );
+        frame_n(&mut self.ctx, &mut self.target, &mut self.app, 4);
+        assert!(
+            self.app.writing_ui.history_panel_open,
+            "点击历史栏提交应打开历史悬浮面板"
         );
     }
 
@@ -375,7 +433,7 @@ fn three_commits_list_newest_first_and_blank_message_shows_placeholder() {
         "列表新的在前；说明为空的那条在最末"
     );
 
-    fx.open_history_drawer();
+    fx.open_history_sidebar();
     assert!(all_text_contains(&fx.ctx, "提交总数：3"));
     assert!(all_text_contains(&fx.ctx, "第三次提交"));
     assert!(all_text_contains(&fx.ctx, "第二次提交"));
@@ -413,9 +471,7 @@ fn selecting_a_commit_shows_diff_prefixes_and_keeps_absent_apart_from_blank() {
     fx.commit_via_ui(Some("第二版"));
     assert_eq!(fx.commits(), 2);
 
-    fx.open_history_drawer();
-    click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "第二版");
-    frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
+    fx.open_history_panel("第二版");
 
     assert!(fx.app.history_ui.diff.is_some(), "选中提交后应读到 diff");
     assert!(fx.app.history_ui.diff_error.is_none());
@@ -443,8 +499,8 @@ fn purge_needs_two_confirmations_and_keeps_workspace_when_unchecked() {
     fx.commit_via_ui(Some("首个提交"));
     assert_eq!(fx.commits(), 1);
 
-    fx.open_history_drawer();
-    click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "彻底清除历史");
+    fx.open_history_panel("首个提交");
+    click_button(&mut fx.ctx, &mut fx.target, &mut fx.app, "清除历史…");
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
     assert!(
         all_text_contains(&fx.ctx, "彻底清除这份公文的全部历史？"),
@@ -469,8 +525,9 @@ fn purge_needs_two_confirmations_and_keeps_workspace_when_unchecked() {
     assert_eq!(fx.commits(), 1, "取消后历史应还在");
     assert!(fx.body_file().is_file());
 
-    // 两次都确认且不勾选：历史为空、公文仍在。
-    click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "彻底清除历史");
+    // 两次都确认且不勾选：历史为空、公文仍在；面板关闭、历史栏保留。
+    assert!(fx.app.writing_ui.history_panel_open, "取消确认后历史面板应保留");
+    click_button(&mut fx.ctx, &mut fx.target, &mut fx.app, "清除历史…");
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
     click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "继续");
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
@@ -478,6 +535,10 @@ fn purge_needs_two_confirmations_and_keeps_workspace_when_unchecked() {
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 6);
 
     assert_eq!(fx.commits(), 0, "历史应为空");
+    assert!(
+        !fx.app.writing_ui.history_panel_open && fx.app.writing_ui.history_sidebar_open,
+        "清除历史成功应关闭历史面板并保留历史栏"
+    );
     assert!(all_text_contains(&fx.ctx, "还没有提交过"));
     assert!(fx.app.editor.is_some(), "未勾选删除工作区时公文仍在");
     assert!(fx.body_file().is_file());
@@ -544,24 +605,33 @@ fn rollback_with_uncommitted_changes_asks_first_and_cancel_keeps_workspace() {
     let dirty_body = std::fs::read(fx.body_file()).unwrap();
     assert_ne!(dirty_body, v1_body, "工作区应与最新提交不同");
 
-    fx.open_history_drawer();
-    click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "回滚到此版本");
+    fx.open_history_panel("第一版");
+    click_button(&mut fx.ctx, &mut fx.target, &mut fx.app, "回滚到此版本");
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
     assert!(
         all_text_contains(&fx.ctx, "工作区有未提交的改动"),
         "有未提交改动时回滚应先确认"
     );
 
-    // 取消（Esc）：工作区不变。
+    // 取消（Esc）：只关闭确认框，历史面板保留，工作区不变。
     fx.press_key(Key::Escape);
+    assert!(
+        fx.app.writing_ui.history_panel_open,
+        "取消回滚确认不应关闭历史面板"
+    );
+    assert!(fx.app.history_ui.pending_rollback.is_none(), "取消后应清掉待回滚提交");
     assert_eq!(std::fs::read(fx.body_file()).unwrap(), dirty_body, "取消后工作区不变");
     assert_eq!(fx.commits(), 1);
 
     // 确认回滚：工作区回到第一版，缓冲区与文件一致，没有待保存的防抖。
-    click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "回滚到此版本");
+    click_button(&mut fx.ctx, &mut fx.target, &mut fx.app, "回滚到此版本");
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
-    click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "回滚并覆盖");
+    click_button(&mut fx.ctx, &mut fx.target, &mut fx.app, "回滚并覆盖");
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 6);
+    assert!(
+        !fx.app.writing_ui.history_panel_open && fx.app.writing_ui.history_sidebar_open,
+        "回滚成功应关闭历史面板并保留历史栏"
+    );
 
     let session = fx.app.editor.as_ref().expect("回滚后应仍有编辑会话");
     assert_eq!(session.draft.buffer.as_bytes(), v1_body.as_slice());
@@ -582,9 +652,7 @@ fn tagging_a_selected_commit_and_deleting_it_with_confirmation() {
     fx.commit_via_ui(Some("带标签的提交"));
     assert_eq!(fx.commits(), 1);
 
-    fx.open_history_drawer();
-    click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "带标签的提交");
-    frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
+    fx.open_history_panel("带标签的提交");
 
     let input = node_by_name(&fx.ctx, "标签名").expect("应能找到标签名输入框");
     let (x, y) = input.center();
@@ -600,7 +668,7 @@ fn tagging_a_selected_commit_and_deleting_it_with_confirmation() {
     assert!(all_text_contains(&fx.ctx, "v1.0"), "提交行尾应显示标签名");
 
     // 删除标签前确认，并写明删标签的后果。
-    click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "删除");
+    click_button(&mut fx.ctx, &mut fx.target, &mut fx.app, "删除");
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
     assert!(all_text_contains(&fx.ctx, "删除标签「v1.0」？"));
     assert!(
@@ -639,8 +707,8 @@ fn purge_with_workspace_deletion_returns_to_no_open_document() {
     assert_eq!(fx.commits(), 1);
     assert!(fx.body_file().is_file());
 
-    fx.open_history_drawer();
-    click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "彻底清除历史");
+    fx.open_history_panel("首个提交");
+    click_button(&mut fx.ctx, &mut fx.target, &mut fx.app, "清除历史…");
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
     click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "继续");
     frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 4);
@@ -660,15 +728,13 @@ fn purge_with_workspace_deletion_returns_to_no_open_document() {
     assert!(!fx.root.join("docs").join(&fx.doc_id).exists(), "公文目录应已删除");
     assert!(fx.app.editor.is_none(), "应回到“没有打开公文”");
     assert!(fx.app.sidebar_state.selected_doc.is_none());
-    assert_eq!(fx.commits(), 0, "历史为空");
-    // S5.5：写作页不再有常驻左栏，无可编辑公文时显示简短空态并给出返回项目页入口。
-    assert!(
-        all_text_contains(&fx.ctx, "没有可编辑的公文"),
-        "写作页应显示无可编辑公文空态"
-    );
-    click_text(&mut fx.ctx, &mut fx.target, &mut fx.app, "返回项目页");
-    frame_n(&mut fx.ctx, &mut fx.target, &mut fx.app, 6);
     assert_eq!(fx.app.screen, dnx_app::ui::Screen::Project, "应返回项目页");
+    assert!(
+        !fx.app.writing_ui.history_sidebar_open && !fx.app.writing_ui.history_panel_open,
+        "回到项目页后历史栏与历史面板都应关闭"
+    );
+    assert_eq!(fx.commits(), 0, "历史为空");
+    // S5.6：清除历史并勾选删除工作区时直接回到项目页并刷新公文列表。
     assert!(
         all_text_contains(&fx.ctx, "这个项目还没有公文"),
         "项目页文档列表应刷新为空态"

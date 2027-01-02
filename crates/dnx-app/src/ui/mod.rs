@@ -27,6 +27,7 @@ pub mod editor_screen;
 // 本模块里的 `export::` 指界面层，编排层一律写全路径 `crate::export::`。
 pub mod export;
 pub mod font_gate;
+pub mod history_panel;
 pub mod home;
 pub mod inspector;
 pub mod project_page;
@@ -146,7 +147,7 @@ pub struct DnxApp {
     pub library: LibraryUi,
     /// 项目页骨架的公文列表缓存。
     pub project_page: project_page::ProjectPageState,
-    /// 写作页界面状态（S5.5：左侧滑出面板、文档属性悬浮面板）。
+    /// 写作页界面状态（S5.5：左侧滑出面板、文档属性悬浮面板；S5.6：右侧历史栏与历史悬浮面板）。
     pub writing_ui: editor_screen::WritingUi,
     /// 可复用字体配置表单。
     pub font_form: FontSetupForm,
@@ -496,6 +497,7 @@ impl DnxApp {
             .is_some_and(|session| session.doc_id == doc_id)
         {
             self.writing_ui.reset();
+            self.clear_history_selection();
             self.shell.drawer_open = false;
             self.screen = Screen::Writing;
             self.history_dirty = true;
@@ -742,6 +744,7 @@ impl DnxApp {
         self.history_dirty = true;
         self.shell.drawer_open = false;
         self.writing_ui.reset();
+        self.clear_history_selection();
         self.library.error = None;
         self.screen = Screen::Project;
         Ok(())
@@ -893,10 +896,12 @@ impl DnxApp {
                 session.draft.set_spec(self.editor_spec.clone());
                 self.editor = Some(session);
                 self.editor_ui.find.close();
+                self.clear_history_selection();
                 self.history_dirty = true;
             }
             Err(err) => {
                 self.editor = None;
+                self.clear_history_selection();
                 self.sidebar_state.status_bar = format!("打开公文失败：{err}");
                 self.history_dirty = true;
             }
@@ -954,9 +959,7 @@ impl DnxApp {
         self.workspace_changes = None;
         self.workspace_changes_error = None;
         let Some(session) = self.editor.as_ref() else {
-            self.history_ui.selected = None;
-            self.history_ui.diff = None;
-            self.history_ui.diff_error = None;
+            self.clear_history_selection();
             return;
         };
         if let Some(root) = self.workspace.as_ref().map(|ws| ws.root.clone()) {
@@ -985,17 +988,18 @@ impl DnxApp {
             Ok(changed) => self.workspace_changes = Some(changed),
             Err(err) => self.workspace_changes_error = Some(err.to_string()),
         }
-        // 选中的提交若已不在历史里（清除历史之后），清掉选中与 diff。
-        if let Some(selected) = self.history_ui.selected
-            && !self
-                .history_snapshot
-                .commits
-                .iter()
-                .any(|record| record.id == selected)
+        // 历史读不出或选中的提交已不在历史里（清除历史之后）：清掉选中、diff 与全文缓存，
+        // 历史面板不可打开（S5.6 §3.5）。
+        if self.history_snapshot.error.is_some()
+            || self.history_ui.selected.is_some_and(|selected| {
+                !self
+                    .history_snapshot
+                    .commits
+                    .iter()
+                    .any(|record| record.id == selected)
+            })
         {
-            self.history_ui.selected = None;
-            self.history_ui.diff = None;
-            self.history_ui.diff_error = None;
+            self.clear_history_selection();
         }
     }
 
@@ -1031,7 +1035,16 @@ impl DnxApp {
             || self.workspace_changes.unwrap_or(false)
     }
 
-    /// 执行历史页一帧收集到的操作请求。
+    /// 清空当前选中提交、diff 与历史全文缓存并关闭历史面板（切换公文 / 清除历史 /
+    /// 历史读不出时调用）；不改变历史栏展开状态。
+    fn clear_history_selection(&mut self) {
+        self.history_ui.selected = None;
+        self.history_ui.diff = None;
+        self.history_ui.diff_error = None;
+        self.writing_ui.clear_history_cache();
+    }
+
+    /// 执行历史栏 / 历史面板一帧收集到的操作请求。
     fn handle_history_request(&mut self, request: HistoryRequest) {
         match request {
             HistoryRequest::Select(commit) => self.select_commit(commit),
@@ -1048,22 +1061,53 @@ impl DnxApp {
                 // 先弹保存路径对话框；选好之后才检出历史版本并导出（S4.7 §3.4）。
                 self.pending_version_save = Some(commit);
             }
+            HistoryRequest::LoadFullText => self.load_full_text(),
             HistoryRequest::RemoveLockAndRetry => self.do_remove_lock_and_retry(),
             HistoryRequest::Refresh => self.history_dirty = true,
         }
     }
 
-    /// 选中一条提交并读取它带来的改动（只读，不加锁）。
+    /// 选中一条提交：加载/刷新 diff、重置全文缓存并打开历史悬浮面板（只读，不加锁）。
+    /// 若当前详情页停在“全文”，按需读取该提交的历史正文（S5.6 §3.1 §3.3）。
     fn select_commit(&mut self, commit: ObjectId) {
         self.history_ui.selected = Some(commit);
         self.history_ui.diff = None;
         self.history_ui.diff_error = None;
+        self.writing_ui.full_text = None;
+        self.writing_ui.full_text_error = None;
+        self.writing_ui.history_panel_open = true;
         let Some(repo) = self.repo.as_ref() else {
             return;
         };
         match history::diff_commit(repo, commit) {
             Ok(diff) => self.history_ui.diff = Some(diff),
             Err(err) => self.history_ui.diff_error = Some(err.to_string()),
+        }
+        if self.writing_ui.history_panel_tab == history_panel::HistoryPanelTab::Full {
+            self.load_full_text();
+        }
+    }
+
+    /// 按需只读读取当前选中提交的历史正文全文，按选中提交缓存（S5.6 §3.1 §3.3）：
+    /// 已成功或已失败都直接复用缓存，不每帧读对象库；结果不修改编辑缓冲区。
+    fn load_full_text(&mut self) {
+        if self.writing_ui.full_text.is_some() || self.writing_ui.full_text_error.is_some() {
+            return;
+        }
+        let Some(selected) = self.history_ui.selected else {
+            return;
+        };
+        let Some(repo) = self.repo.clone() else {
+            let reason = self
+                .repo_error
+                .clone()
+                .unwrap_or_else(|| "版本库不可用".to_owned());
+            self.writing_ui.full_text_error = Some(reason);
+            return;
+        };
+        match history::commit_body(&repo, selected) {
+            Ok(text) => self.writing_ui.full_text = Some(text),
+            Err(err) => self.writing_ui.full_text_error = Some(err.to_string()),
         }
     }
 
@@ -1210,6 +1254,8 @@ impl DnxApp {
                     report.written_assets,
                     report.removed_assets
                 ));
+                // 回滚成功：关闭历史悬浮面板、保留历史栏并刷新其列表（S5.6 §3.3）。
+                self.writing_ui.close_history_panel();
                 self.history_dirty = true;
             }
             Err(err) => self.report_history_error(op, &err),
@@ -1253,9 +1299,7 @@ impl DnxApp {
                     }
                 }
                 self.history_ui.message = Some(message);
-                self.history_ui.selected = None;
-                self.history_ui.diff = None;
-                self.history_ui.diff_error = None;
+                self.clear_history_selection();
                 if delete_workspace {
                     // 回到“没有打开公文”：丢弃会话，未到期的防抖随之作废。
                     if let Some(session) = self.editor.as_mut() {
@@ -1269,6 +1313,11 @@ impl DnxApp {
                     workspace.refresh();
                 }
                 self.history_dirty = true;
+                if delete_workspace {
+                    // 勾选删除工作区：直接回到项目页并刷新公文列表（S5.6 §3.3）。
+                    let _ = self.back_to_project();
+                    self.refresh_history();
+                }
             }
             Err(err) => self.report_history_error(op, &HistoryError::Vcs(err)),
         }
