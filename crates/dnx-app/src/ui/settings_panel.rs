@@ -15,10 +15,11 @@ use std::path::Path;
 
 use cpui::{IconName, Style, Ui};
 
+use crate::fonts::FontState;
 use crate::settings::ThemePreference;
 
 use super::Screen;
-use super::font_gate::FontSetupForm;
+use super::font_form::FontSetupForm;
 use super::inspector::{TemplatesUi, show_templates_page};
 use super::theme::{
     BORDER_WIDTH, ICONBAR_BUTTON_SIZE, PANEL_PADDING, RADIUS_SM, SETTINGS_NAV_ITEM_HEIGHT,
@@ -162,10 +163,8 @@ pub struct SettingsPanelArgs<'a> {
     pub font_form: &'a mut FontSetupForm,
     /// `fonts.toml` 路径。
     pub fonts_toml: &'a Path,
-    /// 当前字体验证状态文字。
-    pub font_status: &'a str,
-    /// 字体验证状态是否通过。
-    pub font_status_ok: bool,
+    /// 当前公文字体状态（S5.8 §3.5：状态文字与是否可用都从 `FontState` 派生）。
+    pub font_state: &'a FontState,
     /// 主题写 `ui.toml` 失败时的提示（“主题选择未能保存…”）。
     pub theme_save_warning: Option<&'a str>,
     /// 最近一次属性备份导出 / 恢复成功提示。
@@ -190,8 +189,7 @@ pub fn show_settings_panel(
         theme_pref,
         font_form,
         fonts_toml,
-        font_status,
-        font_status_ok,
+        font_state,
         theme_save_warning,
         backup_message,
         backup_error,
@@ -288,8 +286,7 @@ pub fn show_settings_panel(
                                     ui,
                                     font_form,
                                     fonts_toml,
-                                    font_status,
-                                    font_status_ok,
+                                    font_state,
                                     &mut outcome,
                                     tokens,
                                     ui_fonts,
@@ -440,12 +437,13 @@ fn show_fonts_page(
     ui: &mut Ui<'_>,
     font_form: &mut FontSetupForm,
     fonts_toml: &Path,
-    font_status: &str,
-    font_status_ok: bool,
+    font_state: &FontState,
     outcome: &mut SettingsPanelOutcome,
     tokens: &Tokens,
     ui_fonts: UiFonts,
 ) {
+    let font_status = font_state.status_text();
+    let font_status_ok = font_state.is_available();
     ui.text("字体")
         .text_size(TEXT_TITLE)
         .text_color(tokens.text)
@@ -460,7 +458,7 @@ fn show_fonts_page(
     if ui.button("重新检查字体").clicked() {
         outcome.recheck_fonts_requested = true;
     }
-    ui.text("与首次启动共用同一验证流程：全部通过才写 fonts.toml（C-62 / C-64）。")
+    ui.text("保存时逐角色验证字体文件：全部通过才写 fonts.toml（C-62）。")
         .text_size(TEXT_CAPTION)
         .text_color(tokens.text_muted);
     let mut font_saved = false;

@@ -13,7 +13,7 @@ use dnx_app::project;
 use dnx_app::settings::{AppSettings, ThemePreference, load_settings, save_settings};
 use dnx_app::ui::SettingsSection;
 use dnx_app::ui::theme::Tokens;
-use dnx_app::ui::{AppStage, DnxApp, editor};
+use dnx_app::ui::{DnxApp, editor};
 use dnx_doc::{
     TEMPLATE_RANGES, load_template, save_project_meta, validate_template,
 };
@@ -251,7 +251,7 @@ fn open_fixture(tag: &str, body: &str) -> Fixture {
     .unwrap();
 
     let mut app = DnxApp::new(settings.clone(), fonts_toml, templates.clone());
-    assert_eq!(app.stage, AppStage::Shell);
+    assert!(app.font_state.is_available());
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
     app.open_project_from_library(&root).expect("打开项目");
     let first_doc = app
@@ -543,7 +543,7 @@ fn switching_selected_template_forces_recompute_and_shows_missing_glyph_band() {
     let body = format!("{ch}{ch}{ch}\n");
     let mut fx = open_fixture("switch-band", &body);
 
-    let base_loaded = fx.app.fonts.as_ref().unwrap().font(dnx_core::FontRole::FangSong).clone();
+    let base_loaded = fx.app.font_state.fonts().unwrap().font(dnx_core::FontRole::FangSong).clone();
     let other_family = find_font_missing_char(&base_loaded, ch);
     let special_toml = fx.template_file("缺字稿");
     std::fs::write(

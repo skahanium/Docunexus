@@ -14,7 +14,7 @@ use dnx_app::autosave::SaveState;
 use dnx_app::library::{self, ProjectRegistry, RegistryLoad};
 use dnx_app::project;
 use dnx_app::settings::{AppSettings, ThemePreference, load_settings, save_settings};
-use dnx_app::ui::{AppStage, DnxApp, Screen};
+use dnx_app::ui::{DnxApp, Screen};
 use dnx_doc::{DocMeta, ProjectMeta, load_doc_meta, load_project_meta, save_doc_meta, save_project_meta};
 use dnx_font::{FontConfig, FontFaceIndices, LoadedFont};
 
@@ -289,7 +289,7 @@ fn start_app(dir: &TempDir) -> (DnxApp, Context, Offscreen) {
         write_valid_fonts(dir);
     }
     let mut app = DnxApp::new(dir.join("ui.toml"), dir.join("fonts.toml"), dir.join("templates"));
-    assert_eq!(app.stage, AppStage::Shell, "有效字体配置应直接进入外壳");
+    assert!(app.font_state.is_available(), "有效字体配置应可用");
     assert_eq!(app.screen, Screen::Home);
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
     frame_n(&mut ctx, &mut target, &mut app, 4);

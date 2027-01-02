@@ -9,7 +9,7 @@ use cpui::{App, Color, Context, FontSet, Key, Offscreen, Shortcut, Theme, Window
 use dnx_app::autosave::{DEBOUNCE, SaveState};
 use dnx_app::project;
 use dnx_app::ui::theme::Tokens;
-use dnx_app::ui::{AppStage, DnxApp};
+use dnx_app::ui::DnxApp;
 use dnx_core::Span;
 use dnx_font::{FontConfig, FontFaceIndices, LoadedFont, registered_names};
 
@@ -186,7 +186,7 @@ fn open_fixture(tag: &str, body: &str) -> Fixture {
     std::fs::write(body_path(&root, &doc_id), body).unwrap();
 
     let mut app = DnxApp::new(settings, fonts_toml, dir.join("templates"));
-    assert_eq!(app.stage, AppStage::Shell);
+    assert!(app.font_state.is_available());
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
     app.open_project_from_library(&root).expect("打开项目");
     let first_doc = app

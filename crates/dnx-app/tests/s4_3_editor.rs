@@ -9,7 +9,7 @@ use cpui::{Color, Context, FontSet, Offscreen, Theme};
 use dnx_app::project;
 use dnx_app::ui::editor::band_plan;
 use dnx_app::ui::theme::Tokens;
-use dnx_app::ui::{AppStage, DnxApp};
+use dnx_app::ui::DnxApp;
 use dnx_font::{FontConfig, FontFaceIndices, LoadedFont, registered_names};
 
 fn ink_hash(target: &Offscreen) -> u64 {
@@ -193,7 +193,7 @@ fn open_app_with_document(body: &str, title: &str) -> (TempDir, DnxApp, Context,
     let dir = TempDir::new("editor");
     let (root, settings, doc_id, fonts_toml) = project_with_document(&dir, title, body);
     let mut app = DnxApp::new(settings, fonts_toml, dir.join("templates"));
-    assert_eq!(app.stage, AppStage::Shell);
+    assert!(app.font_state.is_available());
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
     app.open_project_from_library(&root).expect("打开项目");
     let first_doc = app

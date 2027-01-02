@@ -149,6 +149,8 @@ pub struct EditorScreenOutcome {
     pub export_clicked: bool,
     /// 窄图标栏底部齿轮被点击（打开设置悬浮面板）。
     pub open_settings_clicked: bool,
+    /// 顶栏常驻字体提示被点击（打开设置 → 字体，S5.8 §3.5）。
+    pub font_settings_clicked: bool,
 }
 
 /// 渲染写作页外框所需的全部可变状态与字体引用。
@@ -163,8 +165,10 @@ pub struct EditorScreenArgs<'a> {
     pub workspace: &'a mut Option<ProjectWorkspace>,
     /// 侧栏状态（当前选中公文与状态栏文字）。
     pub sidebar: &'a mut SidebarState,
-    /// 已加载的公文字体集（编辑区校验用）。
+    /// 已加载的公文字体集（编辑区校验用；无字体时为 `None`，编辑区仍渲染）。
     pub fonts: Option<&'a FontSet>,
+    /// 当前字体状态问题（顶栏常驻提示与状态栏文案，S5.8 §3.2 §3.5）。
+    pub font_issue: Option<&'a crate::fonts::FontIssue>,
     /// 当前公文编辑会话。
     pub editor: &'a mut Option<EditorSession>,
     /// 编辑器界面侧状态（查找条、唤醒排程）。
@@ -200,6 +204,7 @@ pub fn show_editor_screen(
         workspace,
         sidebar,
         fonts,
+        font_issue,
         editor,
         editor_ui,
         project_attrs,
@@ -354,6 +359,9 @@ pub fn show_editor_screen(
                                     .text_size(TEXT_META)
                                     .text_color(save_color);
                                 ui.spacer();
+                                if super::font_form::font_issue_badge(ui, font_issue) {
+                                    outcome.font_settings_clicked = true;
+                                }
                                 if ui.button("属性").clicked() {
                                     writing.properties_open = true;
                                 }
@@ -398,17 +406,15 @@ pub fn show_editor_screen(
                                                     .border(BORDER_WIDTH, tokens.border)
                                                     .rounded(RADIUS_MD)
                                                     .children(|ui| {
-                                                        if let (Some(session), Some(fonts)) =
-                                                            (editor.as_mut(), fonts)
-                                                        {
+                                                        if let Some(session) = editor.as_mut() {
                                                             show_editor(
-                                                                ui, session, fonts, editor_ui,
+                                                                ui,
+                                                                session,
+                                                                fonts,
+                                                                font_issue,
+                                                                editor_ui,
                                                                 tokens,
                                                             );
-                                                        } else {
-                                                            ui.text("字体尚未加载，暂时无法编辑正文。")
-                                                                .text_size(TEXT_META)
-                                                                .text_color(tokens.text_muted);
                                                         }
                                                     });
                                             });

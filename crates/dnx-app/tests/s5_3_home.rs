@@ -12,7 +12,7 @@ use dnx_app::library::{self, ProjectRegistry, RegistryLoad};
 use dnx_app::project;
 use dnx_app::settings::{AppSettings, ThemePreference, load_settings, save_settings};
 use dnx_app::ui::home;
-use dnx_app::ui::{AppStage, DnxApp, HomeView, ProjectSort, Screen};
+use dnx_app::ui::{DnxApp, HomeView, ProjectSort, Screen};
 use dnx_doc::{DocMeta, ProjectMeta, save_doc_meta, save_project_meta};
 use dnx_font::{FontConfig, FontFaceIndices, LoadedFont};
 
@@ -316,7 +316,7 @@ fn start_home_app(dir: &TempDir) -> (DnxApp, Context, Offscreen) {
     let settings = dir.join("ui.toml");
     let fonts_toml = dir.join("fonts.toml");
     let mut app = DnxApp::new(settings, fonts_toml, dir.join("templates"));
-    assert_eq!(app.stage, AppStage::Shell, "有效字体配置应直接进入外壳");
+    assert!(app.font_state.is_available(), "有效字体配置应可用");
     assert_eq!(app.screen, Screen::Home, "启动固定进入首页项目库");
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
     frame_n(&mut ctx, &mut target, &mut app, 4);
@@ -437,7 +437,7 @@ fn startup_is_home_with_valid_last_project_migrated_not_auto_opened() {
     ));
 
     let (app, ctx, _target) = start_home_app(&dir);
-    assert_eq!(app.stage, AppStage::Shell);
+    assert!(app.font_state.is_available());
     assert_eq!(app.screen, Screen::Home, "启动固定进入首页项目库");
     assert!(app.workspace.is_none(), "启动不得自动打开 last_project 指向的项目");
     assert!(app.editor.is_none());
@@ -1350,29 +1350,28 @@ fn home_and_project_screens_have_no_history_settings_or_font_guidance() {
 }
 
 #[test]
-fn missing_fonts_still_stops_at_font_gate_and_valid_fonts_enters_home() {
+fn missing_fonts_enters_home_with_badge_and_valid_fonts_also_enters_home() {
     let dir = TempDir::new("font-gate-home");
-    let mut gate = DnxApp::new(
+    let mut missing = DnxApp::new(
         dir.join("ui.toml"),
         dir.join("fonts.toml"),
         dir.join("templates"),
     );
-    assert_eq!(
-        gate.stage,
-        AppStage::FontGate,
-        "字体配置缺失仍停在字体配置页"
-    );
-    let (mut ctx, mut target) = new_context_and_target(gate.cpui_theme());
-    frame_n(&mut ctx, &mut target, &mut gate, 4);
-    assert!(all_text_contains(&ctx, "配置公文字体"));
-    assert!(!all_text_contains(&ctx, "还没有项目"));
-    assert!(!all_text_contains(&ctx, "打开已有项目"));
-    assert!(!all_text_contains(&ctx, "项目库"));
+    assert_eq!(missing.screen, Screen::Home, "字体配置缺失仍进入首页（S5.8 非阻断）");
+    assert!(!missing.font_state.is_available());
+    let (mut ctx, mut target) = new_context_and_target(missing.cpui_theme());
+    frame_n(&mut ctx, &mut target, &mut missing, 4);
+    assert!(all_text_contains(&ctx, "项目库"), "首页标题应可见");
+    assert!(all_text_contains(&ctx, "还没有项目"));
+    assert!(all_text_contains(&ctx, "字体未配置"), "顶栏应显示常驻字体提示");
+    assert!(!all_text_contains(&ctx, "配置公文字体"), "不再有字体门禁页");
+    assert!(!all_text_contains(&ctx, "保存并继续"));
 
     write_valid_fonts(&dir);
     let (app, ctx, _target) = start_home_app(&dir);
-    assert_eq!(app.stage, AppStage::Shell);
+    assert!(app.font_state.is_available());
     assert_eq!(app.screen, Screen::Home);
     assert!(all_text_contains(&ctx, "Docunexus"));
     assert!(all_text_contains(&ctx, "还没有项目"));
+    assert!(!all_text_contains(&ctx, "字体未配置"), "有效字体时不显示提示");
 }

@@ -11,8 +11,8 @@ use cpui::{Context, FontSet, Key, Offscreen, Theme};
 use dnx_app::export::TemplateChoice;
 use dnx_app::project;
 use dnx_app::settings::{AppSettings, ThemePreference, load_settings, save_settings};
-use dnx_app::ui::font_gate::Slot;
-use dnx_app::ui::{AppStage, DnxApp, SettingsSection};
+use dnx_app::ui::font_form::Slot;
+use dnx_app::ui::{DnxApp, SettingsSection};
 use dnx_doc::{DocMeta, ProjectMeta, save_doc_meta, save_project_meta};
 use dnx_font::{FontConfig, FontFaceIndices, LoadedFont, registered_names};
 
@@ -249,7 +249,7 @@ fn open_fixture(tag: &str) -> Fixture {
     .unwrap();
 
     let mut app = DnxApp::new(settings.clone(), fonts_toml.clone(), templates.clone());
-    assert_eq!(app.stage, AppStage::Shell);
+    assert!(app.font_state.is_available());
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
     app.open_project_from_library(&root).expect("打开项目");
     let first_doc = app
@@ -605,7 +605,7 @@ fn saving_valid_font_in_settings_reloads_font_set_and_recomputes_open_editor() {
     assert!(fx.app.font_form.last_ok, "合法字体应验证并保存成功：{:?}", fx.app.font_form.messages);
     let saved_cfg = dnx_doc::load_font_config(&fx.fonts_toml).unwrap();
     assert_eq!(saved_cfg.xiao_biao_song, copied, "fonts.toml 已写入新字体路径");
-    assert!(fx.app.font_validation_ok, "保存后顶部字体验证状态应为通过");
+    assert!(fx.app.font_state.is_available(), "保存后顶部字体验证状态应为通过");
     assert!(fx.app.editor.is_some(), "已打开的公文保持打开，无需重开");
     assert!(
         fx.app.editor.as_ref().unwrap().draft.compute_count > count_before,
@@ -616,7 +616,7 @@ fn saving_valid_font_in_settings_reloads_font_set_and_recomputes_open_editor() {
     std::fs::remove_file(&copied).unwrap();
     fx.click_scrolled("重新检查字体");
     fx.frame(5);
-    assert!(!fx.app.font_validation_ok, "删掉字体文件后重新检查应报未通过");
+    assert!(!fx.app.font_state.is_available(), "删掉字体文件后重新检查应报未通过");
     assert!(
         all_text_contains(&fx.ctx, "字体验证状态") && !all_text_contains(&fx.ctx, "字体验证状态：通过"),
         "设置页顶部应显示当前验证未通过"

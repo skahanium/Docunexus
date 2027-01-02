@@ -232,6 +232,9 @@ pub struct HistoryUi {
     pub tag_input: String,
     /// 最近一次历史操作的结果或错误（原样显示在历史页顶部）。
     pub message: Option<String>,
+    /// 历史版本另存因字体配置不可用被拦截时的原因（S5.8 §3.4；非 `None` 时历史面板显示
+    /// “去配置字体”入口）。
+    pub export_font_block: Option<String>,
     /// 待确认回滚的目标提交。
     pub pending_rollback: Option<ObjectId>,
     /// 待确认删除的标签名。

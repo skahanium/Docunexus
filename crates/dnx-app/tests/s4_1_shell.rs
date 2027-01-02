@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cpui::{Appearance, Context, FontSet, Offscreen, Theme};
 use dnx_app::settings::{ThemePreference, load_settings, save_settings};
+use dnx_app::fonts::FontIssue;
 use dnx_app::ui::{
-    AppStage, DnxApp, Screen, SettingsSection,
+    DnxApp, Screen, SettingsSection,
     shell::EMPTY_PROJECT_LABEL,
     theme::{Tokens, app_font_set, cpui_theme},
 };
@@ -186,35 +187,30 @@ fn click_at(ctx: &mut Context, target: &mut Offscreen, app: &mut DnxApp, x: f32,
 }
 
 #[test]
-fn missing_fonts_config_renders_font_gate_with_five_role_labels_and_no_topbar() {
+fn missing_fonts_config_enters_home_with_badge_and_no_font_gate() {
     let dir = TempDir::new("no-fonts");
     let mut app = DnxApp::new(dir.join("ui.toml"), dir.join("fonts.toml"), dir.join("templates"));
-    assert_eq!(app.stage, AppStage::FontGate);
+    assert_eq!(app.screen, Screen::Home, "S5.8：无字体配置仍直接进入首页");
+    assert!(!app.font_state.is_available());
+    assert_eq!(app.font_state.issue(), Some(&FontIssue::NotConfigured));
 
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
     frame_n(&mut ctx, &mut target, &mut app, 4);
 
-    for role in ["小标宋", "仿宋", "黑体", "楷体", "宋体"] {
-        let rect = find_text_rect(&ctx, role)
-            .unwrap_or_else(|| panic!("字体配置页应能找到角色标签 {role}"));
-        assert!(
-            max_luminance_spread(&target, rect) > 0.3,
-            "角色标签 {role} 应在画面中有清晰墨迹"
-        );
-    }
+    assert!(all_text_contains(&ctx, "Docunexus"), "首页品牌名应在");
+    assert!(all_text_contains(&ctx, "项目库"), "首页项目库标题应在");
+    assert!(all_text_contains(&ctx, "还没有项目"), "空登记表应显示空态");
+    let badge = find_text_rect(&ctx, "字体未配置").expect("顶栏应显示常驻“字体未配置”提示");
     assert!(
-        all_text_contains(&ctx, "不内置、也不分发公文字体"),
-        "页面顶部应说明 C-18 原因"
-    );
-    let title_rect = find_text_rect(&ctx, "配置公文字体").expect("字体页应有标题");
-    assert!(
-        max_luminance_spread(&target, title_rect) > 0.3,
-        "字体页标题应在画面中可见"
+        max_luminance_spread(&target, badge) > 0.3,
+        "常驻字体提示应在画面中有清晰墨迹"
     );
     assert!(
-        !all_text_contains(&ctx, EMPTY_PROJECT_LABEL),
-        "字体门禁未通过时不得出现外壳顶栏"
+        !all_text_contains(&ctx, "配置公文字体"),
+        "S5.8：整页字体门禁已移除"
     );
+    assert!(!all_text_contains(&ctx, "保存并继续"), "不再要求先配置字体");
+    assert!(!all_text_contains(&ctx, EMPTY_PROJECT_LABEL), "首页不显示写作外框占位");
 }
 
 #[test]
@@ -224,7 +220,7 @@ fn valid_fonts_config_renders_shell_directly_without_font_gate() {
     let (fonts_toml, _) = valid_fonts_config(&dir, &font_path);
 
     let mut app = DnxApp::new(dir.join("ui.toml"), fonts_toml, dir.join("templates"));
-    assert_eq!(app.stage, AppStage::Shell, "有效字体配置应直接进外壳");
+    assert!(app.font_state.is_available(), "有效字体配置应可用");
     assert_eq!(app.screen, dnx_app::ui::Screen::Home, "启动固定进入首页项目库");
 
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
@@ -242,31 +238,41 @@ fn valid_fonts_config_renders_shell_directly_without_font_gate() {
         "启动不再直接进入旧写作外壳"
     );
     assert!(!all_text_contains(&ctx, "不内置、也不分发公文字体"));
+    assert!(!all_text_contains(&ctx, "字体未配置"), "有效字体时不显示常驻提示");
 }
 
 #[test]
-fn nonexistent_font_paths_stay_on_gate_and_show_error_with_paths_and_do_not_overwrite() {
+fn nonexistent_font_paths_record_issue_enter_home_and_show_badge_without_overwriting() {
     let dir = TempDir::new("bad-font-path");
     let missing_path = PathBuf::from(r"D:\绝对不存在的字体目录\missing_xbs_12345.ttf");
     let (fonts_toml, _) = valid_fonts_config(&dir, &missing_path);
     let before_bytes = std::fs::read(&fonts_toml).unwrap();
 
     let mut app = DnxApp::new(dir.join("ui.toml"), fonts_toml.clone(), dir.join("templates"));
-    assert_eq!(app.stage, AppStage::FontGate, "不存在字体文件不得进入外壳");
+    assert_eq!(app.screen, Screen::Home, "字体文件缺失不得阻断启动（S5.8）");
+    assert!(
+        matches!(
+            app.font_state.issue(),
+            Some(FontIssue::Invalid(reason)) if reason.contains("missing_xbs_12345.ttf")
+        ),
+        "FontState 应记录带路径的异常原因: {:?}",
+        app.font_state.issue()
+    );
 
-    // 路径文本框 + 验证按钮：通过组件 API 触发保存尝试，校验不写盘。
+    // 设置 → 字体表单：通过组件 API 触发保存尝试，校验不写盘。
     let saved = app.font_form.verify_and_save(&fonts_toml);
     assert!(saved.is_none(), "验证失败不应返回配置");
     assert!(!app.font_form.last_ok);
     assert_eq!(
-        app.font_form.path_text(dnx_app::ui::font_gate::Slot::XiaoBiaoSong),
+        app.font_form
+            .path_text(dnx_app::ui::font_form::Slot::XiaoBiaoSong),
         missing_path.to_string_lossy()
     );
 
     let after_bytes = std::fs::read(&fonts_toml).unwrap();
     assert_eq!(before_bytes, after_bytes, "验证失败绝不能改写 fonts.toml");
 
-    // 从启动错误也带原始路径
+    // 表单验证消息带原始路径
     assert!(
         app.font_form
             .messages
@@ -276,18 +282,15 @@ fn nonexistent_font_paths_stay_on_gate_and_show_error_with_paths_and_do_not_over
         app.font_form.messages
     );
 
-    // 界面离屏渲染时错误消息同样出现在可访问性树里
+    // 界面离屏渲染：进入首页并显示“字体配置异常”常驻提示（不再停在门禁页）。
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
     frame_n(&mut ctx, &mut target, &mut app, 4);
+    assert!(all_text_contains(&ctx, "项目库"), "首页应可见");
     assert!(
-        all_text_contains(&ctx, "missing_xbs_12345.ttf"),
-        "界面上应显示带路径的错误文本"
+        all_text_contains(&ctx, "字体配置异常"),
+        "顶栏应显示常驻异常提示"
     );
-    assert_eq!(
-        app.stage,
-        AppStage::FontGate,
-        "渲染后仍停留在字体门禁页"
-    );
+    assert!(!all_text_contains(&ctx, "配置公文字体"));
 }
 
 #[test]
@@ -440,33 +443,35 @@ fn theme_switch_changes_ink_hash_and_text_remains_legible_in_both_themes() {
 }
 
 #[test]
-fn app_font_set_renders_font_gate_and_shell_titles_without_panicking() {
+fn app_font_set_renders_home_titles_without_panicking_in_both_states() {
     let dir = TempDir::new("ui-fonts");
     let ui_fonts = app_font_set();
 
-    // 字体门禁页：展示字体用于页面标题，表格/说明仍用界面字体。
-    let mut gate = DnxApp::new(
+    // 无字体状态：仍进入首页，展示字体用于页面标题，顶栏显示常驻提示。
+    let mut missing = DnxApp::new(
         dir.join("ui.toml"),
         dir.join("fonts.toml"),
         dir.join("templates"),
     );
-    assert_eq!(gate.stage, AppStage::FontGate);
+    assert_eq!(missing.screen, Screen::Home);
+    assert!(!missing.font_state.is_available());
     let mut target = Offscreen::with_fonts(1280.0, 800.0, 1.0, &ui_fonts)
         .expect("离屏渲染器应能使用应用字体栈创建");
-    let mut ctx = Context::new(gate.cpui_theme());
-    frame_n(&mut ctx, &mut target, &mut gate, 4);
+    let mut ctx = Context::new(missing.cpui_theme());
+    frame_n(&mut ctx, &mut target, &mut missing, 4);
     assert_eq!(ctx.appearance(), Appearance::Light);
-    let title = find_text_rect(&ctx, "配置公文字体").expect("字体页应显示标题");
+    let title = find_text_rect(&ctx, "项目库").expect("首页应显示标题");
     assert!(
         max_luminance_spread(&target, title) > 0.3,
         "展示字体标题应有清晰墨迹"
     );
+    assert!(all_text_contains(&ctx, "字体未配置"));
 
-    // 外壳：使用同一套应用字体栈在 C 令牌下渲染首页空态与项目名占位。
+    // 有效字体：使用同一套应用字体栈在 C 令牌下渲染首页空态与项目名占位。
     let font_path = pick_system_cjk_font();
     let (fonts_toml, _) = valid_fonts_config(&dir, &font_path);
     let mut shell = DnxApp::new(dir.join("ui.toml"), fonts_toml, dir.join("templates"));
-    assert_eq!(shell.stage, AppStage::Shell);
+    assert!(shell.font_state.is_available());
     let mut shell_target = Offscreen::with_fonts(1280.0, 800.0, 1.0, &ui_fonts)
         .expect("离屏渲染器应能使用应用字体栈创建");
     let mut shell_ctx = Context::new(shell.cpui_theme());
@@ -508,8 +513,8 @@ fn hex_colors_only_in_theme_rs_test_via_unit_test_is_present_and_dark_contrast_t
 }
 
 #[test]
-fn filling_valid_fonts_and_clicking_save_enters_shell_persists_and_reopens_into_shell() {
-    use dnx_app::ui::font_gate::Slot;
+fn filling_valid_fonts_and_saving_activates_fonts_persists_and_reopens_available() {
+    use dnx_app::ui::font_form::Slot;
 
     let dir = TempDir::new("full-gate-flow");
     let font_path = pick_system_cjk_font();
@@ -518,7 +523,9 @@ fn filling_valid_fonts_and_clicking_save_enters_shell_persists_and_reopens_into_
     assert!(!fonts_toml.exists());
 
     let mut app = DnxApp::new(settings_path.clone(), fonts_toml.clone(), dir.join("templates"));
-    assert_eq!(app.stage, AppStage::FontGate);
+    assert_eq!(app.screen, Screen::Home, "无字体配置也直接进入首页");
+    assert!(!app.font_state.is_available());
+    assert_eq!(app.font_state.issue(), Some(&FontIssue::NotConfigured));
 
     for slot in [Slot::XiaoBiaoSong, Slot::FangSong, Slot::HeiTi, Slot::KaiTi, Slot::SongTi] {
         app.font_form.set_path_text(slot, font_path.to_string_lossy().into_owned());
@@ -526,48 +533,48 @@ fn filling_valid_fonts_and_clicking_save_enters_shell_persists_and_reopens_into_
 
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
     frame_n(&mut ctx, &mut target, &mut app, 4);
+    assert!(all_text_contains(&ctx, "字体未配置"));
+    assert!(!all_text_contains(&ctx, "保存并继续"), "不再有门禁保存按钮");
 
-    let btn = find_text_rect(&ctx, "保存并继续").expect("首屏内应有保存并继续按钮");
-    assert!(btn.3 <= 800.0, "保存按钮应在首屏 800 高内可见: {btn:?}");
-    click_at(
-        &mut ctx,
-        &mut target,
-        &mut app,
-        (btn.0 + btn.2) / 2.0,
-        (btn.1 + btn.3) / 2.0,
+    let saved = app
+        .font_form
+        .verify_and_save(&fonts_toml)
+        .expect("有效路径应验证通过并写出 fonts.toml");
+    assert_eq!(
+        saved.fang_song, font_path,
+        "配置应保存作者填写的字体路径"
     );
+    assert!(fonts_toml.exists(), "验证通过后应写出 fonts.toml");
+    app.reload_fonts_after_settings_save();
     frame_n(&mut ctx, &mut target, &mut app, 4);
 
-    assert_eq!(app.stage, AppStage::Shell, "点击保存并继续后应进入外壳");
-    assert!(fonts_toml.exists(), "验证通过后应写出 fonts.toml");
-    assert_eq!(
-        app.screen,
-        dnx_app::ui::Screen::Home,
-        "门禁通过后应进入首页项目库"
-    );
+    assert!(app.font_state.is_available(), "保存有效字体后状态应变为可用");
+    assert_eq!(app.screen, Screen::Home, "仍停留在首页项目库");
     assert!(all_text_contains(&ctx, "Docunexus"), "首页品牌应可见");
     assert!(all_text_contains(&ctx, "还没有项目"), "首页空态应可见");
-    assert!(!all_text_contains(&ctx, "不内置、也不分发公文字体"), "不应再显示字体页");
+    assert!(!all_text_contains(&ctx, "字体未配置"), "顶栏提示应消失");
+    assert!(!all_text_contains(&ctx, "配置公文字体"), "不应再显示已移除的门禁页");
 
-    // 重开应用：直接进外壳
+    // 重开应用：有效字体配置直接可用并进入首页
     let reopened = DnxApp::new(settings_path, fonts_toml, dir.join("templates"));
-    assert_eq!(reopened.stage, AppStage::Shell, "重开应用应直接进外壳");
+    assert!(reopened.font_state.is_available(), "重开应用应加载有效字体");
+    assert_eq!(reopened.screen, Screen::Home);
 }
 
 #[test]
-fn font_gate_fits_and_scrolls_on_min_window_height_with_many_errors() {
+fn font_form_validation_reports_many_errors_and_app_stays_in_home_at_min_window() {
     let dir = TempDir::new("min-height");
     let fonts_toml = dir.join("fonts.toml");
     let mut app = DnxApp::new(dir.join("ui.toml"), fonts_toml.clone(), dir.join("templates"));
-    assert_eq!(app.stage, AppStage::FontGate);
+    assert_eq!(app.screen, Screen::Home);
 
     // 五个必填路径都填成不存在的文件 → 产生 5 条带路径的错误消息
     for slot in [
-        dnx_app::ui::font_gate::Slot::XiaoBiaoSong,
-        dnx_app::ui::font_gate::Slot::FangSong,
-        dnx_app::ui::font_gate::Slot::HeiTi,
-        dnx_app::ui::font_gate::Slot::KaiTi,
-        dnx_app::ui::font_gate::Slot::SongTi,
+        dnx_app::ui::font_form::Slot::XiaoBiaoSong,
+        dnx_app::ui::font_form::Slot::FangSong,
+        dnx_app::ui::font_form::Slot::HeiTi,
+        dnx_app::ui::font_form::Slot::KaiTi,
+        dnx_app::ui::font_form::Slot::SongTi,
     ] {
         let name = format!("缺失_{}_{}.ttf", slot.key(), "不存在");
         app.font_form.set_path_text(slot, dir.join(&name).to_string_lossy().into_owned());
@@ -575,16 +582,15 @@ fn font_gate_fits_and_scrolls_on_min_window_height_with_many_errors() {
     assert!(app.font_form.verify_and_save(&fonts_toml).is_none());
     assert!(app.font_form.messages.len() >= 6, "应有五条角色错误 + 汇总行");
 
-    // 960×600 最小窗口高度下用滚动容器渲染：不 panic，标题与滚动后的保存按钮都在界面树里
+    // 960×600 最小窗口：无字体也正常渲染首页与常驻提示，不 panic。
     let fonts = FontSet::default();
     let mut target = Offscreen::with_fonts(960.0, 600.0, 1.0, &fonts).unwrap();
     let mut ctx = Context::new(app.cpui_theme());
     frame_n(&mut ctx, &mut target, &mut app, 4);
-    assert!(app.stage == AppStage::FontGate);
-    assert!(all_text_contains(&ctx, "配置公文字体"));
-    assert!(
-        find_text_rect(&ctx, "保存并继续").is_some(),
-        "最小窗口下保存按钮应仍在可滚动内容中"
-    );
+    assert_eq!(app.screen, Screen::Home);
+    assert!(!app.font_state.is_available());
+    assert!(all_text_contains(&ctx, "项目库"));
+    assert!(all_text_contains(&ctx, "字体未配置"));
+    assert!(!all_text_contains(&ctx, "配置公文字体"));
     assert!(!fonts_toml.exists(), "验证失败不得写出 fonts.toml");
 }

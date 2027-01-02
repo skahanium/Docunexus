@@ -12,7 +12,7 @@ use dnx_app::library::{self, RegistryLoad};
 use dnx_app::ui::home;
 use dnx_app::ui::project_page;
 use dnx_app::ui::sidebar::ProjectWorkspace;
-use dnx_app::ui::{AppStage, DnxApp, Screen};
+use dnx_app::ui::{DnxApp, Screen};
 use dnx_font::{FontConfig, FontFaceIndices, LoadedFont};
 
 fn new_context_and_target(theme: Theme) -> (Context, Offscreen) {
@@ -205,7 +205,7 @@ fn no_project_renders_empty_state_with_two_entry_buttons() {
     let dir = TempDir::new("empty-state");
     let fonts_toml = write_valid_fonts(&dir);
     let mut app = DnxApp::new(dir.join("ui.toml"), fonts_toml, dir.join("templates"));
-    assert_eq!(app.stage, AppStage::Shell);
+    assert!(app.font_state.is_available());
     assert_eq!(app.screen, Screen::Home, "启动固定进入首页项目库");
     assert!(app.workspace.is_none(), "无 last_project 时工作区为空");
 
@@ -245,7 +245,7 @@ fn opening_project_with_three_docs_shows_two_titles_and_broken_entry_with_reason
     std::fs::write(&bad_attr, "doc-id = \n").unwrap();
 
     let mut app = DnxApp::new(settings.clone(), fonts_toml, outer.join("templates"));
-    assert_eq!(app.stage, AppStage::Shell);
+    assert!(app.font_state.is_available());
     assert_eq!(app.screen, Screen::Home, "启动固定进入首页");
     assert!(app.workspace.is_none());
 
@@ -391,7 +391,7 @@ fn last_project_pointing_to_missing_dir_shows_empty_state_without_crash() {
     save_settings(&settings_path, &settings).unwrap();
 
     let mut app = DnxApp::new(settings_path.clone(), fonts_toml, dir.join("templates"));
-    assert_eq!(app.stage, AppStage::Shell);
+    assert!(app.font_state.is_available());
     assert_eq!(app.screen, Screen::Home, "失效 last_project 也应进入首页");
     assert!(app.workspace.is_none(), "启动不再自动打开项目");
     assert!(

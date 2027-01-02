@@ -143,6 +143,8 @@ pub struct ProjectPageArgs<'a> {
     pub tokens: &'a Tokens,
     /// 界面字体种类。
     pub ui_fonts: UiFonts,
+    /// 当前字体状态问题（顶栏常驻提示，S5.8 §3.5）。
+    pub font_issue: Option<&'a crate::fonts::FontIssue>,
 }
 
 /// 项目页一帧的交互结果（由顶层转交导航 / 编排方法）。
@@ -166,6 +168,8 @@ pub struct ProjectPageOutcome {
     pub remove_clicked: bool,
     /// 左下角悬浮齿轮被点击（顶层打开全局设置悬浮面板，与“项目设置”区分）。
     pub global_settings_clicked: bool,
+    /// 顶栏常驻字体提示被点击（顶层打开设置 → 字体，S5.8 §3.5）。
+    pub font_settings_clicked: bool,
 }
 
 /// 渲染项目页：顶部返回项目库 / 项目名 / 新建公文 / 项目设置，头部说明、标签、文档数，
@@ -178,6 +182,7 @@ pub fn show_project_page(ui: &mut Ui<'_>, args: ProjectPageArgs<'_>) -> ProjectP
         mut attrs,
         tokens,
         ui_fonts,
+        font_issue,
     } = args;
     let ProjectPageState {
         rows,
@@ -221,6 +226,9 @@ pub fn show_project_page(ui: &mut Ui<'_>, args: ProjectPageArgs<'_>) -> ProjectP
                                 .font(ui_fonts.display)
                                 .truncate();
                             ui.spacer();
+                            if super::font_form::font_issue_badge(ui, font_issue) {
+                                outcome.font_settings_clicked = true;
+                            }
                             if button(ui, "新建公文", ButtonKind::Primary).clicked() {
                                 outcome.new_doc_clicked = true;
                             }

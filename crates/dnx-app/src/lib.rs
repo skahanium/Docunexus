@@ -15,6 +15,7 @@ pub mod attrs;
 pub mod autosave;
 pub mod draft;
 pub mod export;
+pub mod fonts;
 pub mod history;
 pub mod library;
 pub mod project;

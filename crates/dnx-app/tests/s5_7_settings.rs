@@ -12,8 +12,8 @@ use cpui::{Context, FontSet, Key, Offscreen, Theme};
 use dnx_app::library::{self, ProjectRegistry};
 use dnx_app::project;
 use dnx_app::settings::{AppSettings, ThemePreference, load_settings, save_settings};
-use dnx_app::ui::font_gate::Slot;
-use dnx_app::ui::{AppStage, DnxApp, Screen, SettingsOverlay, SettingsSection};
+use dnx_app::ui::font_form::Slot;
+use dnx_app::ui::{DnxApp, Screen, SettingsOverlay, SettingsSection};
 use dnx_doc::{DocMeta, ProjectMeta, save_doc_meta, save_project_meta};
 use dnx_font::{FontConfig, FontFaceIndices, LoadedFont, registered_names};
 
@@ -313,7 +313,7 @@ fn open_fixture_sized(tag: &str, start: StartAt, width: f32, height: f32) -> Fix
     library::save_registry(&library::registry_path(&settings), &registry).expect("写登记表");
 
     let mut app = DnxApp::new(settings.clone(), fonts_toml.clone(), templates.clone());
-    assert_eq!(app.stage, AppStage::Shell, "有效字体配置应直接进入外壳");
+    assert!(app.font_state.is_available(), "有效字体配置应可用");
     assert_eq!(app.screen, Screen::Home, "启动固定进入首页项目库");
     let (mut ctx, mut target) = new_context_and_target_sized(app.cpui_theme(), width, height);
     match start {
@@ -904,7 +904,7 @@ fn fonts_subpage_rechecks_saves_valid_and_rejects_invalid_path() {
     fx.open_settings_via_gear();
     fx.click_nav("字体");
     assert_eq!(fx.app.settings_overlay.section, SettingsSection::Fonts);
-    assert!(fx.app.font_validation_ok, "进入字体子页应重新检查并通过");
+    assert!(fx.app.font_state.is_available(), "进入字体子页应重新检查并通过");
     assert!(all_text_contains(&fx.ctx, "字体验证状态：通过"), "应显示通过状态");
     assert!(
         nodes(&fx.ctx)
@@ -926,7 +926,7 @@ fn fonts_subpage_rechecks_saves_valid_and_rejects_invalid_path() {
     assert!(fx.app.font_form.last_ok, "有效配置应保存成功：{:?}", fx.app.font_form.messages);
     let saved = dnx_doc::load_font_config(&fx.fonts_toml).unwrap();
     assert_eq!(saved.xiao_biao_song, copied, "fonts.toml 写入新路径");
-    assert!(fx.app.font_validation_ok);
+    assert!(fx.app.font_state.is_available());
     assert!(
         fx.app.editor.as_ref().unwrap().draft.compute_count > count_before,
         "保存成功后必须强制重算当前编辑器"
@@ -967,13 +967,13 @@ fn fonts_subpage_rechecks_saves_valid_and_rejects_invalid_path() {
         copied.to_string_lossy(),
         "进入字体子页应从 fonts.toml 重读已保存路径"
     );
-    assert!(fx.app.font_validation_ok);
+    assert!(fx.app.font_state.is_available());
 
     // 运行期删除字体文件后点“重新检查字体”：顶部状态显示未通过。
     std::fs::remove_file(&copied).unwrap();
     fx.click_panel_button_scrolled("重新检查字体");
     fx.frame(6);
-    assert!(!fx.app.font_validation_ok, "字体文件被删后重新检查应报未通过");
+    assert!(!fx.app.font_state.is_available(), "字体文件被删后重新检查应报未通过");
     assert!(
         all_text_contains(&fx.ctx, "字体验证状态") && !all_text_contains(&fx.ctx, "字体验证状态：通过"),
         "字体子页应显示未通过状态"

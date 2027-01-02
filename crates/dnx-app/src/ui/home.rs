@@ -44,6 +44,8 @@ pub struct HomeOutcome {
     pub submit_new_project: bool,
     /// 左下角悬浮齿轮被点击（顶层打开设置悬浮面板）。
     pub settings_clicked: bool,
+    /// 顶栏常驻字体提示被点击（顶层打开设置 → 字体，S5.8 §3.5）。
+    pub font_settings_clicked: bool,
 }
 
 /// 一个标签及其项目数（标签视图与筛选 chips 共用）。
@@ -219,6 +221,7 @@ pub fn show_home(
     library: &mut LibraryUi,
     tokens: &Tokens,
     ui_fonts: UiFonts,
+    font_issue: Option<&crate::fonts::FontIssue>,
 ) -> HomeOutcome {
     let mut outcome = HomeOutcome::default();
     let tag_groups = collect_tags(&library.summaries);
@@ -257,6 +260,9 @@ pub fn show_home(
                             }
                         }
                         ui.spacer();
+                        if super::font_form::font_issue_badge(ui, font_issue) {
+                            outcome.font_settings_clicked = true;
+                        }
                         ui.text_input(&mut library.search)
                             .placeholder("搜索项目名、说明或标签")
                             .aria_label("搜索项目")

@@ -6,8 +6,7 @@ use std::time::{Instant, SystemTime};
 use cpui::{App, FileDialog, Options, Ui, Window};
 use dnx_core::{Spec, Template};
 use dnx_doc::{
-    load_font_config, load_fonts, load_project_meta, load_template, template_path, to_spec,
-    validate_template,
+    load_project_meta, load_template, template_path, to_spec, validate_template,
 };
 use dnx_font::FontSet;
 use dnx_vcs::{ObjectId, Repository};
@@ -15,6 +14,7 @@ use dnx_vcs::{ObjectId, Repository};
 use crate::attrs::{self, FlushOutcome, ProjectAttrs};
 use crate::autosave::SaveError;
 use crate::draft::EditorSession;
+use crate::fonts::FontState;
 use crate::export::{ExportError, ExportInputs, ExportOutcome, TemplateChoice, VersionExportInputs, TemplateForm};
 use crate::history::{self, HistoryError, HistoryRequest, HistorySnapshot, PendingOp};
 use crate::library::{self, ProjectSummary, RegistryLoad};
@@ -26,7 +26,7 @@ pub mod editor_screen;
 // 界面层的导出对话框（`export`）与编排层的导出（`crate::export`）同名不同层：
 // 本模块里的 `export::` 指界面层，编排层一律写全路径 `crate::export::`。
 pub mod export;
-pub mod font_gate;
+pub mod font_form;
 pub mod history_panel;
 pub mod home;
 pub mod inspector;
@@ -37,7 +37,7 @@ pub mod sidebar;
 pub mod theme;
 
 use export::{ExportRequest, ExportUi, TemplateOption};
-use font_gate::FontSetupForm;
+use font_form::FontSetupForm;
 pub use settings_panel::{SettingsOverlay, SettingsSection};
 use shell::ShellState;
 use sidebar::{ProjectWorkspace, SidebarState};
@@ -45,15 +45,6 @@ use theme::{
     UiFonts, appearance_for, app_font_set, cpui_theme, WINDOW_HEIGHT, WINDOW_MIN_HEIGHT,
     WINDOW_MIN_WIDTH, WINDOW_WIDTH,
 };
-
-/// 当前启动阶段：字体门禁页或应用外壳。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AppStage {
-    /// 字体配置未配齐或未通过验证，停在字体配置页（C-64）。
-    FontGate,
-    /// 字体已验证通过，进入外壳。
-    Shell,
-}
 
 /// 顶层屏幕（S5.3 §3.1）：首页项目库、项目页、写作页（过渡期由旧外壳承载）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,9 +132,7 @@ pub struct DnxApp {
     pub editor_fonts: Option<FontSet>,
     /// 设置悬浮面板“模板库”子页的界面状态（S4.8 §3.3 §3.4；S5.7 迁入悬浮面板）。
     pub templates_ui: inspector::TemplatesUi,
-    /// 当前阶段。
-    pub stage: AppStage,
-    /// 当前顶层屏幕（字体门禁通过后固定从首页开始；`last_project` 不自动打开项目）。
+    /// 当前顶层屏幕（S5.8 起启动固定从首页开始，不受字体配置影响；`last_project` 不自动打开项目）。
     pub screen: Screen,
     /// 首页项目库的会话状态与摘要缓存。
     pub library: LibraryUi,
@@ -161,18 +150,15 @@ pub struct DnxApp {
     pub sidebar_state: SidebarState,
     /// 当前打开的项目工作区（`None` 表示空态）。
     pub workspace: Option<ProjectWorkspace>,
-    /// 启动时加载成功的公文字体集（S4.3 起供编辑区校验用；不随公文切换重新读字体文件）。
-    pub fonts: Option<FontSet>,
+    /// 当前公文字体状态（S5.8 §3.1：统一取代旧的 `fonts` / 字体验证状态 / 布尔值三处状态；
+    /// 只用于界面提示与编辑器校验参数，导出是否放行仍以每次读盘为准）。
+    pub font_state: FontState,
     /// cpui 窗口渲染字体种类（界面 / 展示 / 编辑区；与 `run()` 的 `Options::fonts` 同源）。
     ui_fonts: UiFonts,
     /// 当前公文的编辑会话（`None` 表示未选中或打开失败）。
     pub editor: Option<EditorSession>,
     /// 当前项目的项目级属性草稿与自动保存（S4.5；`None` 表示未打开项目）。
     pub project_attrs: Option<ProjectAttrs>,
-    /// 设置字体子页顶部的字体验证状态文字（每次进入字体子页或用“重新检查字体”时经 `load_fonts` 更新）。
-    pub font_validation_status: String,
-    /// 当前字体验证状态是否通过。
-    pub font_validation_ok: bool,
     /// 主题切换写 `ui.toml` 失败时显示的提示（“主题选择未能保存…”）。
     pub theme_save_warning: Option<String>,
     /// 最近一次属性备份导出 / 恢复成功的提示。
@@ -213,7 +199,9 @@ pub struct DnxApp {
 }
 
 impl DnxApp {
-    /// 用显式路径构造应用状态并执行启动门禁（`main.rs` 与离屏测试共用同一条路径）。
+    /// 用显式路径构造应用状态（`main.rs` 与离屏测试共用同一条路径）。
+    ///
+    /// S5.8：不再有字体启动门禁；字体配置缺失/异常只记入 [`FontState`]，始终进入首页。
     pub fn new(settings_path: PathBuf, fonts_toml_path: PathBuf, template_dir: PathBuf) -> Self {
         let (settings, config_notice) = match load_settings(&settings_path) {
             Ok(s) => (s, None),
@@ -221,57 +209,13 @@ impl DnxApp {
             Err(err) => (AppSettings::default(), Some(err.to_string())),
         };
 
-        // 字体门禁（C-64）：load_font_config + load_fonts 任一步失败都进入字体配置页。
-        // 成功时把 FontSet 留在状态里，S4.3 的编辑区校验直接使用，不随公文切换重新读字体。
-        let (stage, font_form, fonts) = match load_font_config(&fonts_toml_path) {
-            Ok(config) => match load_fonts(&config) {
-                Ok(set) => (
-                    AppStage::Shell,
-                    FontSetupForm::from_config_file(&fonts_toml_path),
-                    Some(set),
-                ),
-                Err(diags) => {
-                    let mut form = FontSetupForm::load_from_config_form(&config);
-                    form.last_ok = false;
-                    form.messages = diags
-                        .into_iter()
-                        .map(|d| format!("字体加载失败：{}", d.message))
-                        .collect();
-                    form.messages.insert(
-                        0,
-                        format!(
-                            "字体配置 {} 未通过验证，请检查路径与字体文件：",
-                            fonts_toml_path.display()
-                        ),
-                    );
-                    (AppStage::FontGate, form, None)
-                }
-            },
-            Err(err) => {
-                let mut form = FontSetupForm::empty();
-                form.last_ok = false;
-                form.messages.push(format!(
-                    "字体配置尚未就绪：{err}（配置文件路径：{}）",
-                    fonts_toml_path.display()
-                ));
-                (AppStage::FontGate, form, None)
-            }
-        };
-
+        // 字体状态只记录、不阻断（S5.8 §3.1）：读取失败写入 `font_state`，启动屏幕不受影响。
+        let font_state = FontState::load(&fonts_toml_path);
+        let font_form = FontSetupForm::from_config_file(&fonts_toml_path);
         let current_template = crate::export::resolve_template(
             settings.default_template.as_deref(),
             &template_dir,
         );
-        let font_check: Result<(), String> = match load_font_config(&fonts_toml_path) {
-            Ok(cfg) => load_fonts(&cfg)
-                .map(|_| ())
-                .map_err(|diags| diags.into_iter().next().map(|d| d.message).unwrap_or_else(|| "字体加载失败".to_owned())),
-            Err(err) => Err(err.to_string()),
-        };
-        let (font_validation_status, font_validation_ok) = match font_check {
-            Ok(()) => ("通过（当前字体配置与字体文件均可加载）".to_owned(), true),
-            Err(reason) => (reason, false),
-        };
         let mut app = Self {
             settings_path,
             fonts_toml_path,
@@ -281,7 +225,6 @@ impl DnxApp {
             editor_fonts: None,
             templates_ui: inspector::TemplatesUi::default(),
             settings,
-            stage,
             screen: Screen::Home,
             library: LibraryUi::default(),
             project_page: project_page::ProjectPageState::default(),
@@ -291,12 +234,10 @@ impl DnxApp {
             shell: ShellState::default(),
             sidebar_state: SidebarState::default(),
             workspace: None,
-            fonts,
+            font_state,
             ui_fonts: UiFonts::default(),
             editor: None,
             project_attrs: None,
-            font_validation_status,
-            font_validation_ok,
             theme_save_warning: None,
             backup_message: None,
             backup_error: None,
@@ -318,16 +259,14 @@ impl DnxApp {
             config_notice_dialog_opened: false,
         };
 
-        // 字体门禁通过后固定进入首页项目库：按 S5.1 规则做一次 last_project 迁移并读取摘要，
+        // 固定进入首页项目库：按 S5.1 规则做一次 last_project 迁移并读取摘要，
         // 不再自动打开上次项目或写作页（S5.3 §3.1、§3.4）。
         app.apply_template_selection();
-        if app.stage == AppStage::Shell {
-            app.enter_home_after_startup();
-        }
+        app.enter_home_after_startup();
         app
     }
 
-    /// 字体门禁通过后的启动收尾：固定进入首页项目库；迁移 `last_project`（仅登记表缺失时）
+    /// 启动收尾：固定进入首页项目库；迁移 `last_project`（仅登记表缺失时）
     /// 并读取首页摘要。`last_project` 只保留作“上次打开”标记。
     fn enter_home_after_startup(&mut self) {
         self.screen = Screen::Home;
@@ -1043,6 +982,7 @@ impl DnxApp {
         self.history_ui.selected = None;
         self.history_ui.diff = None;
         self.history_ui.diff_error = None;
+        self.history_ui.export_font_block = None;
         self.writing_ui.clear_history_cache();
     }
 
@@ -1059,14 +999,30 @@ impl DnxApp {
             HistoryRequest::DeleteTag { name } => self.do_delete_tag(name),
             HistoryRequest::Rollback { commit, force } => self.do_rollback(commit, force),
             HistoryRequest::Purge { delete_workspace } => self.do_purge(delete_workspace),
-            HistoryRequest::ExportVersion { commit } => {
-                // 先弹保存路径对话框；选好之后才检出历史版本并导出（S4.7 §3.4）。
-                self.pending_version_save = Some(commit);
+            HistoryRequest::ExportVersion { commit } => self.begin_version_export(commit),
+            HistoryRequest::OpenFontSettings => {
+                // 历史面板“去配置字体”：关闭历史面板，由顶层打开设置 → 字体（S5.8 §3.4）。
+                self.writing_ui.close_history_panel();
+                self.history_ui.export_font_block = None;
+                self.open_settings_at(SettingsSection::Fonts);
             }
             HistoryRequest::LoadFullText => self.load_full_text(),
             HistoryRequest::RemoveLockAndRetry => self.do_remove_lock_and_retry(),
             HistoryRequest::Refresh => self.history_dirty = true,
         }
+    }
+
+    /// 历史版本另存的预检与启动（S5.8 §3.4）：在设置 `pending_version_save`（弹保存路径
+    /// 对话框）**之前**读盘检查字体配置；阻塞时把原因写进历史面板消息并提供“去配置字体”，
+    /// 不弹保存框、不检出历史版本。
+    fn begin_version_export(&mut self, commit: ObjectId) {
+        if let Some(reason) = crate::export::font_block_reason(&self.fonts_toml_path) {
+            self.history_ui.message = Some(reason.clone());
+            self.history_ui.export_font_block = Some(reason);
+            return;
+        }
+        self.history_ui.export_font_block = None;
+        self.pending_version_save = Some(commit);
     }
 
     /// 选中一条提交：加载/刷新 diff、重置全文缓存并打开历史悬浮面板（只读，不加锁）。
@@ -1384,9 +1340,15 @@ impl DnxApp {
     /// 把 `current_template` 应用到编辑器实时校验（`Spec` + 覆盖后的 `FontSet`）：
     /// 模板不合法时回落内置默认模板；模板切换强制下一次重算（《界面与交互规范》§3）。
     pub fn apply_template_selection(&mut self) {
-        let Some(base_fonts) = self.fonts.as_ref() else {
+        let Some(base_fonts) = self.font_state.fonts() else {
+            // 无可用字体：实时校验用内置标准参数、不引入替代字体集；仍要让切换模板与
+            // 属性保存后的失效路径生效（S5.8 §3.2），编辑器按当前缓冲区重算非字体校验。
             self.editor_spec = Spec::standard();
             self.editor_fonts = None;
+            if let Some(session) = self.editor.as_mut() {
+                session.draft.set_spec(Spec::standard());
+                session.draft.invalidate();
+            }
             return;
         };
         let template: Template = match &self.current_template {
@@ -1735,6 +1697,12 @@ impl DnxApp {
                 self.apply_template_selection();
                 self.refresh_export_check();
             }
+            ExportRequest::OpenFontSettings => {
+                // 导出对话框“去配置字体”：关闭导出对话框并由顶层打开设置 → 字体（S5.8 §3.4）。
+                self.export_ui.message = None;
+                self.export_ui.close_requested = true;
+                self.open_settings_at(SettingsSection::Fonts);
+            }
             ExportRequest::Export => {
                 // 再跑一次校验（对话框开着时正文可能又变了）：先落盘再校验，通过才选路径。
                 let Some(inputs) = self.export_inputs() else {
@@ -1807,6 +1775,14 @@ impl DnxApp {
             let reason = format!("保存失败，未另存历史版本：{err}");
             self.history_ui.message = Some(reason.clone());
             self.sidebar_state.status_bar = reason;
+            return;
+        }
+        // 拿到目标路径后再防御一次（S5.8 §3.4）：字体在弹框期间失效时不检出、不写文件。
+        if let Some(reason) = crate::export::font_block_reason(&self.fonts_toml_path) {
+            self.history_ui.message = Some(reason.clone());
+            self.history_ui.export_font_block = Some(reason);
+            self.sidebar_state.status_bar =
+                "字体配置不可用，未另存历史版本；请到设置 → 字体配置 处理。".to_owned();
             return;
         }
         let inputs = VersionExportInputs {
@@ -1901,55 +1877,42 @@ impl DnxApp {
         self.ui_fonts
     }
 
-    /// 重新检查当前 `fonts.toml` 与字体文件是否仍可加载（S4.9 §3.1 顶部状态）。
+    /// 重新检查当前 `fonts.toml` 与字体文件是否仍可加载（S4.9 §3.1 顶部状态；S5.8 §3.1）。
+    ///
+    /// 更新 [`FontState`] 并联动编辑器：由通过变失败时清空有效字体缓存并作废编辑器字体
+    /// 相关校验；由失败变通过时按当前模板重新应用字体覆盖并强制重算。字体文件的运行期
+    /// 变化只在本次检查或下一次导出（读盘）时被发现。
     pub fn recheck_fonts_status(&mut self) {
-        let result: Result<(), String> = match load_font_config(&self.fonts_toml_path) {
-            Ok(cfg) => load_fonts(&cfg)
-                .map(|_| ())
-                .map_err(|diags| {
-                    diags
-                        .into_iter()
-                        .map(|d| d.message)
-                        .collect::<Vec<_>>()
-                        .join("；")
-                }),
-            Err(err) => Err(err.to_string()),
-        };
-        match result {
-            Ok(()) => {
-                self.font_validation_status = "通过（当前字体配置与字体文件均可加载）".to_owned();
-                self.font_validation_ok = true;
-            }
-            Err(reason) => {
-                self.font_validation_status = reason;
-                self.font_validation_ok = false;
-            }
+        self.font_state = FontState::load(&self.fonts_toml_path);
+        if self.font_state.is_available() {
+            self.history_ui.export_font_block = None;
+        }
+        self.apply_template_selection();
+        if let Some(session) = self.editor.as_mut() {
+            session.draft.invalidate();
         }
     }
 
-    /// 设置悬浮面板字体表单保存成功后（S4.9 §3.1、S5.7 §3.4）：从磁盘重读 `FontSet`、刷新有效字体重叠缓存，
-    /// 并强制编辑器草稿重算（缺字检查依赖字体集），已打开的公文无需重开。
+    /// 设置悬浮面板字体表单保存成功后（S4.9 §3.1、S5.7 §3.4、S5.8 §3.1）：从磁盘重读字体
+    /// 状态；成功时刷新 `editor_fonts`、应用模板字体覆盖、作废并重算编辑器缓存；失败时把
+    /// 状态置为字体配置异常，绝不继续使用旧的 `FontSet`。
     pub fn reload_fonts_after_settings_save(&mut self) {
-        let loaded = load_font_config(&self.fonts_toml_path)
-            .ok()
-            .and_then(|cfg| load_fonts(&cfg).ok());
-        match loaded {
-            Some(set) => {
-                self.fonts = Some(set);
-                self.apply_template_selection();
-                if let Some(session) = self.editor.as_mut() {
-                    session.draft.invalidate();
-                }
-                self.recheck_fonts_status();
-                self.sidebar_state.status_bar =
-                    "字体配置已保存并生效（已打开的公文实时重算校验）".to_owned();
-            }
-            None => {
-                self.recheck_fonts_status();
-                self.sidebar_state.status_bar =
-                    "字体配置已写盘，但重新加载字体集失败，请检查配置。".to_owned();
-            }
+        self.font_state = FontState::load(&self.fonts_toml_path);
+        let available = self.font_state.is_available();
+        if available {
+            self.history_ui.export_font_block = None;
         }
+        // 可用时按当前模板刷新 `editor_fonts`；不可用时由 `apply_template_selection` 清空
+        // `editor_fonts` 并回到标准参数（不会沿用旧字体集）。
+        self.apply_template_selection();
+        if let Some(session) = self.editor.as_mut() {
+            session.draft.invalidate();
+        }
+        self.sidebar_state.status_bar = if available {
+            "字体配置已保存并生效（已打开的公文实时重算校验）".to_owned()
+        } else {
+            "字体配置已写盘，但重新加载字体集失败，请检查配置。".to_owned()
+        };
     }
 
     /// 处理设置页发起的导出备份文件对话框回调：`export_meta_backup`（C-65）。
@@ -2121,8 +2084,7 @@ impl DnxApp {
             theme_pref: self.settings.theme,
             font_form: &mut self.font_form,
             fonts_toml: &self.fonts_toml_path,
-            font_status: &self.font_validation_status,
-            font_status_ok: self.font_validation_ok,
+            font_state: &self.font_state,
             theme_save_warning: self.theme_save_warning.as_deref(),
             backup_message: self.backup_message.as_deref(),
             backup_error: self.backup_error.as_deref(),
@@ -2229,7 +2191,13 @@ impl DnxApp {
 
     /// 渲染首页项目库（S5.3 §3.2）：界面结果转交导航/编排方法，并处理首页的文件对话框回调。
     pub(crate) fn show_home_screen(&mut self, ui: &mut Ui<'_>, tokens: &theme::Tokens) {
-        let outcome = home::show_home(ui, &mut self.library, tokens, self.ui_fonts);
+        let outcome = home::show_home(
+            ui,
+            &mut self.library,
+            tokens,
+            self.ui_fonts,
+            self.font_state.issue(),
+        );
         if let Some(key) = outcome.folder_request {
             let title = match key {
                 home::OPEN_EXISTING_DIALOG_KEY => "打开已有项目",
@@ -2262,6 +2230,9 @@ impl DnxApp {
         if outcome.settings_clicked {
             self.open_settings_at(SettingsSection::General);
         }
+        if outcome.font_settings_clicked {
+            self.open_settings_at(SettingsSection::Fonts);
+        }
     }
 
     /// 渲染项目页（S5.4 §3.1 ~ §3.4）：完整项目头部与公文列表、新建公文、项目设置对话框
@@ -2286,6 +2257,7 @@ impl DnxApp {
                 attrs: self.project_attrs.as_mut(),
                 tokens,
                 ui_fonts: self.ui_fonts,
+                font_issue: self.font_state.issue(),
             },
         );
         if outcome.back_clicked {
@@ -2314,6 +2286,9 @@ impl DnxApp {
             }
             if outcome.global_settings_clicked {
                 self.open_settings_at(SettingsSection::General);
+            }
+            if outcome.font_settings_clicked {
+                self.open_settings_at(SettingsSection::Fonts);
             }
             if outcome.close_settings_clicked {
                 match self.flush() {
@@ -2423,7 +2398,8 @@ impl DnxApp {
                 ui_fonts,
                 workspace: &mut self.workspace,
                 sidebar: &mut self.sidebar_state,
-                fonts: self.editor_fonts.as_ref().or(self.fonts.as_ref()),
+                fonts: self.editor_fonts.as_ref().or(self.font_state.fonts()),
+                font_issue: self.font_state.issue(),
                 editor: &mut self.editor,
                 editor_ui: &mut self.editor_ui,
                 project_attrs: &mut self.project_attrs,
@@ -2450,6 +2426,9 @@ impl DnxApp {
         }
         if outcome.open_settings_clicked {
             self.open_settings_at(SettingsSection::General);
+        }
+        if outcome.font_settings_clicked {
+            self.open_settings_at(SettingsSection::Fonts);
         }
         if outcome.commit_clicked {
             ui.open_dialog(inspector::COMMIT_DIALOG_KEY);
@@ -2563,7 +2542,6 @@ impl App for DnxApp {
         ui.set_theme(self.cpui_theme());
         ui.set_appearance(appearance_for(self.settings.theme));
         let tokens = theme::Tokens::for_preference(self.settings.theme);
-        let ui_fonts = self.ui_fonts;
 
         // 配置损坏对话框（首次打开一次；关闭后不再反复弹出）。
         if self.config_notice.is_some() && !self.config_notice_dialog_opened {
@@ -2588,35 +2566,8 @@ impl App for DnxApp {
             self.config_notice = None;
         }
 
-        match self.stage {
-            AppStage::FontGate => {
-                if self
-                    .font_form
-                    .show_gate(ui, &self.fonts_toml_path, &tokens, ui_fonts)
-                {
-                    // 门禁通过后重新加载字体集并保存在状态里（C-64；之后只在字体配置保存后重载）。
-                    let loaded = load_font_config(&self.fonts_toml_path)
-                        .ok()
-                        .and_then(|config| load_fonts(&config).ok());
-                    match loaded {
-                        Some(set) => {
-                            self.fonts = Some(set);
-                            self.apply_template_selection();
-                            self.stage = AppStage::Shell;
-                            self.enter_home_after_startup();
-                        }
-                        None => {
-                            self.font_form.messages.push(
-                                "字体配置已保存，但重新加载字体集失败，请检查配置文件。".to_owned(),
-                            );
-                        }
-                    }
-                }
-            }
-            AppStage::Shell => {
-                shell::show_screen(self, ui, &tokens);
-            }
-        }
+        // S5.7/S5.8：不再有字体启动门禁页，所有屏与设置悬浮面板统一由外壳分发。
+        shell::show_screen(self, ui, &tokens);
     }
 
     /// 关窗请求（S4.4 §3.6、S4.5 §3.4）：先把正文与两类属性未落盘的改动同步落盘；

@@ -11,7 +11,7 @@ use cpui::{Context, FontSet, Key, Offscreen, Theme};
 use dnx_app::autosave::SaveState;
 use dnx_app::project;
 use dnx_app::ui::editor_screen::{LeftPanel, WritingUi};
-use dnx_app::ui::{AppStage, DnxApp, Screen, SettingsSection};
+use dnx_app::ui::{DnxApp, Screen, SettingsSection};
 use dnx_doc::{ProjectMeta, save_project_meta};
 use dnx_font::{FontConfig, FontFaceIndices, LoadedFont, registered_names};
 
@@ -291,7 +291,7 @@ fn open_fixture_sized(tag: &str, docs: &[(&str, &str)], width: f32, height: f32)
         ids.push(id);
     }
     let mut app = DnxApp::new(settings, fonts_toml, dir.join("templates"));
-    assert_eq!(app.stage, AppStage::Shell);
+    assert!(app.font_state.is_available());
     let (mut ctx, mut target) = new_context_and_target_sized(app.cpui_theme(), width, height);
     app.open_project_from_library(&root).expect("打开项目");
     let first = ids[0].clone();

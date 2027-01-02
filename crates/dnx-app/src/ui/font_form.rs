@@ -1,6 +1,7 @@
-//! 字体配置表单与首次启动门禁页（《界面与交互规范》§7、C-18 / C-19 / C-64）。
+//! 公文字体配置表单（《界面与交互规范》§7、C-18 / C-19 / C-64）。
 //!
-//! 表单做成独立组件 [`FontSetupForm`]，门禁页用 `show_form`；S5.7 设置悬浮面板字体子页用 `show_compact_form` 复用。
+//! 表单做成独立组件 [`FontSetupForm`]；S5.8 移除启动门禁页后，只在设置悬浮面板的
+//! “字体”子页用 `show_compact_form` 渲染。
 //! 六个槽按固定顺序排列；只在字体文件是含多个 face 的集合时显示 face 下拉。
 
 use std::path::{Path, PathBuf};
@@ -9,9 +10,11 @@ use cpui::{FileDialog, Ui};
 use dnx_doc::{load_font_config, load_fonts, save_font_config};
 use dnx_font::{FontConfig, FontFaceIndices, LoadedFont};
 
+use crate::fonts::FontIssue;
+
 use super::theme::{
-    CONTROL_HEIGHT, FACE_SELECT_WIDTH, FONT_LABEL_WIDTH, RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
-    TEXT_BODY, TEXT_CAPTION, TEXT_META, TEXT_SECTION, TEXT_TITLE, Tokens, UiFonts,
+    CONTROL_HEIGHT, FACE_SELECT_WIDTH, FONT_LABEL_WIDTH, RADIUS_MD, SPACE_1, SPACE_2, SPACE_3,
+    TEXT_BODY, TEXT_CAPTION, TEXT_SECTION, Tokens,
 };
 
 /// 六个字体槽的内部标识（与 `fonts.toml` 键名一致）。
@@ -145,7 +148,7 @@ impl FontSetupForm {
         form
     }
 
-    /// 用 `FontConfig` 填充表单字段（门禁页与设置悬浮面板字体子页编辑现有配置时也调用）。
+    /// 用 `FontConfig` 填充表单字段（设置悬浮面板字体子页编辑现有配置时调用）。
     pub fn load_from_config(&mut self, config: &FontConfig) {
         for slot in Slot::ALL {
             let (path, idx) = Slot::from_config_slot(config, slot);
@@ -305,68 +308,9 @@ impl FontSetupForm {
         }
     }
 
-    /// 渲染完整门禁页（铺满窗口可纵向滚动：最小窗口 600 高或验证失败消息较多时仍可看到
-    /// 全部字段与验证结果；800 高首屏即可看到全部输入与保存按钮）。
-    pub fn show_gate(
-        &mut self,
-        ui: &mut Ui<'_>,
-        fonts_toml: &Path,
-        tokens: &Tokens,
-        ui_fonts: UiFonts,
-    ) -> bool {
-        let mut saved = false;
-        ui.scroll()
-            .w_fill()
-            .h_fill()
-            .bg(tokens.bg_window)
-            .children(|ui| {
-                ui.column()
-                    .w_fill()
-                    .p(SPACE_4)
-                    .gap(SPACE_2)
-                    .children(|ui| {
-                        ui.text("配置公文字体")
-                            .text_size(TEXT_TITLE)
-                            .text_color(tokens.text)
-                            .font(ui_fonts.display);
-                        ui.text(
-                            "Docunexus 不内置、也不分发公文字体（C-18）。首次使用必须配置五个排版角色对应的本机字体文件，全部验证通过后才能进入项目。",
-                        )
-                        .text_size(TEXT_META)
-                        .text_color(tokens.text);
-                        ui.text(
-                            "用途：小标宋—标题；仿宋—正文与落款；黑体—一级标题；楷体—二级标题；宋体—页码；扩展 B 只参与缺字判定。",
-                        )
-                        .text_size(TEXT_CAPTION)
-                        .text_color(tokens.text_muted);
-                        ui.text(
-                            "示例提示（GB/T 严格口径，仅作参考、不替你填入）：方正小标宋简体.ttf / 仿宋_GB2312.ttf / simhei.ttf / 楷体_GB2312.ttf / simsun.ttc（系统或当前用户 Fonts 目录）。",
-                        )
-                        .text_size(TEXT_CAPTION)
-                        .text_color(tokens.text_muted);
-
-                        self.show_form(ui, fonts_toml, tokens, "font-gate", "保存并继续", &mut saved);
-                    });
-            });
-        saved
-    }
-
-    /// 可复用的表单主体（S4.1 门禁页原样调用，按钮文字传“保存并继续”）。
-    pub fn show_form(
-        &mut self,
-        ui: &mut Ui<'_>,
-        fonts_toml: &Path,
-        tokens: &Tokens,
-        key_prefix: &str,
-        button_label: &str,
-        saved_out: &mut bool,
-    ) {
-        self.show_form_inner(ui, fonts_toml, tokens, (key_prefix, button_label, saved_out), false);
-    }
-
-    /// 设置悬浮面板字体子页用的紧凑版式（S4.9 §3.1、S5.7 §3.4）：与门禁页**同一个
-    /// `FontSetupForm` 实例**、同一套 `verify_and_save` / `load_fonts` 验证与消息，只把标签列
-    /// 改为上下排布以适配面板内容区宽度。
+    /// 设置悬浮面板字体子页用的紧凑版式（S4.9 §3.1、S5.7 §3.4、S5.8 §3.5）：与
+    /// `FontSetupForm` 共用同一套 `verify_and_save` / `load_fonts` 验证与消息，标签列
+    /// 上下排布以适配面板内容区宽度。
     pub fn show_compact_form(
         &mut self,
         ui: &mut Ui<'_>,
@@ -538,6 +482,20 @@ impl FontSetupForm {
                 });
         }
     }
+}
+
+/// 顶栏常驻字体提示（S5.8 §3.5）：字体不可用时显示紧凑按钮“字体未配置”/“字体配置异常”，
+/// 点击返回 `true`（由顶层打开设置 → 字体）。字体可用时不渲染任何内容（返回 `false`）。
+pub fn font_issue_badge(ui: &mut Ui<'_>, font_issue: Option<&FontIssue>) -> bool {
+    let Some(issue) = font_issue else {
+        return false;
+    };
+    let label = issue.badge_text();
+    ui.button(label)
+        .small()
+        .aria_label(label)
+        .tooltip("打开设置 → 字体")
+        .clicked()
 }
 
 fn slot_index(slot: Slot) -> usize {

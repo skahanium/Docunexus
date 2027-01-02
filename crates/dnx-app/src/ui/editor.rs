@@ -23,6 +23,7 @@ use super::theme::{
     TEXT_CAPTION, Tokens,
 };
 use crate::draft::EditorSession;
+use crate::fonts::FontIssue;
 
 /// 编辑器一帧的结果（测试与后续步骤可观察）。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -464,7 +465,8 @@ fn show_find_bar(ui: &mut Ui<'_>, find: &mut FindState, tokens: &Tokens) -> Find
 pub fn show_editor(
     ui: &mut Ui<'_>,
     session: &mut EditorSession,
-    fonts: &FontSet,
+    fonts: Option<&FontSet>,
+    font_issue: Option<&FontIssue>,
     editor_ui: &mut EditorUi,
     tokens: &Tokens,
 ) -> EditorOutcome {
@@ -648,10 +650,12 @@ pub fn show_editor(
         session.selection = Some(selection.range());
     }
 
-    // 11. 底部校验状态栏（text_caption）：错误 N · 警告 M · 首条诊断消息 / 无校验问题。
+    // 11. 底部校验状态栏（text_caption）：字体可用时显示错误/警告计数与首条诊断；
+    //     字体不可用时以“字体未配置/字体配置异常：缺字检查未启用”开头（S5.8 §3.2）。
+    let status_text = session.draft.status_text_with_font(font_issue);
     let status_color = if session.draft.error_count() > 0 {
         tokens.error
-    } else if session.draft.warning_count() > 0 {
+    } else if session.draft.warning_count() > 0 || font_issue.is_some() {
         tokens.warning
     } else {
         tokens.text_muted
@@ -661,7 +665,7 @@ pub fn show_editor(
         .pt(SPACE_2)
         .px(SPACE_3)
         .children(|ui| {
-            ui.text(session.draft.status_text())
+            ui.text(status_text)
                 .text_size(TEXT_CAPTION)
                 .text_color(status_color);
         });

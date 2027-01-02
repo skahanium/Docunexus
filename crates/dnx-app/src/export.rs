@@ -881,6 +881,9 @@ pub struct ExportCheck {
     pub warning_count: usize,
     /// 是否可以导出（无 error、无模板错误、输入齐全）。
     pub can_export: bool,
+    /// 字体配置缺失/读不出/解析失败或字体文件加载失败（S5.8 §3.3）：硬拒绝导出，
+    /// 导出对话框据此显示“去配置字体”入口；与其余错误一起一次报全。
+    pub font_blocked: bool,
 }
 
 /// 导出失败的原因：不是“校验不通过”，而是根本没法跑完串联。
@@ -888,7 +891,7 @@ pub struct ExportCheck {
 pub enum ExportError {
     /// 动手前落盘失败（正文或属性没写下去）。
     Save(SaveError),
-    /// 读不出输入文件（正文、字体配置）。
+    /// 读不出输入文件（正文等其他输入；字体配置失败不转本错误，见 `ExportCheck::font_blocked`）。
     Read {
         /// 出错的文件。
         path: PathBuf,
@@ -1060,6 +1063,71 @@ fn error_diagnostic(span: Option<Span>, message: String) -> Diagnostic {
     }
 }
 
+/// 字体预检失败的阻塞信息（与 [`prepare`] 的字体段共用同一套读盘逻辑）。
+struct FontBlock {
+    /// 面向作者的一句话阻塞原因（历史面板消息 / 导出对话框提示）。
+    summary: String,
+    /// 逐条诊断（导出对话框“一次报全”用）。
+    diagnostics: Vec<Diagnostic>,
+}
+
+/// 读盘加载公文字体（每次调用都重新读 `fonts.toml` 与字体文件，不缓存、不读内存快照）：
+/// - `fonts.toml` 缺失、读不出或解析失败：转成一条带路径与“到设置 → 字体配置”提示的 error 诊断；
+/// - 配置可解析但字体文件加载失败：沿用 `load_fonts` 的逐条诊断。
+fn load_export_fonts(fonts_toml: &Path) -> Result<dnx_font::FontSet, FontBlock> {
+    let config = match load_font_config(fonts_toml) {
+        Ok(config) => config,
+        Err(err) => {
+            let summary = if fonts_toml.exists() {
+                format!(
+                    "字体配置无法读取或解析失败：{}（{err}）。请到设置 → 字体配置 检查并保存字体配置后再导出。",
+                    fonts_toml.display()
+                )
+            } else {
+                format!(
+                    "字体配置缺失：找不到 {}。请到设置 → 字体配置 填写并保存字体配置后再导出。",
+                    fonts_toml.display()
+                )
+            };
+            return Err(FontBlock {
+                diagnostics: vec![error_diagnostic(None, summary.clone())],
+                summary,
+            });
+        }
+    };
+    match load_fonts(&config) {
+        Ok(set) => Ok(set),
+        Err(diagnostics) => {
+            let reasons = diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.message.clone())
+                .collect::<Vec<_>>()
+                .join("；");
+            let reasons = if reasons.is_empty() {
+                "字体文件加载失败".to_owned()
+            } else {
+                reasons
+            };
+            let summary = format!(
+                "字体配置异常：{reasons}。请到设置 → 字体配置 检查并保存字体配置后再导出。"
+            );
+            Err(FontBlock {
+                summary,
+                diagnostics,
+            })
+        }
+    }
+}
+
+/// 字体配置预检（S5.8 §3.3）：字体配置缺失/读不出/解析失败或字体文件加载失败时返回
+/// 阻塞原因；字体可用时返回 `None`。**每次读磁盘**，不读内存里的 `FontState`。
+pub fn font_block_reason(fonts_toml: &Path) -> Option<String> {
+    match load_export_fonts(fonts_toml) {
+        Ok(_) => None,
+        Err(block) => Some(block.summary),
+    }
+}
+
 /// 跑完串联的中间结果。
 struct Prepared {
     template: String,
@@ -1067,6 +1135,7 @@ struct Prepared {
     template_errors: Vec<TemplateError>,
     source: String,
     renderable: Option<Renderable>,
+    font_blocked: bool,
 }
 
 /// 可以渲染出 docx 的那一组输入。
@@ -1131,16 +1200,13 @@ fn prepare(inputs: &ExportInputs) -> Result<Prepared, ExportError> {
         }
     };
 
-    // 字体配置 → 字体集。坏文件逐个报诊断（C-19），其余校验照跑。
-    let font_config = load_font_config(&inputs.fonts_toml).map_err(|err| ExportError::Read {
-        path: inputs.fonts_toml.clone(),
-        reason: err.to_string(),
-    })?;
-    let fonts = match load_fonts(&font_config) {
-        Ok(set) => Some(set),
-        Err(font_diagnostics) => {
-            diagnostics.extend(font_diagnostics);
-            None
+    // 字体配置 → 字体集（S5.8 §3.3）：任何字体不可用都转成诊断 + `font_blocked`，
+    // 继续跑模板、属性、正文与其余校验（一次报全），不再转 `ExportError::Read`。
+    let (fonts, font_blocked) = match load_export_fonts(&inputs.fonts_toml) {
+        Ok(set) => (Some(set), false),
+        Err(block) => {
+            diagnostics.extend(block.diagnostics);
+            (None, true)
         }
     };
 
@@ -1194,6 +1260,7 @@ fn prepare(inputs: &ExportInputs) -> Result<Prepared, ExportError> {
         template_errors,
         source,
         renderable,
+        font_blocked,
     })
 }
 
@@ -1204,12 +1271,14 @@ fn finish(prepared: Prepared) -> Result<ExportOutcome, ExportError> {
         diagnostics,
         template_errors,
         renderable,
+        font_blocked,
         ..
     } = prepared;
     let has_error = diagnostics
         .iter()
         .any(|diagnostic| diagnostic.level == Level::Error)
-        || !template_errors.is_empty();
+        || !template_errors.is_empty()
+        || font_blocked;
     let Some(mut renderable) = renderable.filter(|_| !has_error) else {
         return Ok(ExportOutcome::Refused {
             diagnostics,
@@ -1241,6 +1310,7 @@ fn to_check(prepared: Prepared) -> ExportCheck {
         template_errors,
         source,
         renderable,
+        font_blocked,
     } = prepared;
     let mut error_count = 0;
     let mut warning_count = 0;
@@ -1257,12 +1327,16 @@ fn to_check(prepared: Prepared) -> ExportCheck {
         });
     }
     ExportCheck {
-        can_export: error_count == 0 && template_errors.is_empty() && renderable.is_some(),
+        can_export: !font_blocked
+            && error_count == 0
+            && template_errors.is_empty()
+            && renderable.is_some(),
         template,
         views,
         template_errors: template_errors.iter().map(ToString::to_string).collect(),
         error_count,
         warning_count,
+        font_blocked,
     }
 }
 
@@ -1693,6 +1767,133 @@ mod tests {
         // 临时目录已删除。
         let leftovers: Vec<String> = std::fs::read_dir(&out_dir)
             .expect("读输出目录")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".dnx-export-"))
+            .collect();
+        assert!(leftovers.is_empty(), "临时目录应被删除：{leftovers:?}");
+    }
+
+    #[test]
+    fn missing_or_broken_fonts_config_blocks_export_and_still_reports_other_errors() {
+        // 缺失 fonts.toml：返回 Ok(ExportCheck) 而非 Err(ExportError::Read)。
+        let fx = fixture("font-missing", "# 一级标题\n\n### 三级标题\n\n正文一段。\n");
+        std::fs::remove_file(&fx.fonts_toml).expect("删 fonts.toml");
+        let checked = check(&fx.inputs(TemplateChoice::Builtin)).expect("字体缺失不应变成 Err");
+        assert!(checked.font_blocked);
+        assert!(!checked.can_export, "字体阻塞时不得导出");
+        let text = checked
+            .views
+            .iter()
+            .map(|view| view.message.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("字体配置缺失"), "{text}");
+        assert!(text.contains("设置 → 字体配置"), "应给出下一步引导: {text}");
+        assert!(text.contains("跳到"), "其他正文错误仍应在清单里: {text}");
+        assert!(checked.error_count >= 2, "字体与正文错误一起计入: {text}");
+
+        // 拒绝路径：export 返回 Refused，不产出 docx。
+        let outcome = export(&mut Fixture::no_flush(), &fx.inputs(TemplateChoice::Builtin))
+            .expect("字体阻塞不应是 Err");
+        let ExportOutcome::Refused { diagnostics, .. } = &outcome else {
+            panic!("字体阻塞应被拒绝: {outcome:?}");
+        };
+        assert!(diagnostics.iter().any(|d| d.message.contains("字体配置缺失")));
+        assert!(outcome.docx().is_none());
+
+        // 坏 fonts.toml（解析失败）：同样 Ok + font_blocked。
+        std::fs::write(&fx.fonts_toml, "这不是合法的 TOML [[[").expect("写坏 fonts.toml");
+        let broken = check(&fx.inputs(TemplateChoice::Builtin)).expect("坏配置也不应变成 Err");
+        assert!(broken.font_blocked);
+        assert!(!broken.can_export);
+        assert!(
+            broken.views.iter().any(|view| view.message.contains("字体配置无法读取或解析失败")
+                && view.message.contains("设置 → 字体配置")),
+            "{:?}",
+            broken.views
+        );
+        assert!(broken.views.iter().any(|view| view.message.contains("跳到")));
+
+        // 字体文件加载失败（配置可解析但路径不存在）：仍阻塞且保留其他校验。
+        let missing_font = fx.dir.join("不存在的字体.ttf");
+        let config = dnx_font::FontConfig {
+            xiao_biao_song: missing_font.clone(),
+            fang_song: missing_font.clone(),
+            hei_ti: missing_font.clone(),
+            kai_ti: missing_font.clone(),
+            song_ti: missing_font,
+            ext_b: None,
+            face_indices: dnx_font::FontFaceIndices::default(),
+        };
+        dnx_doc::save_font_config(&fx.fonts_toml, &config).expect("写缺文件配置");
+        let invalid = check(&fx.inputs(TemplateChoice::Builtin)).expect("字体文件缺失不应变成 Err");
+        assert!(invalid.font_blocked);
+        assert!(!invalid.can_export);
+        let text = invalid
+            .views
+            .iter()
+            .map(|view| view.message.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("不存在的字体.ttf"), "{text}");
+        assert!(text.contains("跳到"), "{text}");
+    }
+
+    #[test]
+    fn font_block_reason_reads_disk_each_time_and_export_version_refuses_when_blocked() {
+        let fx = fixture("font-reason", CLEAN_BODY);
+        assert_eq!(font_block_reason(&fx.fonts_toml), None, "有效配置不应阻塞");
+
+        // 有效 → 无效（改写 fonts.toml 指向不存在的字体文件）：下一次检查立即阻塞。
+        let missing_font = fx.dir.join("不存在的字体.ttf");
+        let config = dnx_font::FontConfig {
+            xiao_biao_song: missing_font.clone(),
+            fang_song: missing_font.clone(),
+            hei_ti: missing_font.clone(),
+            kai_ti: missing_font.clone(),
+            song_ti: missing_font,
+            ext_b: None,
+            face_indices: dnx_font::FontFaceIndices::default(),
+        };
+        dnx_doc::save_font_config(&fx.fonts_toml, &config).expect("写缺文件配置");
+        let reason = font_block_reason(&fx.fonts_toml).expect("字体失效应立即阻塞");
+        assert!(reason.contains("字体配置异常"), "{reason}");
+        assert!(reason.contains("设置 → 字体配置"), "{reason}");
+        let checked = check(&fx.inputs(TemplateChoice::Builtin)).expect("检查应返回 Ok");
+        assert!(checked.font_blocked);
+        assert!(!checked.can_export);
+
+        // 再删 fonts.toml：原因变为缺失。
+        std::fs::remove_file(&fx.fonts_toml).expect("删 fonts.toml");
+        let reason = font_block_reason(&fx.fonts_toml).expect("缺失应阻塞");
+        assert!(reason.contains("字体配置缺失"), "{reason}");
+
+        // export_version 防御：即使绕过界面预检也拒绝，且不写目标、不留 staging。
+        let fx = fixture("version-font-block", CLEAN_BODY);
+        let repo = Repository::init(&fx.root).expect("初始化版本库");
+        let v1 = repo.commit(DOC_ID, &fx.doc_dir, "v1").expect("提交 v1");
+        std::fs::remove_file(&fx.fonts_toml).expect("删 fonts.toml");
+        let out_dir = fx.dir.join("输出");
+        std::fs::create_dir_all(&out_dir).expect("建输出目录");
+        let target = out_dir.join("v1.docx");
+        let outcome = export_version(
+            &repo,
+            &VersionExportInputs {
+                commit: v1.id,
+                target: target.clone(),
+                project_toml: fx.project_toml.clone(),
+                fonts_toml: fx.fonts_toml.clone(),
+                template: TemplateChoice::Builtin,
+                template_dir: fx.templates.clone(),
+            },
+        )
+        .expect("字体阻塞不应是 Err");
+        assert!(!outcome.is_ready(), "应拒绝历史版本另存: {outcome:?}");
+        assert!(outcome.docx().is_none());
+        assert!(!target.exists(), "不得写出目标文件");
+        let leftovers: Vec<String> = std::fs::read_dir(&out_dir)
+            .unwrap()
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .filter(|name| name.starts_with(".dnx-export-"))

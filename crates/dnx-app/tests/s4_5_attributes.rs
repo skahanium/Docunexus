@@ -10,7 +10,7 @@ use cpui::{Context, FontSet, Key, Offscreen, Theme};
 use dnx_app::autosave::SaveState;
 use dnx_app::project;
 use dnx_app::ui::sidebar::UNTITLED_DOC_LABEL;
-use dnx_app::ui::{AppStage, DnxApp, Screen};
+use dnx_app::ui::{DnxApp, Screen};
 use dnx_core::FontRole;
 use dnx_doc::{ProjectMeta, load_doc_meta, save_project_meta};
 use dnx_font::{FontConfig, FontFaceIndices, LoadedFont, registered_names};
@@ -235,7 +235,7 @@ fn open_fixture(tag: &str, body: &str, project_meta: ProjectMeta) -> Fixture {
     std::fs::write(body_path(&root, &doc_id), body).unwrap();
 
     let mut app = DnxApp::new(settings, fonts_toml, dir.join("templates"));
-    assert_eq!(app.stage, AppStage::Shell);
+    assert!(app.font_state.is_available());
     let (mut ctx, mut target) = new_context_and_target(app.cpui_theme());
     app.open_project_from_library(&root).expect("打开项目");
     let first_doc = app
@@ -357,7 +357,7 @@ fn editing_date_saves_after_debounce_and_recomputes_validation_with_missing_char
     fx.open_attributes();
 
     // 缺字字符：测试字体未覆盖的扩展 B 区字符（逐码点找，不依赖具体字体）。
-    let fonts = fx.app.fonts.as_ref().expect("字体集已加载");
+    let fonts = fx.app.font_state.fonts().expect("字体集已加载");
     let missing = (0x20000u32..=0x2A6DFu32)
         .filter_map(char::from_u32)
         .find(|ch| !fonts.font(FontRole::FangSong).covers(*ch))

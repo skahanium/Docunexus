@@ -143,6 +143,8 @@ pub enum HistoryRequest {
         /// 要另存的提交。
         commit: ObjectId,
     },
+    /// 打开设置悬浮面板并定位到“字体”子页（S5.8 §3.4：历史面板“去配置字体”入口）。
+    OpenFontSettings,
     /// 移除遗留的锁并重做刚才被锁打断的操作（已二次确认）。
     RemoveLockAndRetry,
     /// 重新读取历史列表。

@@ -19,6 +19,7 @@ use dnx_doc::{DocMeta, load_project_meta, number, parse, validate};
 use dnx_font::FontSet;
 
 use crate::autosave::{self, Debouncer, SaveError, SaveState};
+use crate::fonts::FontIssue;
 use crate::project::{LoadedDocument, effective_meta};
 
 /// 阶段 1 / 阶段 4 前的输出能力：表格与图片都还不支持，由校验期拦下（与 CLI 同一口径）。
@@ -122,7 +123,7 @@ impl DraftState {
     }
 
     /// 修订号变化时重算一次并缓存；未变化时立即返回 `false`（不解析、不校验）。
-    pub fn recompute(&mut self, meta: &Meta, fonts: &FontSet, doc_dir: &Path) -> bool {
+    pub fn recompute(&mut self, meta: &Meta, fonts: Option<&FontSet>, doc_dir: &Path) -> bool {
         if self.computed_revision == Some(self.revision) {
             return false;
         }
@@ -132,7 +133,7 @@ impl DraftState {
         true
     }
 
-    fn recompute_now(&mut self, meta: &Meta, fonts: &FontSet, doc_dir: &Path) {
+    fn recompute_now(&mut self, meta: &Meta, fonts: Option<&FontSet>, doc_dir: &Path) {
         self.diagnostics.clear();
         self.document = None;
         self.parse_error = None;
@@ -152,7 +153,7 @@ impl DraftState {
             }
         };
 
-        let diagnostics = validate(&document, meta, &self.spec, Some(fonts), doc_dir, OUTPUT_CAPS);
+        let diagnostics = validate(&document, meta, &self.spec, fonts, doc_dir, OUTPUT_CAPS);
         let has_error = diagnostics
             .iter()
             .any(|diagnostic| diagnostic.level == Level::Error);
@@ -195,6 +196,25 @@ impl DraftState {
         let first = &self.diagnostics[0].message;
         format!(
             "错误 {} · 警告 {} · {first}",
+            self.error_count(),
+            self.warning_count()
+        )
+    }
+
+    /// 底部状态栏文字（S5.8 §3.2）：字体可用时沿用 [`Self::status_text`]；字体不可用时
+    /// 以“字体未配置/字体配置异常：缺字检查未启用”开头，有其他诊断时后接计数与首条消息，
+    /// 没有其他诊断时也不显示“无校验问题”。
+    pub fn status_text_with_font(&self, font_issue: Option<&FontIssue>) -> String {
+        let Some(issue) = font_issue else {
+            return self.status_text();
+        };
+        let prefix = issue.status_prefix();
+        if self.diagnostics.is_empty() {
+            return prefix.to_owned();
+        }
+        let first = &self.diagnostics[0].message;
+        format!(
+            "{prefix} · 错误 {} · 警告 {} · {first}",
             self.error_count(),
             self.warning_count()
         )
@@ -277,7 +297,7 @@ impl EditorSession {
     }
 
     /// 按修订号缓存重算（供 `ui/editor.rs` 每帧调用；修订号未变时 O(1) 返回）。
-    pub fn recompute(&mut self, fonts: &FontSet) -> bool {
+    pub fn recompute(&mut self, fonts: Option<&FontSet>) -> bool {
         self.draft
             .recompute(&self.meta, fonts, &self.doc_dir)
     }
@@ -437,7 +457,7 @@ mod tests {
 
     fn recompute_once(buffer: &str, meta: &Meta) -> DraftState {
         let mut draft = DraftState::new(buffer.to_owned());
-        draft.recompute(meta, test_fonts(), &doc_dir());
+        draft.recompute(meta, Some(test_fonts()), &doc_dir());
         draft
     }
 
@@ -448,16 +468,16 @@ mod tests {
         let fonts = test_fonts();
         let dir = doc_dir();
 
-        assert!(draft.recompute(&m, fonts, &dir), "首次应重算");
+        assert!(draft.recompute(&m, Some(fonts), &dir), "首次应重算");
         assert_eq!(draft.compute_count, 1);
         for _ in 0..99 {
-            assert!(!draft.recompute(&m, fonts, &dir), "修订号未变不应重算");
+            assert!(!draft.recompute(&m, Some(fonts), &dir), "修订号未变不应重算");
         }
         assert_eq!(draft.compute_count, 1, "连续 100 次调用只应真正计算 1 次");
 
         draft.buffer.push_str("\n新增段落。\n");
         draft.touch();
-        assert!(draft.recompute(&m, fonts, &dir), "修订号变化后应重算");
+        assert!(draft.recompute(&m, Some(fonts), &dir), "修订号变化后应重算");
         assert_eq!(draft.compute_count, 2);
         assert_eq!(draft.outline.len(), 1);
     }
@@ -501,7 +521,7 @@ mod tests {
         let m = meta("测试标题");
         let fonts = test_fonts();
         let dir = doc_dir();
-        draft.recompute(&m, fonts, &dir);
+        draft.recompute(&m, Some(fonts), &dir);
 
         assert!(draft.parse_error.is_some(), "应缓存解析错误");
         assert!(draft.outline.is_empty(), "解析失败时大纲为空");
@@ -512,7 +532,7 @@ mod tests {
 
         // 改掉五级标题后重算恢复正常
         draft.replace_buffer("# 一级标题\n\n正文。\n".to_owned());
-        assert!(draft.recompute(&m, fonts, &dir));
+        assert!(draft.recompute(&m, Some(fonts), &dir));
         assert!(draft.parse_error.is_none());
         assert!(draft.document.is_some());
         assert_eq!(draft.outline.len(), 1);
@@ -803,7 +823,7 @@ mod tests {
         assert!(outcome.project_meta_saved);
         let mut session = editor.unwrap();
         assert_eq!(session.meta.signature.as_deref(), Some("再改署名"));
-        assert!(session.recompute(test_fonts()), "属性保存后缓存应强制重算一次");
+        assert!(session.recompute(Some(test_fonts())), "属性保存后缓存应强制重算一次");
     }
 
     #[test]
@@ -861,13 +881,13 @@ mod tests {
 
         // 预热一次（字体度量缓存等）
         let mut warm = DraftState::new(markdown.clone());
-        warm.recompute(&m, fonts, &dir);
+        warm.recompute(&m, Some(fonts), &dir);
 
         let mut samples = Vec::new();
         for _ in 0..7 {
             let mut draft = DraftState::new(markdown.clone());
             let started = Instant::now();
-            draft.recompute(&m, fonts, &dir);
+            draft.recompute(&m, Some(fonts), &dir);
             samples.push(started.elapsed().as_secs_f64() * 1000.0);
             assert!(draft.error_count() == 0, "样本不应有 error: {:?}", draft.diagnostics);
         }
@@ -882,5 +902,70 @@ mod tests {
             median_ms < 200.0,
             "单次重算中位耗时 {median_ms:.2} ms 远超 50 ms 预算，需要记录并分析"
         );
+    }
+
+    #[test]
+    fn recompute_without_fonts_keeps_non_font_checks_and_status_never_says_clean() {
+        let markdown = "# 总体要求\n\n### 跳级标题\n\n正文段落。\n";
+        let mut draft = DraftState::new(markdown.to_owned());
+        let m = meta("测试标题");
+        assert!(draft.recompute(&m, None, &doc_dir()));
+        assert!(
+            draft
+                .diagnostics
+                .iter()
+                .any(|d| d.level == Level::Error && d.message.contains("直接跳到")),
+            "无字体时标题跳级仍应报出: {:?}",
+            draft.diagnostics
+        );
+
+        // 无字体时字体相关检查跳过：同一份带扩展 B 缺字的标题，有字体才报缺字。
+        let fonts = test_fonts();
+        let missing = (0x20000u32..=0x2A6DFu32)
+            .filter_map(char::from_u32)
+            .find(|ch| !fonts.font(dnx_core::FontRole::XiaoBiaoSong).covers(*ch))
+            .expect("测试字体应存在未覆盖的扩展 B 字符");
+        let title = format!("测试缺字{missing}标题");
+        let mut no_font = DraftState::new("# 一级标题\n\n正文。\n".to_owned());
+        no_font.recompute(&meta(&title), None, &doc_dir());
+        assert!(
+            !no_font.diagnostics.iter().any(|d| d.message.contains("缺字")),
+            "无字体时缺字检查应跳过: {:?}",
+            no_font.diagnostics
+        );
+        let with_font = recompute_once("# 一级标题\n\n正文。\n", &meta(&title));
+        assert!(
+            with_font.diagnostics.iter().any(|d| d.message.contains("缺字")),
+            "有字体时应报缺字: {:?}",
+            with_font.diagnostics
+        );
+
+        // 状态栏三态：无字体时两种前缀且绝不出现“无校验问题”；有诊断则后接计数与首条消息。
+        let mut clean = DraftState::new("# 一级标题\n\n正文。\n".to_owned());
+        clean.recompute(&m, None, &doc_dir());
+        assert!(clean.diagnostics.is_empty(), "样本应无诊断: {:?}", clean.diagnostics);
+        let not_configured = clean.status_text_with_font(Some(&FontIssue::NotConfigured));
+        assert!(
+            not_configured.starts_with("字体未配置：缺字检查未启用"),
+            "{not_configured}"
+        );
+        assert!(!not_configured.contains("无校验问题"), "{not_configured}");
+        let invalid = clean.status_text_with_font(Some(&FontIssue::Invalid("坏路径".to_owned())));
+        assert!(
+            invalid.starts_with("字体配置异常：缺字检查未启用"),
+            "{invalid}"
+        );
+        assert!(!invalid.contains("无校验问题"), "{invalid}");
+        assert_eq!(clean.status_text_with_font(None), clean.status_text());
+        assert_eq!(clean.status_text(), "无校验问题");
+
+        let with_diag = draft.status_text_with_font(Some(&FontIssue::NotConfigured));
+        let expected = format!(
+            "字体未配置：缺字检查未启用 · 错误 {} · 警告 {} · ",
+            draft.error_count(),
+            draft.warning_count()
+        );
+        assert!(with_diag.starts_with(&expected), "{with_diag}");
+        assert!(with_diag.contains("直接跳到"), "{with_diag}");
     }
 }

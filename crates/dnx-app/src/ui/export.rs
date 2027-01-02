@@ -51,6 +51,8 @@ pub enum ExportRequest {
     SelectTemplate(TemplateChoice),
     /// 点“导出…”：先落盘再校验一次，通过才弹保存路径对话框。
     Export,
+    /// 点“去配置字体”：由顶层关闭导出对话框并打开设置悬浮面板“字体”子页（S5.8 §3.4）。
+    OpenFontSettings,
 }
 
 /// 导出对话框的界面状态（纯界面状态；读盘与写盘都在顶层 `DnxApp`）。
@@ -114,7 +116,13 @@ fn show_check(ui: &mut Ui<'_>, state: &ExportUi, tokens: &Tokens) {
         tokens.error
     });
 
-    if check.views.is_empty() && check.template_errors.is_empty() {
+    if check.font_blocked {
+        ui.text("字体未配置或配置异常：缺字检查未启用，已阻止导出；请到设置 → 字体配置 处理后重试。")
+            .text_size(TEXT_CAPTION)
+            .text_color(tokens.error);
+    }
+
+    if check.views.is_empty() && check.template_errors.is_empty() && !check.font_blocked {
         ui.text("校验通过，可以导出。")
             .text_size(TEXT_CAPTION)
             .text_color(tokens.text_muted);
@@ -203,12 +211,19 @@ pub fn show_export_dialog(ui: &mut Ui<'_>, state: &mut ExportUi, tokens: &Tokens
                 .text_color(tokens.text_muted);
         }
 
+        let font_blocked = state
+            .check
+            .as_ref()
+            .is_some_and(|check| check.font_blocked);
         ui.row()
             .w_fill()
             .pt(SPACE_2)
             .gap(SPACE_2)
             .justify_end()
             .children(|ui| {
+                if font_blocked && ui.button("去配置字体").clicked() {
+                    state.requests.push(ExportRequest::OpenFontSettings);
+                }
                 if ui.button("取消").clicked() {
                     ui.close_dialog(EXPORT_DIALOG_KEY);
                 }

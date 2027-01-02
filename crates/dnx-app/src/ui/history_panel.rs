@@ -486,9 +486,14 @@ pub fn show_history_panel(
                                 .text_color(tokens.text_muted);
                         }
                         if let Some(message) = &state.message {
+                            let color = if state.export_font_block.is_some() {
+                                tokens.error
+                            } else {
+                                tokens.text_muted
+                            };
                             ui.text(message.as_str())
                                 .text_size(TEXT_CAPTION)
-                                .text_color(tokens.text_muted);
+                                .text_color(color);
                         }
 
                         // 差异 / 全文切换。
@@ -535,6 +540,21 @@ pub fn show_history_panel(
                                 }
                             });
                         });
+
+                        if state.export_font_block.is_some() {
+                            ui.row()
+                                .w_fill()
+                                .gap(SPACE_2)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.text("字体配置不可用，无法另存历史版本。")
+                                        .text_size(TEXT_CAPTION)
+                                        .text_color(tokens.error);
+                                    if ui.button("去配置字体").small().clicked() {
+                                        state.requests.push(HistoryRequest::OpenFontSettings);
+                                    }
+                                });
+                        }
 
                         ui.row().w_fill().gap(SPACE_2).children(|ui| {
                             if ui.button("另存为 docx").small().clicked() {
