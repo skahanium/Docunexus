@@ -860,6 +860,7 @@ mod tests {
             &settings_path,
             &AppSettings {
                 theme: ThemePreference::Dark,
+                font_guide_dismissed: false,
                 default_template: Some("内部稿".to_owned()),
                 last_project: Some(root.to_string_lossy().into_owned()),
             },
@@ -899,6 +900,7 @@ mod tests {
                 &settings_path,
                 &AppSettings {
                     theme: ThemePreference::Dark,
+                    font_guide_dismissed: false,
                     default_template: Some("内部稿".to_owned()),
                     last_project: Some(invalid),
                 },
@@ -967,6 +969,7 @@ mod tests {
             &settings_path,
             &AppSettings {
                 theme: ThemePreference::Dark,
+                font_guide_dismissed: false,
                 default_template: Some("内部稿".to_owned()),
                 last_project: Some(p1.to_string_lossy().into_owned()),
             },
@@ -999,6 +1002,7 @@ mod tests {
             &settings_path,
             &AppSettings {
                 theme: ThemePreference::Dark,
+                font_guide_dismissed: false,
                 default_template: Some("内部稿".to_owned()),
                 last_project: Some(p1.to_string_lossy().into_owned()),
             },

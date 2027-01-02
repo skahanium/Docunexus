@@ -63,6 +63,10 @@ pub(crate) fn merge_save_states(
 /// 模板库对话框、备份恢复确认框与备份文件对话框结果每帧统一在此处理一次（无论面板
 /// 是否打开、当前在哪一屏），面板覆盖层只负责渲染与返回 outcome。
 pub fn show_screen(app: &mut super::DnxApp, ui: &mut Ui<'_>, tokens: &Tokens) {
+    // S5.9 §3.2：每帧统一轮询后台字体探测结果（不阻塞；只 try_recv）。
+    // 记下唤醒器，供后台探测线程完成后请求重绘（空闲时框架不会自己出下一帧）。
+    app.remember_frame_waker(ui.waker());
+    app.poll_font_detection();
     let mut panel_outcome = None;
     if app.settings_overlay.open {
         ui.stack().w_fill().h_fill().children(|ui| {

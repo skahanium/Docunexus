@@ -145,6 +145,10 @@ pub struct ProjectPageArgs<'a> {
     pub ui_fonts: UiFonts,
     /// 当前字体状态问题（顶栏常驻提示，S5.8 §3.5）。
     pub font_issue: Option<&'a crate::fonts::FontIssue>,
+    /// 是否已关闭首次字体引导横幅（S5.9 §3.4）。
+    pub font_guide_dismissed: bool,
+    /// 引导关闭标记写盘失败提示。
+    pub font_guide_warning: Option<&'a str>,
 }
 
 /// 项目页一帧的交互结果（由顶层转交导航 / 编排方法）。
@@ -170,6 +174,10 @@ pub struct ProjectPageOutcome {
     pub global_settings_clicked: bool,
     /// 顶栏常驻字体提示被点击（顶层打开设置 → 字体，S5.8 §3.5）。
     pub font_settings_clicked: bool,
+    /// 首次引导横幅“去配置字体”被点击（打开设置 → 字体且不置关闭标记，S5.9 §3.4）。
+    pub font_guide_settings_clicked: bool,
+    /// 首次引导横幅“稍后”被点击（写 `font_guide_dismissed = true`）。
+    pub font_guide_dismissed_clicked: bool,
 }
 
 /// 渲染项目页：顶部返回项目库 / 项目名 / 新建公文 / 项目设置，头部说明、标签、文档数，
@@ -183,6 +191,8 @@ pub fn show_project_page(ui: &mut Ui<'_>, args: ProjectPageArgs<'_>) -> ProjectP
         tokens,
         ui_fonts,
         font_issue,
+        font_guide_dismissed,
+        font_guide_warning,
     } = args;
     let ProjectPageState {
         rows,
@@ -238,6 +248,26 @@ pub fn show_project_page(ui: &mut Ui<'_>, args: ProjectPageArgs<'_>) -> ProjectP
                         });
                     ui.container(Style::row().w_fill().h(BORDER_WIDTH).bg(tokens.border));
                 });
+
+            // 首次字体引导横幅（S5.9 §3.4）：顶栏下方、正文上方；不是模态、不遮挡内容。
+            match super::font_guide::show_font_guide_banner(
+                ui,
+                super::font_guide::FontGuideArgs {
+                    issue: font_issue,
+                    dismissed: font_guide_dismissed,
+                    warning: font_guide_warning,
+                },
+                tokens,
+                ui_fonts,
+            ) {
+                super::font_guide::FontGuideAction::OpenFontSettings => {
+                    outcome.font_guide_settings_clicked = true;
+                }
+                super::font_guide::FontGuideAction::Dismiss => {
+                    outcome.font_guide_dismissed_clicked = true;
+                }
+                super::font_guide::FontGuideAction::None => {}
+            }
 
             // 正文
             ui.scroll().w_fill().h_fill().children(|ui| {

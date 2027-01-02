@@ -46,6 +46,10 @@ pub struct HomeOutcome {
     pub settings_clicked: bool,
     /// 顶栏常驻字体提示被点击（顶层打开设置 → 字体，S5.8 §3.5）。
     pub font_settings_clicked: bool,
+    /// 首次引导横幅“去配置字体”被点击（打开设置 → 字体且不置关闭标记，S5.9 §3.4）。
+    pub font_guide_settings_clicked: bool,
+    /// 首次引导横幅“稍后”被点击（写 `font_guide_dismissed = true`）。
+    pub font_guide_dismissed_clicked: bool,
 }
 
 /// 一个标签及其项目数（标签视图与筛选 chips 共用）。
@@ -222,6 +226,8 @@ pub fn show_home(
     tokens: &Tokens,
     ui_fonts: UiFonts,
     font_issue: Option<&crate::fonts::FontIssue>,
+    font_guide_dismissed: bool,
+    font_guide_warning: Option<&str>,
 ) -> HomeOutcome {
     let mut outcome = HomeOutcome::default();
     let tag_groups = collect_tags(&library.summaries);
@@ -276,6 +282,26 @@ pub fn show_home(
                     });
                 ui.container(Style::row().w_fill().h(BORDER_WIDTH).bg(tokens.border));
             });
+
+            // 首次字体引导横幅（S5.9 §3.4）：顶栏下方、内容区上方；不是模态、不遮挡内容。
+            match super::font_guide::show_font_guide_banner(
+                ui,
+                super::font_guide::FontGuideArgs {
+                    issue: font_issue,
+                    dismissed: font_guide_dismissed,
+                    warning: font_guide_warning,
+                },
+                tokens,
+                ui_fonts,
+            ) {
+                super::font_guide::FontGuideAction::OpenFontSettings => {
+                    outcome.font_guide_settings_clicked = true;
+                }
+                super::font_guide::FontGuideAction::Dismiss => {
+                    outcome.font_guide_dismissed_clicked = true;
+                }
+                super::font_guide::FontGuideAction::None => {}
+            }
 
             // 内容区
             ui.scroll().w_fill().h_fill().children(|ui| {

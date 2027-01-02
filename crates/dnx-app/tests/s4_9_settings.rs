@@ -431,8 +431,8 @@ fn setting_font_path_to_nonexistent_file_shows_path_error_and_keeps_fonts_toml_u
     let bad_path = fx._dir.join("不存在的字体文件_9f2c.ttf");
     let bad_text = bad_path.to_string_lossy().replace('\\', "/");
 
-    // 通过真实输入框交互改写小标宋路径。
-    let input = node_by_name(&fx.ctx, "小标宋字体路径").expect("应能找到小标宋字体路径输入框");
+    // 通过真实输入框交互改写小标宋路径（S5.9：字体页新增检测卡片，先滚动到输入框再点）。
+    let input = ensure_content_visible(&mut fx.ctx, &mut fx.target, &mut fx.app, "小标宋字体路径");
     assert_eq!(input.role, Role::TextInput);
     let (x, y) = input.center();
     click_at(&mut fx.ctx, &mut fx.target, &mut fx.app, x, y);

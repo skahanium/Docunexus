@@ -385,6 +385,7 @@ fn last_project_pointing_to_missing_dir_shows_empty_state_without_crash() {
     let missing = dir.join("早已不存在的项目目录");
     let settings = dnx_app::settings::AppSettings {
         theme: ThemePreference::Dark,
+        font_guide_dismissed: false,
         default_template: Some("内部稿".to_owned()),
         last_project: Some(missing.to_string_lossy().into_owned()),
     };

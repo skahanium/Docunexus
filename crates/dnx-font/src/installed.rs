@@ -15,7 +15,7 @@
 //! GDI 枚举是 O(系统字体数)、不读文件，而且测的正是 C-62 要防的那个失败模式——
 //! **Word 会不会静默替换**。
 //!
-//! **全 crate 唯一的 unsafe**：`windows` crate 里 `CreateFontIndirectW` / `GetDC` /
+//! **全 crate 唯一的 unsafe（GDI 已安装检测 + S5.9 字体注册表读取）**：`windows` crate 里 `CreateFontIndirectW` / `GetDC` /
 //! `SelectObject` / `GetTextFaceW` / `GetFontData` / `EnumFontFamiliesExW` / `DeleteObject`
 //! 都是 `pub unsafe fn`，所以 crate 根用 `#![deny(unsafe_code)]` 而不是 `forbid`——
 //! `forbid` 不能被 `allow` 覆盖。这里只做字体名解析与字形数据读取，不涉及任何绘制
@@ -23,12 +23,19 @@
 
 #![allow(unsafe_code)]
 
-use windows::Win32::Foundation::LPARAM;
+use windows::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, LPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     CreateFontIndirectW, DeleteObject, EnumFontFamiliesExW, GetDC, GetFontData, GetTextFaceW,
     ReleaseDC, SelectObject, TEXTMETRICW, DEFAULT_CHARSET, GDI_ERROR, HGDIOBJ, LOGFONTW,
     LF_FACESIZE,
 };
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ, RegCloseKey, RegEnumValueW,
+    RegOpenKeyExW,
+};
+use windows::core::{PCWSTR, PWSTR};
 
 use crate::error::FontError;
 
@@ -218,6 +225,120 @@ fn encode_face_name(family: &str) -> Result<[u16; LF_FACESIZE as usize], FontErr
     let mut buffer = [0u16; LF_FACESIZE as usize];
     buffer[..wide.len()].copy_from_slice(&wide);
     Ok(buffer)
+}
+
+/// 注册表字体项（S5.9 §3.1）：值名为注册显示名（可能带 `(TrueType)` 后缀或用 `&` 连接多个
+/// 显示名），值数据为字体文件名或绝对路径。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RegistryFontEntry {
+    pub(crate) value_name: String,
+    pub(crate) data: String,
+}
+
+/// 系统与当前用户两个字体注册表项的读取结果（S5.9 §3.1）。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RegistryRead {
+    pub(crate) entries: Vec<RegistryFontEntry>,
+    /// 个别键读取失败的原因（非致命，由探测模块写入 notes）。
+    pub(crate) errors: Vec<String>,
+    /// 是否至少有一个键可读（用于判断注册表整体是否不可用）。
+    pub(crate) ok: bool,
+}
+
+const FONTS_KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts";
+
+/// 读取系统与当前用户的字体注册表项（S5.9 §3.1）。
+///
+/// 只用 `windows` crate 的 registry API；单个键读不出只记录原因，不影响另一个键。
+/// 当前用户没有安装过用户字体时 `HKCU` 键可能不存在，按空处理。
+pub(crate) fn read_registry_font_entries() -> RegistryRead {
+    let mut read = RegistryRead::default();
+    for (label, hive) in [("HKLM", HKEY_LOCAL_MACHINE), ("HKCU", HKEY_CURRENT_USER)] {
+        match read_fonts_key(hive) {
+            Ok(entries) => {
+                read.ok = true;
+                read.entries.extend(entries);
+            }
+            Err(reason) => read
+                .errors
+                .push(format!("{label} 字体注册表读取失败：{reason}")),
+        }
+    }
+    read
+}
+
+fn read_fonts_key(hive: HKEY) -> Result<Vec<RegistryFontEntry>, String> {
+    let wide: Vec<u16> = FONTS_KEY
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut hkey = HKEY(std::ptr::null_mut());
+    // SAFETY：只打开只读句柄；`wide` 以 NUL 结尾且在调用期间存活；失败时不做后续操作。
+    let status = unsafe {
+        RegOpenKeyExW(hive, PCWSTR(wide.as_ptr()), Some(0), KEY_READ, &mut hkey)
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(Vec::new());
+    }
+    if status != ERROR_SUCCESS {
+        return Err(format!("RegOpenKeyExW 失败（错误码 {}）", status.0));
+    }
+
+    let mut entries = Vec::new();
+    let mut index = 0u32;
+    loop {
+        let mut name_buf = vec![0u16; 1024];
+        let mut name_len = name_buf.len() as u32;
+        let mut data_buf = vec![0u8; 8192];
+        let mut data_len = data_buf.len() as u32;
+        let mut value_type = 0u32;
+        // SAFETY：缓冲区长度与容量一致；仅在返回 ERROR_SUCCESS 时按有效长度切片。
+        let status = unsafe {
+            RegEnumValueW(
+                hkey,
+                index,
+                Some(PWSTR(name_buf.as_mut_ptr())),
+                &mut name_len,
+                None,
+                Some(&mut value_type),
+                Some(data_buf.as_mut_ptr()),
+                Some(&mut data_len),
+            )
+        };
+        if status == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if status != ERROR_SUCCESS {
+            // SAFETY：关闭上面成功打开的句柄后再返回错误。
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+            return Err(format!("RegEnumValueW 失败（错误码 {}）", status.0));
+        }
+        index += 1;
+        if value_type != REG_SZ.0 {
+            continue;
+        }
+        let name_end = (name_len as usize).min(name_buf.len());
+        let value_name = String::from_utf16_lossy(&name_buf[..name_end]);
+        let data_bytes = (data_len as usize).min(data_buf.len());
+        let data_units: Vec<u16> = data_buf[..data_bytes - data_bytes % 2]
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        let data = String::from_utf16_lossy(&data_units)
+            .trim_end_matches('\0')
+            .to_owned();
+        if value_name.is_empty() || data.is_empty() {
+            continue;
+        }
+        entries.push(RegistryFontEntry { value_name, data });
+    }
+    // SAFETY：关闭上面成功打开的句柄。
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    Ok(entries)
 }
 
 #[cfg(test)]

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use cpui::{FileDialog, Ui};
 use dnx_doc::{load_font_config, load_fonts, save_font_config};
-use dnx_font::{FontConfig, FontFaceIndices, LoadedFont};
+use dnx_font::{DetectionReport, FontConfig, FontFaceIndices, FontTarget, LoadedFont};
 
 use crate::fonts::FontIssue;
 
@@ -81,6 +81,30 @@ impl Slot {
         }
     }
 
+    /// 与 `dnx-font` 探测目标的一一对应（S5.9 §3.5：界面层只做映射）。
+    pub fn from_target(target: FontTarget) -> Self {
+        match target {
+            FontTarget::XiaoBiaoSong => Self::XiaoBiaoSong,
+            FontTarget::FangSong => Self::FangSong,
+            FontTarget::HeiTi => Self::HeiTi,
+            FontTarget::KaiTi => Self::KaiTi,
+            FontTarget::SongTi => Self::SongTi,
+            FontTarget::ExtB => Self::ExtB,
+        }
+    }
+
+    /// 对应的探测目标。
+    pub fn target(self) -> FontTarget {
+        match self {
+            Self::XiaoBiaoSong => FontTarget::XiaoBiaoSong,
+            Self::FangSong => FontTarget::FangSong,
+            Self::HeiTi => FontTarget::HeiTi,
+            Self::KaiTi => FontTarget::KaiTi,
+            Self::SongTi => FontTarget::SongTi,
+            Self::ExtB => FontTarget::ExtB,
+        }
+    }
+
     fn from_config_slot(config: &FontConfig, self_val: Self) -> (&Path, Option<u32>) {
         match self_val {
             Self::XiaoBiaoSong => (
@@ -99,6 +123,19 @@ impl Slot {
     }
 }
 
+/// “填入检测结果”的统计摘要（S5.9 §3.3）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FillSummary {
+    /// 填入严格口径的槽位数。
+    pub filled_strict: usize,
+    /// 填入替代（非严格口径）的槽位数。
+    pub filled_alternative: usize,
+    /// 当前已有可用路径、因而不覆盖的槽位数。
+    pub skipped_available: usize,
+    /// 当前为空或不可加载且没有探测候选的槽位数（保持原样）。
+    pub no_candidate: usize,
+}
+
 /// 表单状态：六个路径文本 + 各槽选中的 face 索引 + 诊断列表。
 ///
 /// 不预填任何默认路径（C-18）；只在没有现成配置时保留空字符串，有旧配置时读入旧路径
@@ -108,6 +145,10 @@ pub struct FontSetupForm {
     selected_face: [u32; 6],
     face_lists: [Vec<String>; 6],
     probed_paths: [String; 6],
+    /// 由探测填入的替代（非严格口径）路径标记；当前路径与标记一致时视为使用替代字体。
+    non_strict_paths: [Option<String>; 6],
+    /// “填入检测结果”后的提示文案（只改表单，不写盘）。
+    pub fill_message: Option<String>,
     /// 验证结果区域文字（逐条一行，含角色与路径）。
     pub messages: Vec<String>,
     /// 最近一次验证是否通过。
@@ -122,6 +163,8 @@ impl FontSetupForm {
             selected_face: [0; 6],
             face_lists: Default::default(),
             probed_paths: Default::default(),
+            non_strict_paths: Default::default(),
+            fill_message: None,
             messages: Vec::new(),
             last_ok: false,
         }
@@ -150,6 +193,8 @@ impl FontSetupForm {
 
     /// 用 `FontConfig` 填充表单字段（设置悬浮面板字体子页编辑现有配置时调用）。
     pub fn load_from_config(&mut self, config: &FontConfig) {
+        self.non_strict_paths = Default::default();
+        self.fill_message = None;
         for slot in Slot::ALL {
             let (path, idx) = Slot::from_config_slot(config, slot);
             let i = slot_index(slot);
@@ -170,7 +215,118 @@ impl FontSetupForm {
 
     /// 设置某槽路径文本（浏览对话框选中文件或测试填写时调用）。
     pub fn set_path_text(&mut self, slot: Slot, text: impl Into<String>) {
-        self.paths[slot_index(slot)] = text.into();
+        let i = slot_index(slot);
+        self.paths[i] = text.into();
+        self.non_strict_paths[i] = None;
+    }
+
+    /// 某槽当前选中的 face 索引（测试与界面展示用）。
+    pub fn selected_face(&self, slot: Slot) -> u32 {
+        self.selected_face[slot_index(slot)]
+    }
+
+    /// 某槽最近一次探测到的 face 名称列表（测试用）。
+    pub fn face_list(&self, slot: Slot) -> &[String] {
+        &self.face_lists[slot_index(slot)]
+    }
+
+    /// 当前表单是否包含由探测填入的替代（非严格口径）字体。
+    ///
+    /// 只在当前路径仍等于填入时的替代路径时成立；作者改写路径后自动失效。
+    pub fn uses_non_strict_font(&self) -> bool {
+        !self.non_strict_slots().is_empty()
+    }
+
+    /// 当前处于替代（非严格口径）的槽位列表（按固定槽位顺序）。
+    pub fn non_strict_slots(&self) -> Vec<Slot> {
+        Slot::ALL
+            .iter()
+            .copied()
+            .filter(|slot| {
+                let i = slot_index(*slot);
+                self.non_strict_paths[i]
+                    .as_deref()
+                    .is_some_and(|path| self.paths[i].trim() == path)
+            })
+            .collect()
+    }
+
+    /// “填入检测结果”（S5.9 §3.3）：只改表单，不写盘、不调用 `verify_and_save`。
+    ///
+    /// - 只处理当前为空或当前无法加载的槽位；当前路径非空且
+    ///   `LoadedFont::open_index(path, current_face_index)` 成功时视为可用，不覆盖
+    ///   （即使检测到更严格的字体）。
+    /// - 空/不可加载时严格结果优先，没有严格结果才取替代候选并标记非严格。
+    /// - 写入路径与 face 索引并清掉该槽旧的 face/探测缓存，让后续保存验证重新探测。
+    /// - 没有候选的槽位保持原样，不猜、不借用其他槽位的字体。
+    pub fn fill_from_detection(&mut self, report: &DetectionReport) -> FillSummary {
+        let mut summary = FillSummary::default();
+        for slot in Slot::ALL {
+            let i = slot_index(slot);
+            let current = self.paths[i].trim().to_owned();
+            if !current.is_empty()
+                && LoadedFont::open_index(Path::new(&current), self.selected_face[i]).is_ok()
+            {
+                summary.skipped_available += 1;
+                continue;
+            }
+            let target = slot.target();
+            let strict = report
+                .matches
+                .iter()
+                .find(|font| font.target == target && font.strict);
+            let alternative = report
+                .matches
+                .iter()
+                .find(|font| font.target == target && !font.strict);
+            let Some(chosen) = strict.or(alternative) else {
+                summary.no_candidate += 1;
+                continue;
+            };
+            let path = chosen.path.to_string_lossy().into_owned();
+            self.paths[i] = path.clone();
+            self.selected_face[i] = chosen.face_index;
+            self.probed_paths[i].clear();
+            self.face_lists[i].clear();
+            if chosen.strict {
+                self.non_strict_paths[i] = None;
+                summary.filled_strict += 1;
+            } else {
+                self.non_strict_paths[i] = Some(path);
+                summary.filled_alternative += 1;
+            }
+        }
+        // 重新探测被改动槽位的 face 列表；selected_face 在文件范围内保持（TTC face 不丢失）。
+        self.refresh_face_lists(false);
+
+        let total = summary.filled_strict + summary.filled_alternative;
+        let message = if total == 0 {
+            if summary.skipped_available > 0 {
+                "没有可填入的空缺槽位（已有可用路径不覆盖）。".to_owned()
+            } else {
+                "没有可填入的检测结果：未找到可用候选，槽位保持原样。".to_owned()
+            }
+        } else {
+            let mut message = format!(
+                "已填入 {total} 个槽位（严格 {}、替代 {}）",
+                summary.filled_strict, summary.filled_alternative
+            );
+            if summary.skipped_available > 0 {
+                message.push_str(&format!(
+                    "，跳过 {} 个已有可用路径",
+                    summary.skipped_available
+                ));
+            }
+            if summary.filled_alternative > 0 {
+                message.push_str("；当前包含非严格口径字体，请确认后再点“保存”");
+            } else {
+                message.push_str("；请检查后点“保存”");
+            }
+            message.push('。');
+            message
+        };
+        self.fill_message = Some(message);
+        summary
     }
 
     /// 构造 `FontConfig`；五个必填角色有空白时不构造，返回带角色与配置路径说明的错误。
@@ -284,6 +440,10 @@ impl FontSetupForm {
         }
         self.messages = messages;
         self.last_ok = true;
+        // 保存成功后旧的“填入检测结果 / 非严格口径，请确认后再点保存”提示已过期：
+        // 配置已写盘并可加载，清掉以免继续要求再点“保存”。
+        self.fill_message = None;
+        self.non_strict_paths = Default::default();
         Some(config)
     }
 
@@ -381,6 +541,7 @@ impl FontSetupForm {
                     && let Some(first) = paths.first()
                 {
                     self.paths[i] = first.to_string_lossy().into_owned();
+                    self.non_strict_paths[i] = None;
                 }
                 continue;
             }
@@ -438,6 +599,7 @@ impl FontSetupForm {
             if let Some(paths) = ui.file_dialog_result(dialog_key.as_str()) {
                 if let Some(first) = paths.first() {
                     self.paths[i] = first.to_string_lossy().into_owned();
+                    self.non_strict_paths[i] = None;
                 }
             }
         }

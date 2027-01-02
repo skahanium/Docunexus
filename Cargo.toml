@@ -28,10 +28,11 @@ pulldown-cmark = { version = "=0.13.6", default-features = false }
 # toml 1.2 的 Value / Table 强依赖 serde feature，躲不开（纯 Rust，无 C 编译）。
 toml = "=1.2.3"
 miniz_oxide = "=0.9.1"
-# 只给 dnx-font 的已安装检测用：问 GDI "这个名字能不能解析到一个字体"（V-08）。
-# feature 收窄到 Gdi 一个模块；它经 Win32_Graphics → Win32 → Win32_Foundation 传递依赖，
-# 不会把整个 windows crate 的表面都编进来。代价是 dnx-font 要放开 unsafe，见 ADR-0012。
-windows = { version = "=0.62.2", features = ["Win32_Graphics_Gdi"] }
+# 只给 dnx-font 的已安装检测与字体注册表读取用：问 GDI "这个名字能不能解析到一个字体"（V-08），
+# 读 HKLM/HKCU 的字体登记项拿字体文件路径（S5.9）。
+# feature 收窄到 Gdi 与 Registry 两个模块；它们经 Win32_Graphics / Win32_System → Win32 → Win32_Foundation
+# 传递依赖，不会把整个 windows crate 的表面都编进来。代价是 dnx-font 要放开 unsafe，见 ADR-0012。
+windows = { version = "=0.62.2", features = ["Win32_Graphics_Gdi", "Win32_System_Registry"] }
 
 # dnx-app 用：界面框架，CPU 软件渲染、纯 Rust、无 C 工具链、无网络库（ADR-0010、C-42）。
 # 精确锁死 =0.4.2，不追 0.4.3（C-56）；升级前须按界面与交互规范 §8 跑探针与冒烟清单。

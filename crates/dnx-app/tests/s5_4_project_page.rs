@@ -270,6 +270,7 @@ fn set_project_meta(root: &Path, meta: &ProjectMeta) {
 fn write_settings(settings: &Path, last_project: Option<&Path>, theme: ThemePreference) {
     let value = AppSettings {
         theme,
+        font_guide_dismissed: false,
         default_template: None,
         last_project: last_project.map(|p| p.to_string_lossy().into_owned()),
     };

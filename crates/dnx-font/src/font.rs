@@ -139,6 +139,31 @@ impl LoadedFont {
         faces_in(&bytes, path)
     }
 
+    /// 读文件里每个 face 的全部 name ID 1 家族名（按 face 索引顺序）。
+    ///
+    /// 与 [`LoadedFont::faces`] 不同：保留每个 face 的所有语言记录（如 `FangSong` 与 `仿宋`），
+    /// 供本机字体探测按候选别名定位正确 face（S5.9 §3.1）；只读一次文件字节。
+    pub fn all_face_family_names(path: &Path) -> Result<Vec<Vec<String>>, FontError> {
+        let bytes = read_bytes(path)?;
+        let faces: Vec<Vec<String>> = FontRef::fonts(&bytes)
+            .map(|face| match face {
+                Ok(font) => read_names(&font, StringId::FAMILY_NAME),
+                Err(_) => Vec::new(),
+            })
+            .collect();
+        if faces.is_empty() {
+            return Err(FontError::Unparsable {
+                path: path.to_path_buf(),
+            });
+        }
+        if faces.iter().all(Vec::is_empty) {
+            return Err(FontError::NoFamilyName {
+                path: path.to_path_buf(),
+            });
+        }
+        Ok(faces)
+    }
+
     /// name ID 1 的家族名（英文记录，没有英文就取第一条）。
     ///
     /// **不一定能写进 docx**：系统注册的可能是不在这一条里的另一个语言版本

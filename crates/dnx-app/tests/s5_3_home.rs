@@ -289,6 +289,7 @@ fn write_settings(
 ) {
     let value = AppSettings {
         theme,
+        font_guide_dismissed: false,
         default_template: default_template.map(str::to_owned),
         last_project: last_project.map(|p| p.to_string_lossy().into_owned()),
     };

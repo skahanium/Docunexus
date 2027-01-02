@@ -15,14 +15,14 @@ use std::path::Path;
 
 use cpui::{IconName, Style, Ui};
 
-use crate::fonts::FontState;
+use crate::fonts::{FontDetectionState, FontState};
 use crate::settings::ThemePreference;
 
 use super::Screen;
-use super::font_form::FontSetupForm;
+use super::font_form::{FontSetupForm, Slot};
 use super::inspector::{TemplatesUi, show_templates_page};
 use super::theme::{
-    BORDER_WIDTH, ICONBAR_BUTTON_SIZE, PANEL_PADDING, RADIUS_SM, SETTINGS_NAV_ITEM_HEIGHT,
+    BORDER_WIDTH, ICONBAR_BUTTON_SIZE, PANEL_PADDING, RADIUS_MD, RADIUS_SM, SETTINGS_NAV_ITEM_HEIGHT,
     SETTINGS_NAV_WIDTH, SETTINGS_PANEL_HEIGHT, SETTINGS_PANEL_WIDTH, SPACE_1, SPACE_2, SPACE_3,
     SPACE_4, SPACE_6, TEXT_BODY, TEXT_CAPTION, TEXT_META, TEXT_SECTION, TEXT_TITLE, Tokens,
     UiFonts, panel_style,
@@ -147,6 +147,8 @@ pub struct SettingsPanelOutcome {
     pub font_saved: bool,
     /// 点“重新检查字体”。
     pub recheck_fonts_requested: bool,
+    /// 点“重新探测”（清掉旧报告并重新启动后台探测，S5.9 §3.2）。
+    pub redetect_fonts_requested: bool,
     /// 点“导出备份”。
     pub export_backup_clicked: bool,
     /// 点“从备份恢复”。
@@ -165,6 +167,10 @@ pub struct SettingsPanelArgs<'a> {
     pub fonts_toml: &'a Path,
     /// 当前公文字体状态（S5.8 §3.5：状态文字与是否可用都从 `FontState` 派生）。
     pub font_state: &'a FontState,
+    /// 本机字体探测会话状态（S5.9 §3.2）。
+    pub font_detection: &'a FontDetectionState,
+    /// 引导关闭标记写盘失败提示（非阻断，S5.9 §3.4）。
+    pub font_guide_warning: Option<&'a str>,
     /// 主题写 `ui.toml` 失败时的提示（“主题选择未能保存…”）。
     pub theme_save_warning: Option<&'a str>,
     /// 最近一次属性备份导出 / 恢复成功提示。
@@ -190,6 +196,8 @@ pub fn show_settings_panel(
         font_form,
         fonts_toml,
         font_state,
+        font_detection,
+        font_guide_warning,
         theme_save_warning,
         backup_message,
         backup_error,
@@ -287,6 +295,8 @@ pub fn show_settings_panel(
                                     font_form,
                                     fonts_toml,
                                     font_state,
+                                    font_detection,
+                                    font_guide_warning,
                                     &mut outcome,
                                     tokens,
                                     ui_fonts,
@@ -431,13 +441,16 @@ fn show_general_page(
         .text_color(tokens.text_muted);
 }
 
-/// 字体子页（§3.4）：现有字体验证状态、重新检查字体与共用的紧凑字体表单。
+/// 字体子页（§3.4；S5.9 §3.3 增加本机字体检测卡片与“填入检测结果”）：现有字体验证状态、
+/// 重新检查字体、本机字体检测卡片与共用的紧凑字体表单。
 #[allow(clippy::too_many_arguments)]
 fn show_fonts_page(
     ui: &mut Ui<'_>,
     font_form: &mut FontSetupForm,
     fonts_toml: &Path,
     font_state: &FontState,
+    font_detection: &FontDetectionState,
+    font_guide_warning: Option<&str>,
     outcome: &mut SettingsPanelOutcome,
     tokens: &Tokens,
     ui_fonts: UiFonts,
@@ -458,6 +471,152 @@ fn show_fonts_page(
     if ui.button("重新检查字体").clicked() {
         outcome.recheck_fonts_requested = true;
     }
+    if let Some(warning) = font_guide_warning {
+        ui.text(warning)
+            .w_fill()
+            .text_size(TEXT_CAPTION)
+            .text_color(tokens.error);
+    }
+
+    // 本机字体检测卡片（S5.9 §3.3）：探测只提供候选，只有点“填入检测结果”才改表单。
+    ui.column()
+        .w_fill()
+        .p(SPACE_3)
+        .rounded(RADIUS_MD)
+        .bg(tokens.surface_alt)
+        .gap(SPACE_2)
+        .children(|ui| {
+            ui.row()
+                .w_fill()
+                .items_center()
+                .gap(SPACE_2)
+                .children(|ui| {
+                    ui.text("本机字体检测")
+                        .text_size(TEXT_SECTION)
+                        .text_color(tokens.text);
+                    ui.spacer();
+                    let running = font_detection.is_running();
+                    if ui.button("重新探测").disabled(running).clicked() && !running {
+                        outcome.redetect_fonts_requested = true;
+                    }
+                });
+            match font_detection {
+                FontDetectionState::Idle => {
+                    ui.text("进入本页后自动检测")
+                        .text_size(TEXT_CAPTION)
+                        .text_color(tokens.text_muted);
+                }
+                FontDetectionState::Running { .. } => {
+                    ui.text("正在检测本机字体…")
+                        .text_size(TEXT_CAPTION)
+                        .text_color(tokens.text_muted);
+                }
+                FontDetectionState::Failed(reason) => {
+                    ui.text(format!("本机字体检测不可用：{reason}"))
+                        .w_fill()
+                        .text_size(TEXT_CAPTION)
+                        .text_color(tokens.error);
+                    ui.text("可继续手动填写字体路径并保存；探测失败不影响字体验证与导出判断。")
+                        .w_fill()
+                        .text_size(TEXT_CAPTION)
+                        .text_color(tokens.text_muted);
+                }
+                FontDetectionState::Done(report) => {
+                    for slot in Slot::ALL {
+                        let target = slot.target();
+                        let strict = report
+                            .matches
+                            .iter()
+                            .filter(|font| font.target == target && font.strict);
+                        let alternatives = report
+                            .matches
+                            .iter()
+                            .filter(|font| font.target == target && !font.strict);
+                        let strict_count = report
+                            .matches
+                            .iter()
+                            .filter(|font| font.target == target && font.strict)
+                            .count();
+                        let alternative_count = report
+                            .matches
+                            .iter()
+                            .filter(|font| font.target == target && !font.strict)
+                            .count();
+                        ui.column().w_fill().gap(SPACE_1).children(|ui| {
+                            ui.text(slot.label())
+                                .text_size(TEXT_BODY)
+                                .text_color(tokens.text);
+                            if let Some(first) = strict.into_iter().next() {
+                                ui.text(format!(
+                                    "严格口径：{}（{}，face {}）",
+                                    first.family,
+                                    first.path.display(),
+                                    first.face_index
+                                ))
+                                .w_fill()
+                                .text_size(TEXT_CAPTION)
+                                .text_color(tokens.success);
+                                if strict_count > 1 {
+                                    ui.text(format!("另有 {} 个严格候选", strict_count - 1))
+                                        .w_fill()
+                                        .text_size(TEXT_CAPTION)
+                                        .text_color(tokens.text_muted);
+                                }
+                            } else if slot == Slot::ExtB && alternative_count == 0 {
+                                ui.text("可选，未找到")
+                                    .w_fill()
+                                    .text_size(TEXT_CAPTION)
+                                    .text_color(tokens.text_muted);
+                            } else {
+                                ui.text("未找到严格口径字体")
+                                    .w_fill()
+                                    .text_size(TEXT_CAPTION)
+                                    .text_color(tokens.text_muted);
+                            }
+                            if let Some(first) = alternatives.into_iter().next() {
+                                ui.text(format!(
+                                    "替代（非严格口径）：{}（{}，face {}）",
+                                    first.family,
+                                    first.path.display(),
+                                    first.face_index
+                                ))
+                                .w_fill()
+                                .text_size(TEXT_CAPTION)
+                                .text_color(tokens.warning);
+                                if alternative_count > 1 {
+                                    ui.text(format!("另有 {} 个替代候选", alternative_count - 1))
+                                        .w_fill()
+                                        .text_size(TEXT_CAPTION)
+                                        .text_color(tokens.text_muted);
+                                }
+                            }
+                        });
+                    }
+                    for note in &report.notes {
+                        ui.text(note.as_str())
+                            .w_fill()
+                            .text_size(TEXT_CAPTION)
+                            .text_color(tokens.text_muted);
+                    }
+                    if ui.button("填入检测结果").clicked() {
+                        font_form.fill_from_detection(report);
+                    }
+                }
+            }
+            if let Some(message) = font_form.fill_message.as_deref() {
+                ui.text(message)
+                    .w_fill()
+                    .text_size(TEXT_CAPTION)
+                    .text_color(tokens.text_muted);
+            }
+            if font_form.uses_non_strict_font() {
+                ui.text("当前包含非严格口径字体（替代候选）；可确认后点“保存”，不会被自动拒绝或替换。")
+                    .w_fill()
+                    .text_size(TEXT_CAPTION)
+                    .text_color(tokens.warning);
+            }
+        });
+
     ui.text("保存时逐角色验证字体文件：全部通过才写 fonts.toml（C-62）。")
         .text_size(TEXT_CAPTION)
         .text_color(tokens.text_muted);

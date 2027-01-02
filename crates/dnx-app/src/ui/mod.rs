@@ -1,20 +1,21 @@
 //! 界面层：唯一允许导入 cpui 的模块树（C-56）。
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
-use cpui::{App, FileDialog, Options, Ui, Window};
+use cpui::{App, FileDialog, Options, Ui, Waker, Window};
 use dnx_core::{Spec, Template};
 use dnx_doc::{
     load_project_meta, load_template, template_path, to_spec, validate_template,
 };
-use dnx_font::FontSet;
+use dnx_font::{DetectionReport, FontSet};
 use dnx_vcs::{ObjectId, Repository};
 
 use crate::attrs::{self, FlushOutcome, ProjectAttrs};
 use crate::autosave::SaveError;
 use crate::draft::EditorSession;
-use crate::fonts::FontState;
+use crate::fonts::{FontDetectionState, FontState};
 use crate::export::{ExportError, ExportInputs, ExportOutcome, TemplateChoice, VersionExportInputs, TemplateForm};
 use crate::history::{self, HistoryError, HistoryRequest, HistorySnapshot, PendingOp};
 use crate::library::{self, ProjectSummary, RegistryLoad};
@@ -27,6 +28,7 @@ pub mod editor_screen;
 // 本模块里的 `export::` 指界面层，编排层一律写全路径 `crate::export::`。
 pub mod export;
 pub mod font_form;
+pub mod font_guide;
 pub mod history_panel;
 pub mod home;
 pub mod inspector;
@@ -153,6 +155,15 @@ pub struct DnxApp {
     /// 当前公文字体状态（S5.8 §3.1：统一取代旧的 `fonts` / 字体验证状态 / 布尔值三处状态；
     /// 只用于界面提示与编辑器校验参数，导出是否放行仍以每次读盘为准）。
     pub font_state: FontState,
+    /// 本机字体探测会话状态（S5.9 §3.2：启动为 `Idle`，不持久化、不启动扫描）。
+    pub font_detection: FontDetectionState,
+    /// 字体探测入口（默认调用 `dnx_font::detect_fonts`；测试可注入确定性结果）。
+    font_detector: Arc<dyn Fn() -> Result<DetectionReport, String> + Send + Sync>,
+    /// 当前帧的 cpui 唤醒器（`shell::show_screen` 每帧刷新；后台字体探测结束时用它请求重绘，
+    /// 否则空闲时结果已就绪但界面停在“正在检测本机字体…”）。
+    frame_waker: Option<Waker>,
+    /// 引导关闭标记写 `ui.toml` 失败时的非阻断提示（S5.9 §3.4）。
+    pub font_guide_warning: Option<String>,
     /// cpui 窗口渲染字体种类（界面 / 展示 / 编辑区；与 `run()` 的 `Options::fonts` 同源）。
     ui_fonts: UiFonts,
     /// 当前公文的编辑会话（`None` 表示未选中或打开失败）。
@@ -235,6 +246,10 @@ impl DnxApp {
             sidebar_state: SidebarState::default(),
             workspace: None,
             font_state,
+            font_detection: FontDetectionState::Idle,
+            font_detector: Arc::new(|| dnx_font::detect_fonts().map_err(|err| err.to_string())),
+            frame_waker: None,
+            font_guide_warning: None,
             ui_fonts: UiFonts::default(),
             editor: None,
             project_attrs: None,
@@ -1877,6 +1892,107 @@ impl DnxApp {
         self.ui_fonts
     }
 
+    /// 本机字体探测是否未启动（启动后 `Idle` → `Running` / `Done` / `Failed`）。
+    pub fn font_detection_idle(&self) -> bool {
+        self.font_detection.is_idle()
+    }
+
+    /// 启动一次后台字体探测（S5.9 §3.2）。
+    ///
+    /// 运行中忽略重复触发；已有 `Done` 缓存时由调用方决定是否启动（“重新探测”会
+    /// 清掉旧报告后调用本方法）。线程只发送一次结果，不阻塞 UI，也不写任何配置。
+    pub fn start_font_detection(&mut self) {
+        if self.font_detection.is_running() {
+            return;
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        // 先置为 Running 再起线程：线程若立即完成并在发送后唤醒，下一帧一定能取到结果。
+        self.font_detection = FontDetectionState::Running { receiver };
+        let detector = Arc::clone(&self.font_detector);
+        let waker = self.frame_waker.clone();
+        std::thread::spawn(move || {
+            let result = detector();
+            let _ = sender.send(result);
+            // 空闲时框架不会自动重绘：完成后主动请求下一帧，让 `poll_font_detection` 取走结果。
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        });
+    }
+
+    /// 记下当前帧的唤醒器（每帧由 `shell::show_screen` 刷新；仅用于后台探测完成后请求重绘）。
+    pub(crate) fn remember_frame_waker(&mut self, waker: Waker) {
+        self.frame_waker = Some(waker);
+    }
+
+    /// 测试注入当前帧唤醒器：验证后台字体探测完成后会请求下一帧重绘。
+    pub fn set_frame_waker_for_test(&mut self, waker: Waker) {
+        self.remember_frame_waker(waker);
+    }
+
+    /// 每帧轮询后台探测结果（`shell::show_screen` 开头统一调用）：`Ok` → `Done`，
+    /// `Err` → `Failed`；线程提前断开按失败处理。运行中 `try_recv` 为空时保持。
+    pub fn poll_font_detection(&mut self) {
+        let next = match &self.font_detection {
+            FontDetectionState::Running { receiver } => match receiver.try_recv() {
+                Ok(Ok(report)) => Some(FontDetectionState::Done(report)),
+                Ok(Err(reason)) => Some(FontDetectionState::Failed(reason)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(
+                    FontDetectionState::Failed("字体探测线程提前结束".to_owned()),
+                ),
+            },
+            _ => None,
+        };
+        if let Some(state) = next {
+            self.font_detection = state;
+        }
+    }
+
+    /// 测试注入确定性探测函数（重置会话状态为 `Idle`；不依赖真实线程时序与真实字体）。
+    pub fn set_font_detector_for_test<F>(&mut self, detector: F)
+    where
+        F: Fn() -> Result<DetectionReport, String> + Send + Sync + 'static,
+    {
+        self.font_detector = Arc::new(detector);
+        self.font_detection = FontDetectionState::Idle;
+    }
+
+    /// 测试直接设置探测结果：状态立即为 `Done` / `Failed`，并把后续探测函数固定为
+    /// 同一结果（“重新探测”也走注入结果，不触碰真实系统字体）。
+    pub fn set_font_detection_for_test(&mut self, result: Result<DetectionReport, String>) {
+        let injected = result.clone();
+        self.font_detection = match result {
+            Ok(report) => FontDetectionState::Done(report),
+            Err(reason) => FontDetectionState::Failed(reason),
+        };
+        self.font_detector = Arc::new(move || injected.clone());
+    }
+
+    /// 当前是否已关闭首次字体引导横幅（S5.9 §3.4）。
+    pub fn font_guide_dismissed(&self) -> bool {
+        self.settings.font_guide_dismissed
+    }
+
+    /// 写入 `font_guide_dismissed`（`true` 为点“稍后”，`false` 为成功保存字体后重置）。
+    ///
+    /// 先置内存值（写盘失败时内存状态仍生效），写盘前合并磁盘上的 `default_template` /
+    /// `last_project`（不覆盖其它键，`theme` 以当前会话为准）；写盘失败给出非阻断提示。
+    pub fn set_font_guide_dismissed(&mut self, dismissed: bool) {
+        self.settings.font_guide_dismissed = dismissed;
+        if let Ok(disk) = load_settings(&self.settings_path) {
+            self.settings.default_template = disk.default_template;
+            self.settings.last_project = disk.last_project;
+        }
+        if let Err(err) = save_settings(&self.settings_path, &self.settings) {
+            let warning = format!("字体引导关闭状态未能保存：{err}");
+            self.font_guide_warning = Some(warning.clone());
+            self.sidebar_state.status_bar = warning;
+        } else {
+            self.font_guide_warning = None;
+        }
+    }
+
     /// 重新检查当前 `fonts.toml` 与字体文件是否仍可加载（S4.9 §3.1 顶部状态；S5.8 §3.1）。
     ///
     /// 更新 [`FontState`] 并联动编辑器：由通过变失败时清空有效字体缓存并作废编辑器字体
@@ -1908,11 +2024,19 @@ impl DnxApp {
         if let Some(session) = self.editor.as_mut() {
             session.draft.invalidate();
         }
-        self.sidebar_state.status_bar = if available {
+        if available {
+            // S5.9 §3.4：成功保存字体后重置引导关闭标记（字体再次失效时横幅再出现一次）。
+            self.set_font_guide_dismissed(false);
+        }
+        let mut status = if available {
             "字体配置已保存并生效（已打开的公文实时重算校验）".to_owned()
         } else {
             "字体配置已写盘，但重新加载字体集失败，请检查配置。".to_owned()
         };
+        if available && let Some(warning) = self.font_guide_warning.as_deref() {
+            status.push_str(&format!("；{warning}"));
+        }
+        self.sidebar_state.status_bar = status;
     }
 
     /// 处理设置页发起的导出备份文件对话框回调：`export_meta_backup`（C-65）。
@@ -2006,8 +2130,10 @@ impl DnxApp {
 
     fn persist_theme(&mut self, next: ThemePreference) {
         self.settings.theme = next;
-        // 写盘前合并磁盘上最新的 default_template / last_project，避免用内存快照覆盖刚写入的其它键。
+        // 写盘前合并磁盘上最新的 font_guide_dismissed / default_template / last_project，
+        // 避免用内存快照覆盖刚写入的其它键（S5.9：关闭标记只增不减）。
         if let Ok(disk) = load_settings(&self.settings_path) {
+            self.settings.font_guide_dismissed |= disk.font_guide_dismissed;
             self.settings.default_template = disk.default_template;
             self.settings.last_project = disk.last_project;
         }
@@ -2064,6 +2190,10 @@ impl DnxApp {
             SettingsSection::Fonts => {
                 self.recheck_fonts_status();
                 self.font_form = FontSetupForm::from_config_file(&self.fonts_toml_path);
+                // S5.9 §3.2：首次进入字体子页且为 Idle 时懒启动一次探测；Done 用缓存不重跑。
+                if self.font_detection.is_idle() {
+                    self.start_font_detection();
+                }
             }
             SettingsSection::Templates => {
                 self.templates_ui.refreshed_once = true;
@@ -2085,6 +2215,8 @@ impl DnxApp {
             font_form: &mut self.font_form,
             fonts_toml: &self.fonts_toml_path,
             font_state: &self.font_state,
+            font_detection: &self.font_detection,
+            font_guide_warning: self.font_guide_warning.as_deref(),
             theme_save_warning: self.theme_save_warning.as_deref(),
             backup_message: self.backup_message.as_deref(),
             backup_error: self.backup_error.as_deref(),
@@ -2117,6 +2249,10 @@ impl DnxApp {
         }
         if outcome.recheck_fonts_requested {
             self.recheck_fonts_status();
+        }
+        if outcome.redetect_fonts_requested {
+            // S5.9 §3.2：清掉旧报告并重新启动；运行中 start_font_detection 会忽略。
+            self.start_font_detection();
         }
         if outcome.export_backup_clicked {
             self.backup_message = None;
@@ -2197,6 +2333,8 @@ impl DnxApp {
             tokens,
             self.ui_fonts,
             self.font_state.issue(),
+            self.settings.font_guide_dismissed,
+            self.font_guide_warning.as_deref(),
         );
         if let Some(key) = outcome.folder_request {
             let title = match key {
@@ -2230,8 +2368,11 @@ impl DnxApp {
         if outcome.settings_clicked {
             self.open_settings_at(SettingsSection::General);
         }
-        if outcome.font_settings_clicked {
+        if outcome.font_settings_clicked || outcome.font_guide_settings_clicked {
             self.open_settings_at(SettingsSection::Fonts);
+        }
+        if outcome.font_guide_dismissed_clicked {
+            self.set_font_guide_dismissed(true);
         }
     }
 
@@ -2258,6 +2399,8 @@ impl DnxApp {
                 tokens,
                 ui_fonts: self.ui_fonts,
                 font_issue: self.font_state.issue(),
+                font_guide_dismissed: self.settings.font_guide_dismissed,
+                font_guide_warning: self.font_guide_warning.as_deref(),
             },
         );
         if outcome.back_clicked {
@@ -2287,8 +2430,11 @@ impl DnxApp {
             if outcome.global_settings_clicked {
                 self.open_settings_at(SettingsSection::General);
             }
-            if outcome.font_settings_clicked {
+            if outcome.font_settings_clicked || outcome.font_guide_settings_clicked {
                 self.open_settings_at(SettingsSection::Fonts);
+            }
+            if outcome.font_guide_dismissed_clicked {
+                self.set_font_guide_dismissed(true);
             }
             if outcome.close_settings_clicked {
                 match self.flush() {
@@ -2410,6 +2556,8 @@ impl DnxApp {
                 workspace_dirty,
                 export_enabled,
                 settings_open: self.settings_overlay.open,
+                font_guide_dismissed: self.settings.font_guide_dismissed,
+                font_guide_warning: self.font_guide_warning.as_deref(),
             },
             tokens,
         );
@@ -2427,8 +2575,11 @@ impl DnxApp {
         if outcome.open_settings_clicked {
             self.open_settings_at(SettingsSection::General);
         }
-        if outcome.font_settings_clicked {
+        if outcome.font_settings_clicked || outcome.font_guide_settings_clicked {
             self.open_settings_at(SettingsSection::Fonts);
+        }
+        if outcome.font_guide_dismissed_clicked {
+            self.set_font_guide_dismissed(true);
         }
         if outcome.commit_clicked {
             ui.open_dialog(inspector::COMMIT_DIALOG_KEY);

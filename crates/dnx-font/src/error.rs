@@ -64,6 +64,11 @@ pub enum FontError {
         /// 失败的调用名。
         call: &'static str,
     },
+    /// 本机字体探测入口不可用（注册表与字体目录都读不出来）。
+    DetectUnavailable {
+        /// 不可用的原因。
+        reason: String,
+    },
 }
 
 impl fmt::Display for FontError {
@@ -99,6 +104,9 @@ impl fmt::Display for FontError {
                 write!(f, "字体「{family}」在本机未安装，无法读取字形表")
             }
             FontError::Gdi { call } => write!(f, "GDI 调用失败：{call}"),
+            FontError::DetectUnavailable { reason } => {
+                write!(f, "本机字体检测不可用：{reason}")
+            }
         }
     }
 }

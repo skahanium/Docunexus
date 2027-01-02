@@ -5,10 +5,12 @@
 //! 预检使用。导出与历史版本另存仍以磁盘读取为准（见 [`crate::export::font_block_reason`]），
 //! 本模块的状态只用于界面显示。
 
+use std::fmt;
 use std::path::Path;
+use std::sync::mpsc;
 
 use dnx_doc::{load_font_config, load_fonts};
-use dnx_font::FontSet;
+use dnx_font::{DetectionReport, FontSet};
 
 /// 字体配置不可用的原因（成功可用时为 `None`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +107,68 @@ impl FontState {
             (_, Some(FontIssue::NotConfigured)) => "未配置（尚未配置字体文件）".to_owned(),
             (_, Some(FontIssue::Invalid(reason))) => reason.clone(),
             _ => "字体状态未知".to_owned(),
+        }
+    }
+}
+
+/// 本机字体探测会话状态（S5.9 §3.2）。
+///
+/// 只在本次会话内缓存：不写入 `ui.toml`、不持久化；`DnxApp::new` 时为 `Idle`，
+/// 启动不触发探测，首次进入设置 → 字体子页才启动后台线程。
+pub enum FontDetectionState {
+    /// 尚未触发探测（进入字体子页时自动启动一次）。
+    Idle,
+    /// 后台线程探测中（每帧 `try_recv` 轮询；运行中忽略重复触发）。
+    Running {
+        /// 后台线程回传结果的通道。
+        receiver: mpsc::Receiver<Result<DetectionReport, String>>,
+    },
+    /// 探测完成，缓存本会话结果。
+    Done(DetectionReport),
+    /// 探测入口不可用；界面显示 `本机字体检测不可用：<原因>`，手动表单保持可用。
+    Failed(String),
+}
+
+impl fmt::Debug for FontDetectionState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Idle => write!(f, "Idle"),
+            Self::Running { .. } => write!(f, "Running"),
+            Self::Done(report) => write!(
+                f,
+                "Done({} matches, {} notes)",
+                report.matches.len(),
+                report.notes.len()
+            ),
+            Self::Failed(reason) => write!(f, "Failed({reason})"),
+        }
+    }
+}
+
+impl FontDetectionState {
+    /// 探测是否正在运行（运行中禁用“重新探测”并忽略重复点击）。
+    pub fn is_running(&self) -> bool {
+        matches!(self, Self::Running { .. })
+    }
+
+    /// 是否仍为初始未启动状态。
+    pub fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+
+    /// 已完成时的探测报告（缓存）。
+    pub fn report(&self) -> Option<&DetectionReport> {
+        match self {
+            Self::Done(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// 探测失败时的原因。
+    pub fn failed_reason(&self) -> Option<&str> {
+        match self {
+            Self::Failed(reason) => Some(reason),
+            _ => None,
         }
     }
 }

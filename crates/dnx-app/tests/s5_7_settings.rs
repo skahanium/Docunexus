@@ -303,6 +303,7 @@ fn open_fixture_sized(tag: &str, start: StartAt, width: f32, height: f32) -> Fix
         &settings,
         &AppSettings {
             theme: ThemePreference::Light,
+            font_guide_dismissed: true,
             default_template: Some("内部稿".to_owned()),
             last_project: Some(root.to_string_lossy().into_owned()),
         },
@@ -595,9 +596,10 @@ fn panel_toggle_preserves_screen_document_buffer_and_autosave_continues() {
     assert_eq!(fx.app.editor.as_ref().unwrap().draft.buffer, draft);
 }
 
-// 3（§4.3）：主题切换写 ui.toml 的 theme，保留磁盘 default_template、last_project，不新增 font_guide_dismissed。
+// 3（§4.3；S5.9 迁移）：主题切换写 ui.toml 的 theme，保留磁盘 default_template、last_project
+// 与 font_guide_dismissed（S5.9 起该键在白名单并总是写出），不覆盖其它键。
 #[test]
-fn theme_switch_merges_disk_settings_and_omits_font_guide_key() {
+fn theme_switch_merges_disk_settings_and_preserves_font_guide_dismissed() {
     let mut fx = open_fixture("theme", StartAt::Writing);
     fx.open_settings_via_gear();
     assert_eq!(fx.app.settings_overlay.section, SettingsSection::General);
@@ -624,10 +626,14 @@ fn theme_switch_merges_disk_settings_and_omits_font_guide_key() {
         Some(fx.root.to_string_lossy().as_ref()),
         "写盘前须合并磁盘上的 last_project"
     );
+    assert!(
+        saved.font_guide_dismissed,
+        "写盘前须合并磁盘上的 font_guide_dismissed（true）"
+    );
     let raw = std::fs::read_to_string(&fx.settings).unwrap();
     assert!(
-        !raw.contains("font_guide_dismissed"),
-        "S5.7 不得提前写入 font_guide_dismissed（S5.9 才加入）：{raw}"
+        raw.contains("font_guide_dismissed = true"),
+        "S5.9 起 font_guide_dismissed 应在白名单并写出：{raw}"
     );
     assert!(fx.app.settings_overlay.open, "主题写盘成功后面板不关闭");
 }

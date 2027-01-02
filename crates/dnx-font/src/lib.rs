@@ -12,11 +12,12 @@
 //! [`FontSet`] 从 [`FontConfig`]（五个角色的文件路径 + 可选的扩展 B + [`FontFaceIndices`]
 //! 可选 face 索引）加载：[`FontSet::load`] 任一失败即整体失败，但每个坏掉的文件都带回来。
 //!
-//! `unsafe` 只关在已安装检测那一个模块里，理由见该模块的文档。
+//! `unsafe` 只关在已安装检测与字体注册表读取那一个模块（`installed`）里，理由见该模块的文档。
 
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
+mod detect;
 mod error;
 mod font;
 mod installed;
@@ -25,6 +26,7 @@ mod set;
 #[cfg(test)]
 mod test_fonts;
 
+pub use detect::{DetectionReport, DetectedFont, FontTarget, detect_fonts};
 pub use error::FontError;
 pub use font::{FontMetrics, LoadedFont};
 pub use installed::{is_installed, load_installed_font_bytes, registered_names};

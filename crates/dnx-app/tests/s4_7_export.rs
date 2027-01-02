@@ -221,6 +221,7 @@ fn open_fixture(tag: &str, body: &str, default_template: Option<&str>) -> Fixtur
         &settings,
         &AppSettings {
             theme: ThemePreference::Light,
+            font_guide_dismissed: false,
             default_template: default_template.map(str::to_owned),
             last_project: None,
         },

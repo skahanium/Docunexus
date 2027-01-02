@@ -151,6 +151,10 @@ pub struct EditorScreenOutcome {
     pub open_settings_clicked: bool,
     /// 顶栏常驻字体提示被点击（打开设置 → 字体，S5.8 §3.5）。
     pub font_settings_clicked: bool,
+    /// 首次引导横幅“去配置字体”被点击（打开设置 → 字体且不置关闭标记，S5.9 §3.4）。
+    pub font_guide_settings_clicked: bool,
+    /// 首次引导横幅“稍后”被点击（写 `font_guide_dismissed = true`）。
+    pub font_guide_dismissed_clicked: bool,
 }
 
 /// 渲染写作页外框所需的全部可变状态与字体引用。
@@ -169,6 +173,10 @@ pub struct EditorScreenArgs<'a> {
     pub fonts: Option<&'a FontSet>,
     /// 当前字体状态问题（顶栏常驻提示与状态栏文案，S5.8 §3.2 §3.5）。
     pub font_issue: Option<&'a crate::fonts::FontIssue>,
+    /// 是否已关闭首次字体引导横幅（S5.9 §3.4）。
+    pub font_guide_dismissed: bool,
+    /// 引导关闭标记写盘失败提示。
+    pub font_guide_warning: Option<&'a str>,
     /// 当前公文编辑会话。
     pub editor: &'a mut Option<EditorSession>,
     /// 编辑器界面侧状态（查找条、唤醒排程）。
@@ -205,6 +213,8 @@ pub fn show_editor_screen(
         sidebar,
         fonts,
         font_issue,
+        font_guide_dismissed,
+        font_guide_warning,
         editor,
         editor_ui,
         project_attrs,
@@ -380,6 +390,26 @@ pub fn show_editor_screen(
                                     outcome.export_clicked = true;
                                 }
                             });
+
+                        // 首次字体引导横幅（S5.9 §3.4）：顶栏下方、主编辑区上方；不遮编辑区。
+                        match super::font_guide::show_font_guide_banner(
+                            ui,
+                            super::font_guide::FontGuideArgs {
+                                issue: font_issue,
+                                dismissed: font_guide_dismissed,
+                                warning: font_guide_warning,
+                            },
+                            tokens,
+                            ui_fonts,
+                        ) {
+                            super::font_guide::FontGuideAction::OpenFontSettings => {
+                                outcome.font_guide_settings_clicked = true;
+                            }
+                            super::font_guide::FontGuideAction::Dismiss => {
+                                outcome.font_guide_dismissed_clicked = true;
+                            }
+                            super::font_guide::FontGuideAction::None => {}
+                        }
 
                         // 主体行：编辑区（含左侧滑出）+ 右侧历史栏 / 历史面板。
                         ui.row().w_fill().h_fill().children(|ui| {

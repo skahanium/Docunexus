@@ -1,7 +1,8 @@
 //! 应用级配置 `ui.toml` 读写（《界面与交互规范》§7.1，编排层，不依赖 cpui）。
 //!
 //! 文件位置由调用方给出显式路径（`main.rs` 解析 `%APPDATA%\Docunexus\ui.toml`，测试传临时目录）。
-//! 三个键：`theme`（`"light"` / `"dark"`）、`default_template`、`last_project`（后两个可选）。
+//! 四个键：`theme`（`"light"` / `"dark"`）、`font_guide_dismissed`（布尔，缺省 `false`）、
+//! `default_template`、`last_project`（后两个可选）。
 //!
 //! 结果区分四种语义：
 //! - 文件不存在 → 返回 [`SettingsError::NotFound`]：界面在首次启动时不弹“配置损坏”对话框，
@@ -37,11 +38,13 @@ impl ThemePreference {
     }
 }
 
-/// 应用级配置三项。
+/// 应用级配置四项。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppSettings {
     /// 主题（缺省浅色）。
     pub theme: ThemePreference,
+    /// 是否关闭了首次字体引导横幅（缺省 `false`；S5.9 §3.4）。
+    pub font_guide_dismissed: bool,
     /// 默认导出模板名（不含 `.toml`）；`None` 表示用内置默认模板 `标准公文`。
     pub default_template: Option<String>,
     /// 上次打开的项目根目录；`None` 表示没有。
@@ -52,6 +55,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: ThemePreference::Light,
+            font_guide_dismissed: false,
             default_template: None,
             last_project: None,
         }
@@ -124,7 +128,7 @@ impl fmt::Display for SettingsError {
             }
             Self::UnknownKey { path, key } => write!(
                 f,
-                "配置损坏（{}）：白名单之外的键 `{key}`（只允许 theme、default_template、last_project）",
+                "配置损坏（{}）：白名单之外的键 `{key}`（只允许 theme、font_guide_dismissed、default_template、last_project）",
                 path.display()
             ),
             Self::InvalidType {
@@ -150,7 +154,12 @@ impl fmt::Display for SettingsError {
 
 impl std::error::Error for SettingsError {}
 
-const ALLOWED_KEYS: &[&str] = &["theme", "default_template", "last_project"];
+const ALLOWED_KEYS: &[&str] = &[
+    "theme",
+    "font_guide_dismissed",
+    "default_template",
+    "last_project",
+];
 
 /// 从显式路径读取 `ui.toml`。
 pub fn load_settings(path: &Path) -> Result<AppSettings, SettingsError> {
@@ -206,9 +215,24 @@ pub fn load_settings(path: &Path) -> Result<AppSettings, SettingsError> {
 
     Ok(AppSettings {
         theme,
+        font_guide_dismissed: optional_bool(path, &root, "font_guide_dismissed")?,
         default_template: optional_string(path, &root, "default_template")?,
         last_project: optional_string(path, &root, "last_project")?,
     })
+}
+
+fn optional_bool(path: &Path, root: &Table, key: &str) -> Result<bool, SettingsError> {
+    match root.get(key) {
+        None => Ok(false),
+        Some(value) => match value.as_bool() {
+            Some(flag) => Ok(flag),
+            None => Err(SettingsError::InvalidType {
+                path: path.to_path_buf(),
+                key: key.to_owned(),
+                expected: "布尔值",
+            }),
+        },
+    }
 }
 
 fn optional_string(
@@ -231,10 +255,14 @@ fn optional_string(
 
 /// 把配置写到显式路径（`write_atomically` 原子写）。
 ///
-/// `theme` 总是写出；`default_template` / `last_project` 为 `None` 时不写对应键。
+/// `theme` 与 `font_guide_dismissed` 总是写出；`default_template` / `last_project` 为 `None` 时不写对应键。
 /// 字符串值写成单引号字面量避免 Windows 路径反斜杠转义（含单引号时退回双引号并转义）。
 pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<(), SettingsError> {
-    let mut text = format!("theme = '{}'\n", settings.theme.as_str());
+    let mut text = format!(
+        "theme = '{}'\nfont_guide_dismissed = {}\n",
+        settings.theme.as_str(),
+        settings.font_guide_dismissed
+    );
     if let Some(template) = &settings.default_template {
         push_toml_string(&mut text, "default_template", template);
     }
@@ -300,31 +328,40 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_all_three_keys_and_omitted_optional_keys_read_none() {
+    fn round_trips_all_four_keys_and_omitted_optional_keys_read_defaults() {
         let dir = TempDir::new("roundtrip");
         let path = dir.join("sub/ui.toml");
 
         let full = AppSettings {
             theme: ThemePreference::Dark,
+            font_guide_dismissed: true,
             default_template: Some("内部稿".to_owned()),
             last_project: Some(r"D:\公文 项目\2026".to_owned()),
         };
         save_settings(&path, &full).expect("写入成功");
         assert_eq!(load_settings(&path).unwrap(), full);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("font_guide_dismissed = true"), "{text}");
 
         let minimal = AppSettings::default();
         save_settings(&path, &minimal).expect("覆盖写入成功");
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("default_template"), "{text}");
         assert!(!text.contains("last_project"), "{text}");
+        assert!(
+            text.contains("font_guide_dismissed = false"),
+            "font_guide_dismissed 总是写出：{text}"
+        );
         let back = load_settings(&path).unwrap();
         assert_eq!(back.theme, ThemePreference::Light);
+        assert!(!back.font_guide_dismissed);
         assert_eq!(back.default_template, None);
         assert_eq!(back.last_project, None);
 
-        // 深色主题 + 省略可选键：theme 保留，两个可选键不写、读回为 None
+        // 深色主题 + 省略可选键：theme 保留，两个可选键不写、读回为 None；关闭标记缺省 false
         let dark_only = AppSettings {
             theme: ThemePreference::Dark,
+            font_guide_dismissed: false,
             default_template: None,
             last_project: None,
         };
@@ -333,6 +370,30 @@ mod tests {
         assert!(!text.contains("default_template"), "{text}");
         assert!(!text.contains("last_project"), "{text}");
         assert_eq!(load_settings(&path).unwrap(), dark_only);
+
+        // 旧版 ui.toml 没有 font_guide_dismissed：按 false 读回，不报错
+        std::fs::write(&path, "theme = 'dark'\ndefault_template = '内部稿'\n").unwrap();
+        let legacy = load_settings(&path).expect("旧配置应可读");
+        assert_eq!(legacy.theme, ThemePreference::Dark);
+        assert!(!legacy.font_guide_dismissed);
+        assert_eq!(legacy.default_template.as_deref(), Some("内部稿"));
+    }
+
+    #[test]
+    fn font_guide_dismissed_is_whitelisted_and_requires_bool() {
+        let dir = TempDir::new("guide-key");
+        let path = dir.join("ui.toml");
+        std::fs::write(&path, "font_guide_dismissed = true\n").unwrap();
+        let settings = load_settings(&path).expect("font_guide_dismissed 在白名单内");
+        assert!(settings.font_guide_dismissed);
+
+        std::fs::write(&path, "font_guide_dismissed = 'yes'\n").unwrap();
+        let err = load_settings(&path).expect_err("非布尔值应报类型错");
+        assert!(
+            matches!(&err, SettingsError::InvalidType { key, expected, .. } if key == "font_guide_dismissed" && *expected == "布尔值"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("font_guide_dismissed"), "{err}");
     }
 
     #[test]

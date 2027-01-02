@@ -390,6 +390,19 @@ impl Fixture {
         self.click_at(x, y);
     }
 
+    /// 点击最上层（无障碍树靠后）的同名按钮：S5.9 起底层屏幕的首次引导横幅也有
+    /// “去配置字体”，需要点击导出对话框 / 历史面板里的同名按钮。
+    fn click_last_button(&mut self, name: &str) {
+        let node = nodes(&self.ctx)
+            .into_iter()
+            .rev()
+            .find(|node| node.role == Role::Button && node.name() == name)
+            .unwrap_or_else(|| panic!("应能找到按钮 {name}"));
+        assert!(!node.disabled, "按钮 {name} 不应被禁用");
+        let (x, y) = node.center();
+        self.click_at(x, y);
+    }
+
     fn click_text_in_x(&mut self, exact: &str, min_x: f32, max_x: f32) {
         let node = nodes(&self.ctx)
             .into_iter()
@@ -917,12 +930,18 @@ fn export_dialog_without_fonts_lists_font_block_and_other_errors_and_opens_font_
     assert!(fx.button_or_panic("确认导出").disabled, "字体阻塞时确认导出应禁用");
     assert!(fx.app.export_ui.save_default_name.is_none(), "字体阻塞不得弹保存路径对话框");
 
-    fx.click_button("去配置字体");
+    fx.click_last_button("去配置字体");
     fx.frame(5);
     assert!(fx.app.settings_overlay.open);
     assert_eq!(fx.app.settings_overlay.section, SettingsSection::Fonts);
     assert!(!all_text_contains(&fx.ctx, "导出 docx"), "导出对话框应已关闭");
-    assert!(fx.find_button("去配置字体").is_none());
+    // S5.9：导出对话框自己的“去配置字体”随对话框关闭；底层写作页的首次引导横幅
+    // 仍提供同名按钮（加法项，被设置面板遮住）。
+    let remaining = nodes(&fx.ctx)
+        .into_iter()
+        .filter(|node| node.role == Role::Button && node.name() == "去配置字体")
+        .count();
+    assert_eq!(remaining, 1, "应只剩底层引导横幅的“去配置字体”按钮");
     assert!(fx.find_button("确认导出").is_none());
 
     // 防御路径：直接回调导出保存也拒绝且不写目标文件。
@@ -982,7 +1001,7 @@ fn history_version_export_without_fonts_is_blocked_with_reason_and_opens_font_se
     assert!(!target.exists(), "被拒时不得写出目标文件");
     assert!(fx.app.writing_ui.history_panel_open);
 
-    fx.click_button("去配置字体");
+    fx.click_last_button("去配置字体");
     fx.frame(5);
     assert!(!fx.app.writing_ui.history_panel_open, "去配置字体应关闭历史面板");
     assert!(fx.app.writing_ui.history_sidebar_open, "历史栏保留");
