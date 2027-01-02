@@ -12,8 +12,7 @@ use dnx_app::export::TemplateChoice;
 use dnx_app::project;
 use dnx_app::settings::{AppSettings, ThemePreference, load_settings, save_settings};
 use dnx_app::ui::font_gate::Slot;
-use dnx_app::ui::shell::{DrawerTab, SettingsSubtab};
-use dnx_app::ui::{AppStage, DnxApp};
+use dnx_app::ui::{AppStage, DnxApp, SettingsSection};
 use dnx_doc::{DocMeta, ProjectMeta, save_doc_meta, save_project_meta};
 use dnx_font::{FontConfig, FontFaceIndices, LoadedFont, registered_names};
 
@@ -283,9 +282,12 @@ impl Fixture {
     }
 
     fn open_settings_general(&mut self) {
-        self.app.shell.drawer_open = true;
-        self.app.shell.drawer_tab = DrawerTab::Settings;
-        self.app.shell.settings_subtab = SettingsSubtab::General;
+        self.app.open_settings_at(SettingsSection::General);
+        self.frame(8);
+    }
+
+    fn open_settings_fonts(&mut self) {
+        self.app.open_settings_at(SettingsSection::Fonts);
         self.frame(8);
     }
 
@@ -299,6 +301,70 @@ impl Fixture {
         click_named(&mut self.ctx, &mut self.target, &mut self.app, name);
         self.frame(5);
     }
+
+    /// 点击设置面板内容区里的控件：若目标在滚动视口之外，先滚动内容区把它带进视口再点击。
+    fn click_scrolled(&mut self, name: &str) {
+        let node = ensure_content_visible(&mut self.ctx, &mut self.target, &mut self.app, name);
+        let (x, y) = node.center();
+        click_at(&mut self.ctx, &mut self.target, &mut self.app, x, y);
+        self.frame(5);
+    }
+}
+
+/// 设置面板内容滚动区的可见矩形 (left, top, right, bottom)。
+fn content_rect(ctx: &Context) -> (f32, f32, f32, f32) {
+    let close = nodes(ctx)
+        .into_iter()
+        .find(|n| n.role == Role::Button && (n.label == "关闭设置面板" || n.value == "关闭设置面板"))
+        .expect("打开的设置面板应有关闭按钮");
+    let panel_right = close.x + close.w + 24.0;
+    let panel_left = panel_right - 860.0;
+    let panel_top = close.y - 24.0;
+    let panel_bottom = panel_top + 690.0;
+    (
+        panel_left + 200.0,
+        close.y + close.h + 24.0,
+        panel_right - 40.0,
+        panel_bottom - 30.0,
+    )
+}
+
+fn ensure_content_visible(
+    ctx: &mut Context,
+    target: &mut Offscreen,
+    app: &mut DnxApp,
+    name: &str,
+) -> NodeView {
+    for _ in 0..40 {
+        let (left, top, right, bottom) = content_rect(ctx);
+        if let Some(node) = node_by_name(ctx, name) {
+            let (cx, cy) = node.center();
+            if cy >= top && cy <= bottom && cx >= left && cx <= right {
+                return node;
+            }
+        }
+        let delta = match node_by_name(ctx, name) {
+            Some(node) if node.center().1 < top => -240.0,
+            _ => 240.0,
+        };
+        let x = (left + right) / 2.0;
+        let y = (top + bottom) / 2.0;
+        ctx.input.pointer = Some((x, y));
+        ctx.input.scroll = delta;
+        ctx.frame(target, app);
+        ctx.input.scroll = 0.0;
+        ctx.frame(target, app);
+        ctx.input.pointer = None;
+        ctx.frame(target, app);
+    }
+    panic!(
+        "滚动设置面板内容区后仍找不到可点击的 {name}；现有按钮：{:?}",
+        nodes(ctx)
+            .into_iter()
+            .filter(|n| n.role == Role::Button)
+            .map(|n| format!("{}@{:.0},{:.0}", n.label, n.x, n.y))
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -306,36 +372,52 @@ fn settings_page_renders_global_sections_without_project_section() {
     let mut fx = open_fixture("four-sections");
     fx.open_settings_general();
 
-    // S5.4：旧设置抽屉只保留主题、字体、模板、备份四个全局分区，不再有“项目”分区。
-    for section in ["主题", "字体", "模板", "备份"] {
+    // S5.7 §3.3：常规子页按四项排列：主题、属性备份、数据位置、启动行为；
+    // 不再包含项目分区、字体分区、模板分区摘要或字体验证状态条。
+    for section in ["主题", "属性备份", "数据位置", "启动行为"] {
         let present = nodes(&fx.ctx)
             .iter()
             .any(|n| n.label == section || n.value == section)
             || all_text_contains(&fx.ctx, section);
-        assert!(present, "设置页应渲染出「{section}」分区");
+        assert!(present, "常规子页应渲染出「{section}」");
     }
+    for nav in ["常规", "字体", "模板库", "版本历史", "关于"] {
+        assert!(
+            all_text_contains(&fx.ctx, nav),
+            "设置面板左侧导航应有「{nav}」"
+        );
+    }
+    // 各项实际内容可见。
+    assert!(all_text_contains(&fx.ctx, "外观主题"), "主题区应有外观主题下拉");
+    assert!(all_text_contains(&fx.ctx, "导出备份"), "属性备份区应有导出按钮");
+    assert!(all_text_contains(&fx.ctx, "从备份恢复"), "属性备份区应有恢复按钮");
     assert!(
-        !nodes(&fx.ctx)
-            .iter()
-            .any(|n| n.label == "项目" || n.value == "项目"),
-        "旧设置抽屉不应再出现“项目”分区"
+        all_text_contains(&fx.ctx, r"%APPDATA%\Docunexus"),
+        "数据位置应只读显示用户配置目录"
     );
-    // 各分区实际控件/内容可见。
-    assert!(all_text_contains(&fx.ctx, "外观主题"), "主题分区应有外观主题下拉");
+    assert!(
+        all_text_contains(&fx.ctx, "启动进入项目库；不自动打开上次项目"),
+        "启动行为应为只读说明"
+    );
+    assert!(
+        !all_text_contains(&fx.ctx, "管理模板库"),
+        "旧“管理模板库…”入口已删除"
+    );
+    assert!(
+        !all_text_contains(&fx.ctx, "自定义模板"),
+        "常规子页不再有模板分区摘要"
+    );
+    assert!(
+        !all_text_contains(&fx.ctx, "字体验证状态"),
+        "字体验证状态条已迁到字体子页"
+    );
+    assert!(
+        !all_text_contains(&fx.ctx, "小标宋") && !all_text_contains(&fx.ctx, "扩展 B 补充字体"),
+        "常规子页不再包含字体表单"
+    );
     assert!(
         !all_text_contains(&fx.ctx, "项目名称"),
-        "旧设置抽屉不再提供项目属性编辑入口"
-    );
-    assert!(all_text_contains(&fx.ctx, "导出备份"), "备份分区应有导出按钮");
-    assert!(all_text_contains(&fx.ctx, "从备份恢复"), "备份分区应有恢复按钮");
-    assert!(all_text_contains(&fx.ctx, "管理模板库"), "模板分区应有进入模板库入口");
-    assert!(
-        all_text_contains(&fx.ctx, "小标宋") && all_text_contains(&fx.ctx, "扩展 B 补充字体"),
-        "字体分区应渲染五个必填角色与可选扩展 B 表单"
-    );
-    assert!(
-        all_text_contains(&fx.ctx, "字体验证状态"),
-        "设置页顶部应显示当前字体验证状态"
+        "设置面板不再提供项目属性编辑入口"
     );
 }
 
@@ -343,7 +425,7 @@ fn settings_page_renders_global_sections_without_project_section() {
 fn setting_font_path_to_nonexistent_file_shows_path_error_and_keeps_fonts_toml_unchanged() {
     let mut fx = open_fixture("bad-font");
     fx.use_tall_canvas(2600.0);
-    fx.open_settings_general();
+    fx.open_settings_fonts();
 
     let before = std::fs::read(&fx.fonts_toml).unwrap();
     let bad_path = fx._dir.join("不存在的字体文件_9f2c.ttf");
@@ -359,8 +441,8 @@ fn setting_font_path_to_nonexistent_file_shows_path_error_and_keeps_fonts_toml_u
     fx.ctx.input.keys.clear();
     type_text(&mut fx.ctx, &mut fx.target, &mut fx.app, &bad_text);
 
-    // 点字体表单里的“保存”按钮（在常规设置页里只有这一个文本为“保存”的按钮）。
-    click_named(&mut fx.ctx, &mut fx.target, &mut fx.app, "保存");
+    // 点字体表单里的“保存”按钮（在设置面板的字体子页里只有这一个文本为“保存”的按钮）。
+    fx.click_scrolled("保存");
     fx.frame(6);
 
     assert!(!fx.app.font_form.last_ok, "字体含不存在路径时验证不应通过");
@@ -509,7 +591,7 @@ fn backup_export_and_restore_via_confirm_dialog_reloads_drafts_and_cancels_debou
 fn saving_valid_font_in_settings_reloads_font_set_and_recomputes_open_editor() {
     let mut fx = open_fixture("font-save-link");
     fx.use_tall_canvas(2600.0);
-    fx.open_settings_general();
+    fx.open_settings_fonts();
 
     // 复制一份字体文件到新位置作为新字体路径；改小标宋路径后点保存。
     let copied = fx._dir.join("copy-font.ttf");
@@ -517,7 +599,7 @@ fn saving_valid_font_in_settings_reloads_font_set_and_recomputes_open_editor() {
     fx.app.font_form.set_path_text(Slot::XiaoBiaoSong, copied.to_string_lossy().into_owned());
 
     let count_before = fx.app.editor.as_ref().unwrap().draft.compute_count;
-    click_named(&mut fx.ctx, &mut fx.target, &mut fx.app, "保存");
+    fx.click_scrolled("保存");
     fx.frame(10);
 
     assert!(fx.app.font_form.last_ok, "合法字体应验证并保存成功：{:?}", fx.app.font_form.messages);
@@ -532,7 +614,7 @@ fn saving_valid_font_in_settings_reloads_font_set_and_recomputes_open_editor() {
 
     // 字体文件在运行期被删除：下一次检查用 load_fonts 报出来，设置页顶部显示未通过。
     std::fs::remove_file(&copied).unwrap();
-    click_named(&mut fx.ctx, &mut fx.target, &mut fx.app, "重新检查字体");
+    fx.click_scrolled("重新检查字体");
     fx.frame(5);
     assert!(!fx.app.font_validation_ok, "删掉字体文件后重新检查应报未通过");
     assert!(

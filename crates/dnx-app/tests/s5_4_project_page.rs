@@ -307,7 +307,7 @@ fn create_project_fixture(dir: &TempDir, folder: &str, meta: ProjectMeta) -> Pat
 }
 
 fn assert_project_forbidden(ctx: &Context, where_: &str) {
-    for word in ["历史", "提交", "提交记录", "版本数", "齿轮", "字体", "导出", "公文标签"] {
+    for word in ["历史", "提交", "提交记录", "版本数", "字体", "导出", "公文标签"] {
         assert!(!all_text_contains(ctx, word), "{where_} 不应出现 {word}");
     }
 }

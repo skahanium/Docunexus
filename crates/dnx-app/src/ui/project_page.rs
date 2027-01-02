@@ -3,7 +3,8 @@
 //! 数据来自进入项目页 / 保存成功后缓存的 [`ProjectPageState`]（公文行、说明、标签），
 //! 不在每帧渲染时扫盘；项目名来自 `workspace.name`（保存成功后更新，空名回退文件夹名）。
 //! 项目设置对话框只绑定 [`ProjectAttrs`] 草稿；防抖保存、关闭前 flush、移除登记编排由
-//! 顶层 [`super::DnxApp`] 负责。本页不出现历史入口、设置齿轮、公文标签或版本数。
+//! 顶层 [`super::DnxApp`] 负责。本页不出现历史入口、公文标签或版本数；左下角悬浮齿轮
+//! 打开全局设置悬浮面板（S5.7 §3.1），项目属性编辑仍在“项目设置”对话框中。
 
 use std::path::Path;
 use std::time::Instant;
@@ -163,6 +164,8 @@ pub struct ProjectPageOutcome {
     pub settings_dismissed: bool,
     /// 项目设置对话框点“从项目库移除”：顶层 flush 后打开共用确认框。
     pub remove_clicked: bool,
+    /// 左下角悬浮齿轮被点击（顶层打开全局设置悬浮面板，与“项目设置”区分）。
+    pub global_settings_clicked: bool,
 }
 
 /// 渲染项目页：顶部返回项目库 / 项目名 / 新建公文 / 项目设置，头部说明、标签、文档数，
@@ -347,6 +350,10 @@ pub fn show_project_page(ui: &mut Ui<'_>, args: ProjectPageArgs<'_>) -> ProjectP
                         }
                     });
             });
+            // 左下角悬浮齿轮：打开全局设置悬浮面板（S5.7 §3.1）；绝对定位，不占内容布局。
+            if super::settings_panel::floating_settings_gear(ui, tokens) {
+                outcome.global_settings_clicked = true;
+            }
         });
 
     // “新建公文”对话框

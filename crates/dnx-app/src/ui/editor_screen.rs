@@ -1,8 +1,9 @@
-//! C 方向写作页外框（S5.5 §3；S5.6 接入右侧历史栏与历史悬浮面板）：64px 窄图标栏 +
-//! 写作顶栏 + 纸面编辑区 + 左侧滑出（公文列表 / 结构大纲）+ 右侧历史栏（默认收起）+
-//! 历史悬浮面板 + 文档属性悬浮面板；旧右侧抽屉只暂留“设置”。
+//! C 方向写作页外框（S5.5 §3；S5.6 接入右侧历史栏与历史悬浮面板；S5.7 接入设置悬浮面板）：
+//! 64px 窄图标栏 + 写作顶栏 + 纸面编辑区 + 左侧滑出（公文列表 / 结构大纲）+ 右侧历史栏
+//! （默认收起）+ 历史悬浮面板 + 文档属性悬浮面板；旧右侧抽屉已删除。
 //!
-//! - 窄图标栏：公文 / 大纲切换左侧滑出面板，底部“设置”暂时打开旧设置抽屉（S5.7 替换）。
+//! - 窄图标栏：公文 / 大纲切换左侧滑出面板，底部“设置”齿轮打开全局设置悬浮面板
+//!   （由 `shell::show_screen` 叠加在写作页之上）。
 //! - 写作顶栏：返回项目页、项目名与当前生效标题、保存状态、属性、历史（右侧历史栏开关）、提交、导出。
 //! - 右侧历史栏：默认收起，宽 300；只读显示当前公文已提交历史，点击条目打开历史悬浮面板。
 //! - 左侧滑出：覆盖编辑区左边缘（不占常驻宽度），遮罩/再次点击/关闭按钮/Esc 收起；
@@ -18,23 +19,18 @@ use dnx_font::FontSet;
 use crate::attrs::ProjectAttrs;
 use crate::draft::{EditorSession, OutlineItem};
 use crate::history::HistorySnapshot;
-use crate::settings::ThemePreference;
 
 use super::editor::{EditorUi, show_editor};
-use super::font_gate::FontSetupForm;
 use super::history_panel::{
     HistoryPanelArgs, HistoryPanelTab, show_history_panel, show_history_sidebar,
 };
 use super::inspector::{
     BACKUP_RESTORE_CONFIRM_KEY, COMMIT_DIALOG_KEY, DELETE_TAG_CONFIRM_KEY, HistoryUi,
     LOCK_DIALOG_KEY, LOCK_REMOVE_CONFIRM_KEY, PURGE_CONFIRM_KEY, PURGE_FINAL_KEY,
-    ROLLBACK_CONFIRM_KEY, TEMPLATE_DELETE_DIALOG_KEY, TEMPLATE_NAME_DIALOG_KEY, TemplatesUi,
+    ROLLBACK_CONFIRM_KEY, TEMPLATE_DELETE_DIALOG_KEY, TEMPLATE_NAME_DIALOG_KEY,
     effective_title, show_meta_page,
 };
-use super::shell::{
-    DrawerTab, EMPTY_PROJECT_LABEL, LegacyDrawerArgs, LegacyDrawerOutcome, ShellState,
-    merge_save_states, show_legacy_drawer,
-};
+use super::shell::{EMPTY_PROJECT_LABEL, ShellState, merge_save_states};
 use super::sidebar::{
     OutlineView, ProjectWorkspace, SidebarState, UNTITLED_DOC_LABEL, show_docs_panel,
     show_outline_panel,
@@ -151,26 +147,16 @@ pub struct EditorScreenOutcome {
     pub commit_clicked: bool,
     /// 顶栏“导出”按钮被点击。
     pub export_clicked: bool,
-    /// 切换主题请求（旧设置抽屉）。
-    pub theme_changed: Option<ThemePreference>,
-    /// 设置页字体表单保存成功。
-    pub font_saved: bool,
-    /// 请求重新检查当前字体状态。
-    pub recheck_fonts_clicked: bool,
-    /// 设置页点“导出备份”。
-    pub backup_export_clicked: bool,
-    /// 设置页点“从备份恢复”。
-    pub backup_restore_clicked: bool,
+    /// 窄图标栏底部齿轮被点击（打开设置悬浮面板）。
+    pub open_settings_clicked: bool,
 }
 
 /// 渲染写作页外框所需的全部可变状态与字体引用。
 pub struct EditorScreenArgs<'a> {
     /// 写作页界面状态（左侧滑出、属性悬浮面板）。
     pub writing: &'a mut WritingUi,
-    /// 旧抽屉状态（历史/设置，过渡期）。
-    pub state: &'a mut ShellState,
-    /// 当前主题偏好。
-    pub theme_pref: ThemePreference,
+    /// 外壳状态（当前项目名）。
+    pub state: &'a ShellState,
     /// 界面字体种类（展示字体用于顶栏项目名与面板标题）。
     pub ui_fonts: UiFonts,
     /// 当前项目工作区。
@@ -197,26 +183,8 @@ pub struct EditorScreenArgs<'a> {
     pub workspace_dirty: bool,
     /// 顶栏“导出”按钮是否可用（没有打开公文时不可用）。
     pub export_enabled: bool,
-    /// 模板库子页的界面状态。
-    pub templates: &'a mut TemplatesUi,
-    /// 字体配置表单实例（旧设置抽屉字体分区复用）。
-    pub font_form: &'a mut FontSetupForm,
-    /// `fonts.toml` 路径。
-    pub fonts_toml: &'a std::path::Path,
-    /// 设置页顶部的字体当前验证状态文字。
-    pub font_status: &'a str,
-    /// 字体验证状态是否通过。
-    pub font_status_ok: bool,
-    /// 主题保存失败提示。
-    pub theme_save_warning: Option<&'a str>,
-    /// 备份操作成功消息。
-    pub backup_message: Option<&'a str>,
-    /// 备份操作失败原因。
-    pub backup_error: Option<&'a str>,
-    /// 是否已打开项目。
-    pub has_project: bool,
-    /// 自定义模板数量（用于模板分区摘要）。
-    pub custom_template_count: usize,
+    /// 设置悬浮面板当前是否打开（仅用于齿轮高亮与让出 Esc 优先级）。
+    pub settings_open: bool,
 }
 
 /// 渲染写作页外框。
@@ -228,7 +196,6 @@ pub fn show_editor_screen(
     let EditorScreenArgs {
         writing,
         state,
-        theme_pref,
         ui_fonts,
         workspace,
         sidebar,
@@ -242,19 +209,9 @@ pub fn show_editor_screen(
         commit_blocked_reason,
         workspace_dirty,
         export_enabled,
-        templates,
-        font_form,
-        fonts_toml,
-        font_status,
-        font_status_ok,
-        theme_save_warning,
-        backup_message,
-        backup_error,
-        has_project,
-        custom_template_count,
+        settings_open,
     } = args;
     let mut outcome = EditorScreenOutcome::default();
-    let mut legacy_outcome = LegacyDrawerOutcome::default();
 
     // 本帧渲染前快照保存状态、生效标题与项目默认（顶栏与属性面板共用）。
     let (has_target, any_pending, failure_reason) =
@@ -290,7 +247,7 @@ pub fn show_editor_screen(
             .bg(tokens.bg_window)
             .children(|ui| {
             ui.row().w_fill().h_fill().children(|ui| {
-                // 左侧窄图标栏 64：公文 / 大纲 / 底部设置（齿轮，暂开旧设置抽屉）。
+                // 左侧窄图标栏 64：公文 / 大纲 / 底部设置（齿轮，打开设置悬浮面板）。
                 ui.column()
                     .w(WRITING_ICONBAR_WIDTH)
                     .h_fill()
@@ -331,25 +288,19 @@ pub fn show_editor_screen(
                             };
                         }
                         ui.spacer();
-                        let settings_active = state.drawer_open;
                         if icon_bar_button(
                             ui,
                             IconName::Gear,
                             "设置",
                             "设置",
-                            settings_active,
+                            settings_open,
                             tokens,
                         ) {
-                            if settings_active {
-                                state.drawer_open = false;
-                            } else {
-                                state.drawer_open = true;
-                                state.drawer_tab = DrawerTab::Settings;
-                            }
+                            outcome.open_settings_clicked = true;
                         }
                     });
 
-                // 主列：顶栏 48 + 主体（编辑区 + 可选旧抽屉）+ 底部状态栏 28。
+                // 主列：顶栏 48 + 主体（编辑区 + 左侧滑出 / 右侧历史栏）+ 底部状态栏 28。
                 ui.column()
                     .w_fill()
                     .h_fill()
@@ -422,7 +373,7 @@ pub fn show_editor_screen(
                                 }
                             });
 
-                        // 主体行：编辑区（含左侧滑出）+ 可选旧右侧抽屉。
+                        // 主体行：编辑区（含左侧滑出）+ 右侧历史栏 / 历史面板。
                         ui.row().w_fill().h_fill().children(|ui| {
                             ui.stack().w_fill().h_fill().children(|ui| {
                                 // 纸面编辑区：居中阅读列，最大宽度由令牌定义；窄窗口时收缩。
@@ -563,27 +514,6 @@ pub fn show_editor_screen(
                                 }
                             }
 
-                            if state.drawer_open {
-                                let drawer = show_legacy_drawer(
-                                    ui,
-                                    LegacyDrawerArgs {
-                                        state,
-                                        theme_pref,
-                                        templates,
-                                        font_form,
-                                        fonts_toml,
-                                        font_status,
-                                        font_status_ok,
-                                        theme_save_warning,
-                                        backup_message,
-                                        backup_error,
-                                        has_project,
-                                        custom_template_count,
-                                    },
-                                    tokens,
-                                );
-                                legacy_outcome = drawer;
-                            }
                         });
 
                         // 底部状态栏 28：失败原因优先，其次提交不可用，再其次侧栏反馈。
@@ -676,12 +606,6 @@ pub fn show_editor_screen(
         }
     });
 
-    outcome.theme_changed = legacy_outcome.theme_changed;
-    outcome.font_saved = legacy_outcome.font_saved;
-    outcome.recheck_fonts_clicked = legacy_outcome.recheck_fonts_clicked;
-    outcome.backup_export_clicked = legacy_outcome.backup_export_clicked;
-    outcome.backup_restore_clicked = legacy_outcome.backup_restore_clicked;
-
     // 文档属性悬浮面板（模态对话框：约 512px、遮罩、Esc/遮罩/× 关闭）。
     if writing.properties_open {
         if editor.is_none() {
@@ -738,7 +662,7 @@ pub fn show_editor_screen(
         || ui.is_dialog_open(super::export::EXPORT_DIALOG_KEY)
         || ui.is_dialog_open(super::export::MISSING_ITEMS_DIALOG_KEY)
         || ui.is_dialog_open("ui-config-notice");
-    if !any_dialog_open {
+    if !settings_open && !any_dialog_open {
         if writing.history_panel_open {
             if ui.take_key(Key::Escape) {
                 writing.close_history_panel();

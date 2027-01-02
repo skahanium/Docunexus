@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cpui::{Appearance, Context, FontSet, Offscreen, Theme};
 use dnx_app::settings::{ThemePreference, load_settings, save_settings};
 use dnx_app::ui::{
-    AppStage, DnxApp,
+    AppStage, DnxApp, Screen, SettingsSection,
     shell::EMPTY_PROJECT_LABEL,
     theme::{Tokens, app_font_set, cpui_theme},
 };
@@ -302,7 +302,7 @@ fn theme_switch_changes_ink_hash_and_text_remains_legible_in_both_themes() {
         fonts_toml.clone(),
         dir.join("templates"),
     );
-    // 准备一个项目与一份公文并进入写作页（沿用旧外壳），以便通过抽屉设置切换主题。
+    // 准备一个项目与一份公文并进入写作页，以便通过设置悬浮面板切换主题。
     let root = dir.join("主题项目");
     dnx_app::project::create_project(&root, "主题项目", &settings_path).expect("建项目");
     let doc_id = dnx_app::project::create_document(
@@ -330,7 +330,7 @@ fn theme_switch_changes_ink_hash_and_text_remains_legible_in_both_themes() {
     assert_eq!(app.cpui_theme().background, Tokens::light().bg_window);
     let light_hash = ink_hash(&target);
 
-    // S5.5：写作页旧抽屉不再由顶栏“抽屉”按钮打开，改由窄图标栏底部“设置”打开到设置页。
+    // S5.7：窄图标栏底部齿轮打开设置悬浮面板（默认常规子页）；旧设置抽屉已删除。
     let toggle_rect = find_text_rect(&ctx, "设置").expect("窄图标栏底部应有设置按钮");
     click_at(
         &mut ctx,
@@ -340,16 +340,17 @@ fn theme_switch_changes_ink_hash_and_text_remains_legible_in_both_themes() {
         (toggle_rect.1 + toggle_rect.3) / 2.0,
     );
     frame_n(&mut ctx, &mut target, &mut app, 6);
-    assert!(app.shell.drawer_open, "点击设置按钮后旧抽屉应打开");
+    assert!(app.settings_overlay.open, "点击齿轮后设置悬浮面板应打开");
     assert_eq!(
-        app.shell.drawer_tab,
-        dnx_app::ui::shell::DrawerTab::Settings,
-        "应直接停在设置页"
+        app.settings_overlay.section,
+        SettingsSection::General,
+        "齿轮入口默认显示常规子页"
     );
+    assert_eq!(app.screen, Screen::Writing, "打开设置面板不切换当前屏幕");
     frame_n(&mut ctx, &mut target, &mut app, 4);
-    assert!(all_text_contains(&ctx, "外观主题"), "抽屉设置页应在");
+    assert!(all_text_contains(&ctx, "外观主题"), "设置悬浮面板应在");
 
-    // 浅色主题下文字对比度抽查（抽屉设置标签“浅色”选项当前选中项文字）
+    // 浅色主题下文字对比度抽查（面板内“浅色”选项当前选中项文字）
     let rect_light = find_text_rect(&ctx, "浅色").expect("浅色主题下应找到浅色选项文字");
     assert!(
         max_luminance_spread(&target, rect_light) > 0.3,
@@ -387,12 +388,37 @@ fn theme_switch_changes_ink_hash_and_text_remains_legible_in_both_themes() {
         "切换深色主题后原生标题栏外观应在下一帧跟随为 Dark"
     );
     assert_eq!(app.cpui_theme().background, Tokens::dark().bg_window);
+    assert!(
+        app.settings_overlay.open,
+        "切换主题后面板保持打开，不自动关闭"
+    );
+
+    // 深色主题下面板内文字对比清晰（没有深色字配深底色）。
+    let panel_label = find_text_rect(&ctx, "外观主题").expect("深色面板应显示外观主题");
+    let spread = max_luminance_spread(&target, panel_label);
+    assert!(
+        spread > 0.3,
+        "深色主题下面板内 `外观主题` 的文字与底色对比不足 (spread={spread:.3})"
+    );
+
+    // 点面板右上角关闭按钮回到写作页，再比较深浅主题墨迹哈希。
+    let close_rect = find_text_rect(&ctx, "关闭设置面板").expect("面板应有可定位的关闭按钮");
+    click_at(
+        &mut ctx,
+        &mut target,
+        &mut app,
+        (close_rect.0 + close_rect.2) / 2.0,
+        (close_rect.1 + close_rect.3) / 2.0,
+    );
+    frame_n(&mut ctx, &mut target, &mut app, 6);
+    assert!(!app.settings_overlay.open, "关闭按钮应关闭设置面板");
+    assert_eq!(app.screen, Screen::Writing, "关闭面板后回到原屏幕");
 
     let dark_hash = ink_hash(&target);
     assert_ne!(light_hash, dark_hash, "深浅主题整体墨迹哈希应改变");
 
-    // 深色主题下各区域文字都能找到且对比清晰（没有深色字配深底色）
-    for label in ["主题项目", "测试公文", "属性", "导出", "外观主题"] {
+    // 深色主题下主界面各区域文字都能找到且对比清晰（没有深色字配深底色）。
+    for label in ["主题项目", "测试公文", "属性", "导出"] {
         let rect = find_text_rect(&ctx, label)
             .unwrap_or_else(|| panic!("深色主题下应能找到文字 {label}"));
         let spread = max_luminance_spread(&target, rect);

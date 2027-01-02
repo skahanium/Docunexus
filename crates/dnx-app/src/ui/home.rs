@@ -2,7 +2,8 @@
 //!
 //! 数据全部来自 [`crate::library`] 的登记表与摘要缓存（`LibraryUi::summaries`）；本模块不读
 //! `projects.toml`、不解析 `project.toml`、不每帧扫盘。搜索 / 标签筛选 / 排序只作用于当前
-//! 会话内的摘要列表。首页不出现历史、设置齿轮或字体引导（S5.7 / S5.8 接入）。
+//! 会话内的摘要列表。首页不出现历史入口或字体引导；左下角悬浮齿轮打开全局设置面板
+//! （S5.7），字体引导在 S5.8/S5.9 接入。
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
@@ -41,6 +42,8 @@ pub struct HomeOutcome {
     pub remove_confirmed: Option<PathBuf>,
     /// 新建项目对话框点了“创建项目”（顶层调 `create_project_from_home`）。
     pub submit_new_project: bool,
+    /// 左下角悬浮齿轮被点击（顶层打开设置悬浮面板）。
+    pub settings_clicked: bool,
 }
 
 /// 一个标签及其项目数（标签视图与筛选 chips 共用）。
@@ -494,6 +497,10 @@ pub fn show_home(
                         }
                     });
             });
+            // 左下角悬浮齿轮：打开全局设置悬浮面板（S5.7 §3.1）；绝对定位，不占内容布局。
+            if super::settings_panel::floating_settings_gear(ui, tokens) {
+                outcome.settings_clicked = true;
+            }
         });
 
     show_new_project_dialog(ui, library, &mut outcome, tokens);

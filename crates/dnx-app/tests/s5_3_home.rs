@@ -366,17 +366,16 @@ fn open_remove_dialog(ctx: &mut Context, target: &mut Offscreen, app: &mut DnxAp
     frame_n(ctx, target, app, 4);
 }
 
-/// 首页不得出现历史、设置/齿轮、字体引导、新建公文、项目设置等后续步骤入口。
+/// 首页不得出现历史、字体引导、新建公文、项目设置等后续步骤入口
+/// （S5.7 起唯一允许的设置入口是左下角悬浮齿轮，其可访问性标签为“设置”）。
 fn assert_home_forbidden(ctx: &Context, where_: &str) {
     for word in [
         "历史",
         "提交",
         "提交记录",
         "版本数",
-        "设置",
         "字体",
         "新建公文",
-        "齿轮",
         "项目设置",
         "导出",
     ] {
@@ -387,15 +386,14 @@ fn assert_home_forbidden(ctx: &Context, where_: &str) {
     }
 }
 
-/// 项目页（S5.4）允许“新建公文”“项目设置”与项目标签，但仍不得出现历史、提交、
-/// 设置齿轮、字体引导、导出或公文标签。
+/// 项目页（S5.4）允许“新建公文”“项目设置”、项目标签与 S5.7 接入的全局设置齿轮，
+/// 但仍不得出现历史、提交、字体引导、导出或公文标签。
 fn assert_project_forbidden(ctx: &Context, where_: &str) {
     for word in [
         "历史",
         "提交",
         "提交记录",
         "版本数",
-        "齿轮",
         "字体",
         "导出",
         "公文标签",
@@ -1309,13 +1307,13 @@ fn home_and_project_screens_have_no_history_settings_or_font_guidance() {
         "新建项目",
         "扫描项目",
         "分类甲",
+        "设置",
     ] {
         assert!(all_text_contains(&ctx, required), "首页应出现 `{required}`");
     }
     assert_home_forbidden(&ctx, "首页");
     for extra in [
         "项目设置",
-        "齿轮",
         "项目标签",
         "公文标签",
         "字体配置",
@@ -1345,7 +1343,7 @@ fn home_and_project_screens_have_no_history_settings_or_font_guidance() {
         assert!(all_text_contains(&ctx, required), "项目页应出现 `{required}`");
     }
     assert_project_forbidden(&ctx, "项目页");
-    for extra in ["齿轮", "项目标签", "公文标签", "字体配置", "字体引导"] {
+    for extra in ["项目标签", "公文标签", "字体配置", "字体引导"] {
         assert!(!all_text_contains(&ctx, extra), "项目页不应出现 `{extra}`");
     }
     let _ = doc_id;

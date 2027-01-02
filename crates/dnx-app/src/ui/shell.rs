@@ -1,107 +1,28 @@
-//! 写作页旧右侧抽屉（S5.5 过渡期；S5.6 起只保留设置页）：默认关闭；由写作页窄栏底部
-//! “设置”打开，S5.7 将用设置悬浮面板替换并删除本抽屉。
+//! 应用外壳状态与顶层屏幕分发（S5.7 起不再承载旧右侧抽屉）。
 //!
-//! 旧四区写作布局（顶栏 44 + 左导航 240 + 编辑区 + 右侧抽屉）已由
-//! [`super::editor_screen`] 取代；日志历史已迁到写作页右侧历史栏与历史悬浮面板
-//! （[`super::history_panel`]，S5.6），本文件只保留屏幕分发、抽屉状态、保存状态合并与
-//! 临时承载的旧设置页（常规 / 模板库）。
+//! - 旧四区写作布局与临时抽屉（常规 / 模板库 / 设置）已由 C 方向外框取代：属性在
+//!   [`super::editor_screen`] 的悬浮面板，历史在 [`super::history_panel`]，全局设置在
+//!   [`super::settings_panel`]（五子页悬浮面板）。
+//! - 本文件只保留：外壳项目名（[`ShellState`]）、保存状态合并（[`merge_save_states`]）、
+//!   顶层屏幕分发（[`show_screen`]）与每帧统一的设置对话框 / 请求处理入口。
+//! - 设置面板打开时，当前屏幕照常渲染在后台（写作页自动保存继续工作），设置覆盖层叠加在
+//!   其上；关闭后回到当前真实屏幕。
 
-use cpui::Ui;
+use cpui::{Key, Ui};
 
 use crate::autosave::SaveState;
-use crate::settings::ThemePreference;
 
-use super::font_gate::FontSetupForm;
-use super::inspector::{
-    SettingsPageArgs, TemplatesUi, show_settings_page, show_templates_page,
-};
-use super::theme::{DRAWER_WIDTH, SPACE_2, SPACE_3, Tokens};
-
-/// 旧右侧抽屉的标签页（S5.6：历史标签已移除，只剩设置）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DrawerTab {
-    /// 设置（S5.7 将迁移到设置悬浮面板）。
-    Settings,
-}
+use super::theme::Tokens;
 
 /// 外壳界面状态。
+#[derive(Debug, Default)]
 pub struct ShellState {
     /// 当前项目名；`None` 时显示空态占位。
     pub project_name: Option<String>,
-    /// 旧右侧抽屉是否打开（按需打开，不占常驻宽度；默认关闭）。
-    pub drawer_open: bool,
-    /// 当前选中的抽屉标签页（S5.6 起只有设置）。
-    pub drawer_tab: DrawerTab,
-    /// 设置抽屉内当前子页（常规 / 模板库）。
-    pub settings_subtab: SettingsSubtab,
-}
-
-/// 设置抽屉的两个子页（S4.8 §6.3.1：模板分区是设置页里专门的子页）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SettingsSubtab {
-    /// 常规（主题、备份、模板、字体）。
-    #[default]
-    General,
-    /// 模板库（列表、五项操作与字段白名单编辑器）。
-    Templates,
-}
-
-impl Default for ShellState {
-    fn default() -> Self {
-        Self {
-            project_name: None,
-            drawer_open: false,
-            drawer_tab: DrawerTab::Settings,
-            settings_subtab: SettingsSubtab::General,
-        }
-    }
 }
 
 /// 顶栏与底部状态栏的空态项目名占位文案。
 pub const EMPTY_PROJECT_LABEL: &str = "未打开项目";
-
-/// 旧抽屉一帧的交互结果：主题切换与设置页动作由顶层 `DnxApp` 处理。
-#[derive(Debug, Default)]
-pub struct LegacyDrawerOutcome {
-    /// 切换主题请求。
-    pub theme_changed: Option<ThemePreference>,
-    /// 设置页字体表单保存成功（顶层重载字体集并强制重算编辑器）。
-    pub font_saved: bool,
-    /// 请求重新检查当前字体状态。
-    pub recheck_fonts_clicked: bool,
-    /// 设置页点“导出备份”。
-    pub backup_export_clicked: bool,
-    /// 设置页点“从备份恢复”。
-    pub backup_restore_clicked: bool,
-}
-
-/// 渲染旧右侧抽屉（只剩设置页）所需的全部可变状态（打包成一个结构体，避免参数过多）。
-pub struct LegacyDrawerArgs<'a> {
-    /// 旧抽屉界面状态（设置子页）。
-    pub state: &'a mut ShellState,
-    /// 当前主题偏好。
-    pub theme_pref: ThemePreference,
-    /// 模板库子页的界面状态。
-    pub templates: &'a mut TemplatesUi,
-    /// 字体配置表单实例（设置抽屉“字体”分区复用）。
-    pub font_form: &'a mut FontSetupForm,
-    /// `fonts.toml` 路径。
-    pub fonts_toml: &'a std::path::Path,
-    /// 设置页顶部的字体当前验证状态文字。
-    pub font_status: &'a str,
-    /// 字体验证状态是否通过。
-    pub font_status_ok: bool,
-    /// 主题保存失败提示。
-    pub theme_save_warning: Option<&'a str>,
-    /// 备份操作成功消息。
-    pub backup_message: Option<&'a str>,
-    /// 备份操作失败原因。
-    pub backup_error: Option<&'a str>,
-    /// 是否已打开项目。
-    pub has_project: bool,
-    /// 自定义模板数量（用于模板分区摘要）。
-    pub custom_template_count: usize,
-}
 
 /// 合并正文、文档属性与项目属性的保存状态：任一失败即显示失败（取第一条原因）；
 /// 否则任一待保存/保存中即“保存中…”；都干净即“已保存”。没有任何目标时返回未修改。
@@ -136,107 +57,41 @@ pub(crate) fn merge_save_states(
 
 /// 顶层屏幕分发（S5.3 §3.1）：`Home` → 首页项目库，`Project` → 项目页，
 /// `Writing` → C 方向写作页外框（S5.5）。
+///
+/// 设置悬浮面板打开时用一层 `stack` 把面板叠加在当前屏幕之上：当前屏幕仍在后台照常
+/// 渲染（不卸载、不切页，写作页自动保存继续）；面板关闭时恢复正常分发，不改变布局。
+/// 模板库对话框、备份恢复确认框与备份文件对话框结果每帧统一在此处理一次（无论面板
+/// 是否打开、当前在哪一屏），面板覆盖层只负责渲染与返回 outcome。
 pub fn show_screen(app: &mut super::DnxApp, ui: &mut Ui<'_>, tokens: &Tokens) {
-    match app.screen {
-        super::Screen::Home => app.show_home_screen(ui, tokens),
-        super::Screen::Project => app.show_project_screen(ui, tokens),
-        super::Screen::Writing => app.show_writing_screen(ui, tokens),
-    }
-}
-
-/// 渲染旧右侧抽屉（S5.6 起只剩设置页）：保留“常规 / 模板库”子页与原有设置交互，
-/// S5.7 将迁入设置悬浮面板后删除本抽屉。
-pub fn show_legacy_drawer(
-    ui: &mut Ui<'_>,
-    args: LegacyDrawerArgs<'_>,
-    tokens: &Tokens,
-) -> LegacyDrawerOutcome {
-    let LegacyDrawerArgs {
-        state,
-        theme_pref,
-        templates,
-        font_form,
-        fonts_toml,
-        font_status,
-        font_status_ok,
-        theme_save_warning,
-        backup_message,
-        backup_error,
-        has_project,
-        custom_template_count,
-    } = args;
-    let mut outcome = LegacyDrawerOutcome::default();
-    ui.column()
-        .w(DRAWER_WIDTH)
-        .h_fill()
-        .p(SPACE_3)
-        .gap(SPACE_3)
-        .bg(tokens.surface_alt)
-        .children(|ui| {
-            ui.row().w_fill().gap(SPACE_2).children(|ui| {
-                let general_btn = ui.button("常规").aria_label("设置子页常规");
-                let general_btn = if state.settings_subtab == SettingsSubtab::General {
-                    general_btn.primary()
-                } else {
-                    general_btn
-                };
-                if general_btn.clicked() {
-                    state.settings_subtab = SettingsSubtab::General;
-                    templates.refreshed_once = false;
-                }
-                let tpl_btn = ui.button("模板库").aria_label("设置子页模板库");
-                let tpl_btn = if state.settings_subtab == SettingsSubtab::Templates {
-                    tpl_btn.primary()
-                } else {
-                    tpl_btn
-                };
-                if tpl_btn.clicked() {
-                    state.settings_subtab = SettingsSubtab::Templates;
-                    templates
-                        .requests
-                        .push(super::inspector::TemplateRequest::OpenSubpage);
-                }
-            });
-            match state.settings_subtab {
-                SettingsSubtab::General => {
-                    ui.scroll().w_fill().h_fill().children(|ui| {
-                        let settings = show_settings_page(
-                            ui,
-                            SettingsPageArgs {
-                                theme_pref,
-                                font_form,
-                                fonts_toml,
-                                font_status,
-                                font_status_ok,
-                                theme_save_warning,
-                                backup_message,
-                                backup_error,
-                                has_project,
-                                custom_template_count,
-                            },
-                            tokens,
-                        );
-                        if settings.theme_changed.is_some() {
-                            outcome.theme_changed = settings.theme_changed;
-                        }
-                        outcome.font_saved |= settings.font_saved;
-                        outcome.recheck_fonts_clicked |= settings.recheck_fonts_requested;
-                        outcome.backup_export_clicked |= settings.export_backup_clicked;
-                        outcome.backup_restore_clicked |= settings.restore_backup_clicked;
-                        if settings.open_templates_subpage_clicked {
-                            state.settings_subtab = SettingsSubtab::Templates;
-                            templates
-                                .requests
-                                .push(super::inspector::TemplateRequest::OpenSubpage);
-                        }
-                    });
-                }
-                SettingsSubtab::Templates => {
-                    ui.scroll().w_fill().h_fill().children(|ui| {
-                        show_templates_page(ui, templates, tokens);
-                    });
-                }
+    let mut panel_outcome = None;
+    if app.settings_overlay.open {
+        ui.stack().w_fill().h_fill().children(|ui| {
+            match app.screen {
+                super::Screen::Home => app.show_home_screen(ui, tokens),
+                super::Screen::Project => app.show_project_screen(ui, tokens),
+                super::Screen::Writing => app.show_writing_screen(ui, tokens),
             }
+            panel_outcome = Some(app.show_settings_overlay(ui, tokens));
         });
-    outcome
+    } else {
+        match app.screen {
+            super::Screen::Home => app.show_home_screen(ui, tokens),
+            super::Screen::Project => app.show_project_screen(ui, tokens),
+            super::Screen::Writing => app.show_writing_screen(ui, tokens),
+        }
+    }
+
+    // 全局设置相关联动（模板请求 / 模板对话框 / 备份恢复确认 / 备份文件对话框结果）：
+    // 每帧处理一次；即使设置面板关闭（例如写作页直接回调或异步结果）也不会丢失。
+    app.process_settings_requests(ui, tokens);
+    if let Some(outcome) = panel_outcome {
+        app.apply_settings_panel_outcome(ui, outcome);
+    }
+
+    // Esc 优先级：模态对话框 / 弹出层已在本帧内消费时 `key_pressed` 为 false（先关对话框），
+    // 只有没有任何模态对话框或弹出层处理 Esc 时才关闭设置面板。
+    if app.settings_overlay.open && ui.key_pressed(Key::Escape) {
+        ui.take_key(Key::Escape);
+        app.settings_overlay.close();
+    }
 }

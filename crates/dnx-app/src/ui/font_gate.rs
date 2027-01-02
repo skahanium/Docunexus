@@ -1,6 +1,6 @@
 //! 字体配置表单与首次启动门禁页（《界面与交互规范》§7、C-18 / C-19 / C-64）。
 //!
-//! 表单做成独立组件 [`FontSetupForm`]，S4.9 设置抽屉直接 `show_form` 复用。
+//! 表单做成独立组件 [`FontSetupForm`]，门禁页用 `show_form`；S5.7 设置悬浮面板字体子页用 `show_compact_form` 复用。
 //! 六个槽按固定顺序排列；只在字体文件是含多个 face 的集合时显示 face 下拉。
 
 use std::path::{Path, PathBuf};
@@ -145,7 +145,7 @@ impl FontSetupForm {
         form
     }
 
-    /// 用 `FontConfig` 填充表单字段（设置抽屉编辑现有配置时也调用）。
+    /// 用 `FontConfig` 填充表单字段（门禁页与设置悬浮面板字体子页编辑现有配置时也调用）。
     pub fn load_from_config(&mut self, config: &FontConfig) {
         for slot in Slot::ALL {
             let (path, idx) = Slot::from_config_slot(config, slot);
@@ -364,8 +364,9 @@ impl FontSetupForm {
         self.show_form_inner(ui, fonts_toml, tokens, (key_prefix, button_label, saved_out), false);
     }
 
-    /// 设置抽屉窄栏用的紧凑版式（S4.9 §3.1）：与门禁页**同一个 `FontSetupForm` 实例**、
-    /// 同一套 `verify_and_save` / `load_fonts` 验证与消息，只把标签列改为上下排布以适配 360px 抽屉。
+    /// 设置悬浮面板字体子页用的紧凑版式（S4.9 §3.1、S5.7 §3.4）：与门禁页**同一个
+    /// `FontSetupForm` 实例**、同一套 `verify_and_save` / `load_fonts` 验证与消息，只把标签列
+    /// 改为上下排布以适配面板内容区宽度。
     pub fn show_compact_form(
         &mut self,
         ui: &mut Ui<'_>,

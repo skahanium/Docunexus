@@ -11,8 +11,8 @@ use cpui::{Context, FontSet, Offscreen, Theme};
 use dnx_app::export::TemplateChoice;
 use dnx_app::project;
 use dnx_app::settings::{AppSettings, ThemePreference, load_settings, save_settings};
-use dnx_app::ui::shell::{DrawerTab, SettingsSubtab};
-use dnx_app::ui::theme::{Tokens};
+use dnx_app::ui::SettingsSection;
+use dnx_app::ui::theme::Tokens;
 use dnx_app::ui::{AppStage, DnxApp, editor};
 use dnx_doc::{
     TEMPLATE_RANGES, load_template, save_project_meta, validate_template,
@@ -290,11 +290,19 @@ impl Fixture {
     }
 
     fn open_templates_subpage(&mut self) {
-        self.app.shell.drawer_open = true;
-        self.app.shell.drawer_tab = DrawerTab::Settings;
-        self.app.shell.settings_subtab = SettingsSubtab::Templates;
-        self.app.refresh_templates_library();
+        self.app.open_settings_at(SettingsSection::Templates);
         self.frame(6);
+    }
+
+    fn close_settings(&mut self) {
+        click_named(
+            &mut self.ctx,
+            &mut self.target,
+            &mut self.app,
+            "关闭设置面板",
+        );
+        self.frame(4);
+        assert!(!self.app.settings_overlay.open, "关闭按钮应关闭设置悬浮面板");
     }
 
     fn template_file(&self, name: &str) -> PathBuf {
@@ -307,33 +315,74 @@ const CLEAN_BODY: &str = "# 测试公文\n\n各地区、各部门要认真贯彻
 #[test]
 fn field_editor_has_exact_whitelist_control_counts_and_shows_range_and_defaults() {
     let mut fx = open_fixture("whitelist", CLEAN_BODY);
-    // 用更高的离屏画布让抽屉里的全部白名单控件都在布局视口内、可访问性树节点齐全。
-    let fonts = FontSet::default();
-    fx.target = Offscreen::with_fonts(1280.0, 5200.0, 1.0, &fonts).unwrap();
     fx.open_templates_subpage();
     fx.click("编辑:内部稿");
     // 确保当前不在编辑未写盘态：打开的是已有文件“内部稿”。
     fx.frame(4);
 
-    let tree = fx.ctx.accessibility();
+    // 右侧内容区独立滚动：模板库字段编辑器很长，逐段滚动内容区收集全部控件与文字
+    // （面板高度固定，视口外的控件不进入可访问性树）。
     let mut text_inputs: Vec<(String, Role)> = Vec::new();
-    let mut combos = Vec::new();
-    let mut checks = Vec::new();
-    for (_, node) in &tree.nodes {
-        let Some(bounds) = node.bounds() else { continue };
-        if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
-            continue;
+    let mut combos: Vec<String> = Vec::new();
+    let mut checks: Vec<String> = Vec::new();
+    let mut seen_text = std::collections::BTreeSet::new();
+    let mut seen_combo = std::collections::BTreeSet::new();
+    let mut seen_check = std::collections::BTreeSet::new();
+    let mut all_text = std::collections::BTreeSet::new();
+    let collect = |ctx: &Context,
+                       text_inputs: &mut Vec<(String, Role)>,
+                       combos: &mut Vec<String>,
+                       checks: &mut Vec<String>,
+                       seen_text: &mut std::collections::BTreeSet<String>,
+                       seen_combo: &mut std::collections::BTreeSet<String>,
+                       seen_check: &mut std::collections::BTreeSet<String>,
+                       all_text: &mut std::collections::BTreeSet<String>| {
+        for (_, node) in &ctx.accessibility().nodes {
+            let Some(bounds) = node.bounds() else { continue };
+            if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+                continue;
+            }
+            let label = node.label().unwrap_or("").to_owned();
+            let value = node.value().unwrap_or("").to_owned();
+            all_text.insert(format!("{label}\n{value}"));
+            match node.role() {
+                Role::TextInput if seen_text.insert(label.clone()) => {
+                    text_inputs.push((label, node.role()));
+                }
+                Role::ComboBox if seen_combo.insert(label.clone()) => combos.push(label),
+                Role::CheckBox if seen_check.insert(label.clone()) => checks.push(label),
+                _ => {}
+            }
         }
-        match node.role() {
-            Role::TextInput => text_inputs.push((
-                node.label().unwrap_or("").to_owned(),
-                node.role(),
-            )),
-            Role::ComboBox => combos.push(node.label().unwrap_or("").to_owned()),
-            Role::CheckBox => checks.push(node.label().unwrap_or("").to_owned()),
-            _ => {}
-        }
+    };
+    collect(
+        &fx.ctx,
+        &mut text_inputs,
+        &mut combos,
+        &mut checks,
+        &mut seen_text,
+        &mut seen_combo,
+        &mut seen_check,
+        &mut all_text,
+    );
+    for _ in 0..16 {
+        fx.ctx.input.pointer = Some((1030.0, 420.0));
+        fx.ctx.input.scroll = 320.0;
+        fx.frame(1);
+        fx.ctx.input.scroll = 0.0;
+        fx.frame(1);
+        collect(
+            &fx.ctx,
+            &mut text_inputs,
+            &mut combos,
+            &mut checks,
+            &mut seen_text,
+            &mut seen_combo,
+            &mut seen_check,
+            &mut all_text,
+        );
     }
+    fx.ctx.input.pointer = None;
 
     let numeric_labels: Vec<&str> = TEMPLATE_RANGES.iter().map(|r| r.label).collect();
     let numeric_count = text_inputs
@@ -365,7 +414,7 @@ fn field_editor_has_exact_whitelist_control_counts_and_shows_range_and_defaults(
             range.min, range.max, range.unit
         );
         assert!(
-            all_text_contains(&fx.ctx, &needle),
+            all_text.iter().any(|text| text.contains(&needle)),
             "界面应显示 {} 的范围提示 `{}`",
             range.label,
             needle
@@ -377,14 +426,36 @@ fn field_editor_has_exact_whitelist_control_counts_and_shows_range_and_defaults(
         form.line_pt = "99".to_owned();
     }
     fx.frame(3);
-    let tree = fx.ctx.accessibility();
-    let line_node = tree
-        .nodes
-        .iter()
-        .map(|(_, n)| n)
-        .find(|n| n.label().unwrap_or("") == "行距")
-        .expect("应能找到行距输入框");
-    assert!(line_node.invalid().is_some(), "越界值输入框应处于错误态");
+    // 滚回内容区顶部，再逐段向下找到“行距”输入框并在可见时检查错误态。
+    fx.ctx.input.pointer = Some((1030.0, 420.0));
+    fx.ctx.input.scroll = -4000.0;
+    fx.frame(1);
+    fx.ctx.input.scroll = 0.0;
+    fx.frame(1);
+    let mut line_invalid = None;
+    for step in 0..24 {
+        for (_, node) in &fx.ctx.accessibility().nodes {
+            if node.label().unwrap_or("") == "行距" && node.bounds().is_some() {
+                line_invalid = Some(node.invalid().is_some());
+            }
+        }
+        if line_invalid.is_some() {
+            break;
+        }
+        if step + 1 < 24 {
+            fx.ctx.input.pointer = Some((1030.0, 420.0));
+            fx.ctx.input.scroll = 220.0;
+            fx.frame(1);
+            fx.ctx.input.scroll = 0.0;
+            fx.frame(1);
+        }
+    }
+    fx.ctx.input.pointer = None;
+    assert_eq!(
+        line_invalid,
+        Some(true),
+        "越界值输入框应处于错误态（滚动内容区后应能找到行距输入框）"
+    );
 }
 
 #[test]
@@ -526,9 +597,8 @@ fn switching_selected_template_forces_recompute_and_shows_missing_glyph_band() {
         session.draft.diagnostics
     );
 
-    // 打开导出对话框：默认选项应已随设为默认更新成“缺字稿”。
-    fx.app.shell.drawer_open = false;
-    fx.frame(3);
+    // 关闭设置面板回到写作页；打开导出对话框：默认选项应已随设为默认更新成“缺字稿”。
+    fx.close_settings();
     click_named(&mut fx.ctx, &mut fx.target, &mut fx.app, "导出");
     fx.frame(5);
     assert_eq!(
@@ -579,9 +649,8 @@ fn full_acceptance_flow_create_edit_save_set_default_and_open_export_dialog() {
         TemplateChoice::Named("我的规范稿".to_owned())
     );
 
-    // 4. 打开导出对话框：列表里有它且默认选中它。
-    fx.app.shell.drawer_open = false;
-    fx.frame(3);
+    // 4. 关闭设置面板回到写作页；打开导出对话框：列表里有它且默认选中它。
+    fx.close_settings();
     click_named(&mut fx.ctx, &mut fx.target, &mut fx.app, "导出");
     fx.frame(5);
     assert_eq!(

@@ -340,7 +340,10 @@ impl Fixture {
             self.app.writing_ui.history_sidebar_open,
             "顶栏“历史”应展开右侧历史栏"
         );
-        assert!(!self.app.shell.drawer_open, "顶栏“历史”不应再打开旧抽屉");
+        assert!(
+            !self.app.settings_overlay.open,
+            "顶栏“历史”不应打开设置悬浮面板"
+        );
     }
 
     /// 在右侧历史栏点击一条提交，打开历史悬浮面板。

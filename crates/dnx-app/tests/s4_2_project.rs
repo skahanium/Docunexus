@@ -311,7 +311,7 @@ fn opening_project_with_three_docs_shows_two_titles_and_broken_entry_with_reason
     );
     let broken_reason_present = all_text_contains(&ctx, "属性") || all_text_contains(&ctx, "TOML");
     assert!(broken_reason_present, "破坏条目应带原因说明");
-    for forbidden in ["历史", "提交记录", "版本数", "齿轮", "字体", "导出", "公文标签"] {
+    for forbidden in ["历史", "提交记录", "版本数", "字体", "导出", "公文标签"] {
         assert!(
             !all_text_contains(&ctx, forbidden),
             "项目页不应出现 `{forbidden}`"

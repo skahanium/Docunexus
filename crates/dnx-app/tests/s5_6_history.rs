@@ -9,8 +9,7 @@ use cpui::accesskit::{Role, Toggled};
 use cpui::{Context, FontSet, Key, Offscreen, Theme};
 use dnx_app::project;
 use dnx_app::ui::history_panel::HistoryPanelTab;
-use dnx_app::ui::shell::DrawerTab;
-use dnx_app::ui::{AppStage, DnxApp, Screen};
+use dnx_app::ui::{AppStage, DnxApp, Screen, SettingsSection};
 use dnx_doc::{ProjectMeta, save_project_meta};
 use dnx_font::{FontConfig, FontFaceIndices, LoadedFont, registered_names};
 
@@ -443,7 +442,10 @@ impl Fixture {
             self.app.writing_ui.history_sidebar_open,
             "顶栏“历史”应展开右侧历史栏"
         );
-        assert!(!self.app.shell.drawer_open, "顶栏“历史”不应再打开旧抽屉");
+        assert!(
+            !self.app.settings_overlay.open,
+            "顶栏“历史”不应打开设置悬浮面板"
+        );
     }
 
     /// 在右侧历史栏点击一条提交（只命中历史栏区域），打开历史悬浮面板。
@@ -493,8 +495,8 @@ fn edit_buffer(fx: &mut Fixture, body: &str) {
     session.mark_dirty(Instant::now());
 }
 
-// 1（§4.5、§4.12）：默认历史栏收起、面板关闭；顶栏“历史”开关历史栏且不再打开旧抽屉；
-// 设置抽屉没有“历史”标签。
+// 1（§4.5、§4.12）：默认历史栏收起、面板关闭；顶栏“历史”开关历史栏且不打开设置面板；
+// 设置面板没有旧“历史”抽屉标签。
 #[test]
 fn sidebar_defaults_closed_and_topbar_history_toggles_without_legacy_drawer() {
     let mut fx = open_fixture("defaults", &[("甲公文", "甲正文\n"), ("乙公文", "乙正文\n")]);
@@ -502,13 +504,13 @@ fn sidebar_defaults_closed_and_topbar_history_toggles_without_legacy_drawer() {
     assert!(!fx.app.writing_ui.history_panel_open, "进入公文时历史面板关闭");
     assert_eq!(fx.app.writing_ui.history_panel_tab, HistoryPanelTab::Diff);
     assert!(fx.app.writing_ui.full_text.is_none() && fx.app.writing_ui.full_text_error.is_none());
-    assert!(!fx.app.shell.drawer_open, "进入公文时旧抽屉关闭");
+    assert!(!fx.app.settings_overlay.open, "进入公文时设置悬浮面板关闭");
 
     // 顶栏“历史”展开历史栏；宽约 300、贴右，不打开旧抽屉。
     fx.click_topbar("历史");
     assert!(fx.app.writing_ui.history_sidebar_open);
     assert!(!fx.app.writing_ui.history_panel_open);
-    assert!(!fx.app.shell.drawer_open);
+    assert!(!fx.app.settings_overlay.open);
     let collapse = fx.button_or_panic("收起历史栏");
     assert!(
         collapse.x >= fx.width - 300.0 && collapse.x + collapse.w <= fx.width,
@@ -525,11 +527,14 @@ fn sidebar_defaults_closed_and_topbar_history_toggles_without_legacy_drawer() {
     fx.click_topbar("历史");
     assert!(!fx.app.writing_ui.history_sidebar_open, "顶栏“历史”为开关，再点收起");
 
-    // 窄栏齿轮打开旧设置抽屉：消失的历史标签不应以任何形式出现。
+    // 窄栏齿轮打开设置悬浮面板（默认常规子页）：旧设置抽屉与历史标签不应以任何形式出现。
     fx.click_narrow("设置");
-    assert!(fx.app.shell.drawer_open, "齿轮应打开旧设置抽屉");
-    assert_eq!(fx.app.shell.drawer_tab, DrawerTab::Settings);
-    assert!(all_text_contains(&fx.ctx, "外观主题"), "旧抽屉设置页应有设置内容");
+    assert!(fx.app.settings_overlay.open, "齿轮应打开设置悬浮面板");
+    assert_eq!(fx.app.settings_overlay.section, SettingsSection::General);
+    assert!(
+        all_text_contains(&fx.ctx, "外观主题"),
+        "设置面板常规子页应有设置内容"
+    );
     let history_nodes: Vec<NodeView> = nodes(&fx.ctx)
         .into_iter()
         .filter(|node| node.name() == "历史")
@@ -537,19 +542,24 @@ fn sidebar_defaults_closed_and_topbar_history_toggles_without_legacy_drawer() {
     assert_eq!(
         history_nodes.len(),
         1,
-        "旧抽屉不应再有历史标签，只剩写作顶栏“历史”按钮：{history_nodes:?}"
+        "设置面板不再有旧历史标签，只剩写作顶栏“历史”按钮：{history_nodes:?}"
     );
     assert!(history_nodes[0].y < 48.0 && history_nodes[0].x >= 64.0);
 
-    // 顶栏“历史”不再操作旧抽屉：抽屉开着时展开历史栏，抽屉保持原样。
+    // 面板打开时遮罩覆盖主界面：点顶栏“历史”不穿透，只关闭设置面板且不展开历史栏。
     fx.click_topbar("历史");
-    assert!(fx.app.writing_ui.history_sidebar_open, "顶栏历史应展开历史栏");
-    assert!(fx.app.shell.drawer_open, "顶栏历史不应关闭旧抽屉");
-    fx.click_topbar("历史");
-    assert!(!fx.app.writing_ui.history_sidebar_open);
-    assert!(fx.app.shell.drawer_open, "收起历史栏也不操作旧抽屉");
+    assert!(
+        !fx.app.writing_ui.history_sidebar_open,
+        "遮罩阻止顶栏历史点击"
+    );
+    assert!(!fx.app.settings_overlay.open, "点击遮罩关闭设置面板");
+
+    // 再开设置面板，按 Esc 关闭设置面板；关闭后历史栏状态仍保持原样。
     fx.click_narrow("设置");
-    assert!(!fx.app.shell.drawer_open, "齿轮再点关闭设置抽屉");
+    assert!(fx.app.settings_overlay.open);
+    fx.press_key(Key::Escape);
+    assert!(!fx.app.settings_overlay.open, "Esc 应关闭设置面板");
+    assert!(!fx.app.writing_ui.history_sidebar_open);
 }
 
 // 2（§4.6）：历史栏只显示当前公文的提交列表（新的在前、空说明占位、标签）；
@@ -1154,7 +1164,7 @@ fn switching_document_resets_panel_sidebar_and_cache_and_flush_failure_keeps_pan
     );
     assert!(fx.app.history_ui.selected.is_none());
     assert!(fx.app.history_ui.diff.is_none() && fx.app.history_ui.diff_error.is_none());
-    assert!(!fx.app.shell.drawer_open);
+    assert!(!fx.app.settings_overlay.open);
 
     // 回到甲公文并打开面板 + 全文缓存；让工作区有未落盘改动后删除当前公文目录模拟 flush 失败。
     fx.app.open_document_in_current_project(&fx.id(0)).expect("切回甲公文");

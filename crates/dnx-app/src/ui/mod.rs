@@ -31,12 +31,14 @@ pub mod history_panel;
 pub mod home;
 pub mod inspector;
 pub mod project_page;
+pub mod settings_panel;
 pub mod shell;
 pub mod sidebar;
 pub mod theme;
 
 use export::{ExportRequest, ExportUi, TemplateOption};
 use font_gate::FontSetupForm;
+pub use settings_panel::{SettingsOverlay, SettingsSection};
 use shell::ShellState;
 use sidebar::{ProjectWorkspace, SidebarState};
 use theme::{
@@ -137,7 +139,7 @@ pub struct DnxApp {
     pub editor_spec: Spec,
     /// 实时校验用的有效字体集（当前选中模板的 family 覆盖到全局字体集上）。
     pub editor_fonts: Option<FontSet>,
-    /// 设置抽屉里“模板库”子页的界面状态（S4.8 §3.3 §3.4）。
+    /// 设置悬浮面板“模板库”子页的界面状态（S4.8 §3.3 §3.4；S5.7 迁入悬浮面板）。
     pub templates_ui: inspector::TemplatesUi,
     /// 当前阶段。
     pub stage: AppStage,
@@ -149,6 +151,8 @@ pub struct DnxApp {
     pub project_page: project_page::ProjectPageState,
     /// 写作页界面状态（S5.5：左侧滑出面板、文档属性悬浮面板；S5.6：右侧历史栏与历史悬浮面板）。
     pub writing_ui: editor_screen::WritingUi,
+    /// 设置悬浮面板状态（S5.7：是否打开、当前子页、打开前所在屏幕）。
+    pub settings_overlay: settings_panel::SettingsOverlay,
     /// 可复用字体配置表单。
     pub font_form: FontSetupForm,
     /// 应用外壳状态。
@@ -165,7 +169,7 @@ pub struct DnxApp {
     pub editor: Option<EditorSession>,
     /// 当前项目的项目级属性草稿与自动保存（S4.5；`None` 表示未打开项目）。
     pub project_attrs: Option<ProjectAttrs>,
-    /// 设置页顶部的字体验证状态文字（每次打开常规设置子页或用“重新检查字体”时经 `load_fonts` 更新）。
+    /// 设置字体子页顶部的字体验证状态文字（每次进入字体子页或用“重新检查字体”时经 `load_fonts` 更新）。
     pub font_validation_status: String,
     /// 当前字体验证状态是否通过。
     pub font_validation_ok: bool,
@@ -179,8 +183,6 @@ pub struct DnxApp {
     pub pending_restore_backup: Option<PathBuf>,
     /// 下一帧弹出“从备份恢复”确认对话框。
     pending_backup_restore_confirm: bool,
-    /// 上一帧是否停在“设置 → 常规”子页（进入时刷新字体状态与表单，不每帧读字体文件）。
-    last_settings_general_open: Option<bool>,
     /// 编辑器界面侧状态（查找条、到点唤醒排程；用到 cpui `Waker`，故在 UI 层）。
     pub editor_ui: editor::EditorUi,
     /// 当前项目的版本库句柄（S4.6；`None` 表示未打开项目或版本库读不出）。
@@ -284,6 +286,7 @@ impl DnxApp {
             library: LibraryUi::default(),
             project_page: project_page::ProjectPageState::default(),
             writing_ui: editor_screen::WritingUi::default(),
+            settings_overlay: settings_panel::SettingsOverlay::default(),
             font_form,
             shell: ShellState::default(),
             sidebar_state: SidebarState::default(),
@@ -299,7 +302,6 @@ impl DnxApp {
             backup_error: None,
             pending_restore_backup: None,
             pending_backup_restore_confirm: false,
-            last_settings_general_open: None,
             editor_ui: editor::EditorUi::default(),
             repo: None,
             repo_error: None,
@@ -390,7 +392,7 @@ impl DnxApp {
         self.writing_ui.reset();
         self.repo = None;
         self.repo_error = None;
-        self.shell.drawer_open = false;
+        self.settings_overlay.close();
         self.history_ui.selected = None;
         self.history_ui.diff = None;
         self.history_ui.diff_error = None;
@@ -498,7 +500,7 @@ impl DnxApp {
         {
             self.writing_ui.reset();
             self.clear_history_selection();
-            self.shell.drawer_open = false;
+            self.settings_overlay.close();
             self.screen = Screen::Writing;
             self.history_dirty = true;
             Ok(())
@@ -742,7 +744,7 @@ impl DnxApp {
         }
         self.refresh_project_page_data();
         self.history_dirty = true;
-        self.shell.drawer_open = false;
+        self.settings_overlay.close();
         self.writing_ui.reset();
         self.clear_history_selection();
         self.library.error = None;
@@ -1409,14 +1411,14 @@ impl DnxApp {
         }
     }
 
-    /// 重新读取设置抽屉的模板库列表（打开子页与每次写盘 / 重命名 / 删除后调用，不缓存）。
+    /// 重新读取设置悬浮面板模板库子页的列表（打开子页与每次写盘 / 重命名 / 删除后调用，不缓存）。
     pub fn refresh_templates_library(&mut self) {
         self.templates_ui.items = crate::export::template_library_list(&self.template_dir);
         self.templates_ui.default_template = self.settings.default_template.clone();
         self.templates_ui.refreshed_once = true;
     }
 
-    /// 执行设置抽屉模板子页收集到的请求。
+    /// 执行设置悬浮面板模板库子页收集到的请求。
     fn handle_template_request(&mut self, request: inspector::TemplateRequest) {
         use inspector::TemplateRequest as R;
         match request {
@@ -1925,7 +1927,7 @@ impl DnxApp {
         }
     }
 
-    /// 设置抽屉字体表单保存成功后（S4.9 §3.1）：从磁盘重读 `FontSet`、刷新有效字体重叠缓存，
+    /// 设置悬浮面板字体表单保存成功后（S4.9 §3.1、S5.7 §3.4）：从磁盘重读 `FontSet`、刷新有效字体重叠缓存，
     /// 并强制编辑器草稿重算（缺字检查依赖字体集），已打开的公文无需重开。
     pub fn reload_fonts_after_settings_save(&mut self) {
         let loaded = load_font_config(&self.fonts_toml_path)
@@ -2072,6 +2074,159 @@ impl DnxApp {
             _ => {}
         }
     }
+    /// 打开设置悬浮面板并定位到指定子页（S5.7 §3.1）；记录当前屏幕作为返回屏幕。
+    ///
+    /// 不切换独立页面、不卸载当前屏幕；S5.8 的“去配置字体”入口可复用本方法传
+    /// [`SettingsSection::Fonts`]，齿轮入口传 [`SettingsSection::General`]。
+    pub fn open_settings_at(&mut self, section: SettingsSection) {
+        self.settings_overlay.open_at(section, self.screen);
+        self.enter_settings_section(section);
+    }
+
+    /// 打开设置悬浮面板（无参形式，默认常规子页）。
+    pub fn open_settings(&mut self) {
+        self.open_settings_at(SettingsSection::General);
+    }
+
+    /// 关闭设置悬浮面板：只关闭覆盖层，不改当前屏幕（底层未变时即回到 `return_screen`）。
+    pub fn close_settings(&mut self) {
+        self.settings_overlay.close();
+    }
+
+    /// 进入设置子页时的一次性重读（不每帧读盘）：
+    /// - 字体：重新检查字体验证状态并从 `fonts.toml` 重载表单实例（沿用原进入设置常规页的触发）；
+    /// - 模板库：重新读取模板列表（每次打开子页都读，不缓存）。
+    fn enter_settings_section(&mut self, section: SettingsSection) {
+        match section {
+            SettingsSection::Fonts => {
+                self.recheck_fonts_status();
+                self.font_form = FontSetupForm::from_config_file(&self.fonts_toml_path);
+            }
+            SettingsSection::Templates => {
+                self.templates_ui.refreshed_once = true;
+                self.refresh_templates_library();
+            }
+            SettingsSection::General | SettingsSection::VersionHistory | SettingsSection::About => {}
+        }
+    }
+
+    /// 渲染悬浮设置面板（仅面板打开时由 `shell::show_screen` 叠加在当前屏幕之后调用）。
+    pub(crate) fn show_settings_overlay(
+        &mut self,
+        ui: &mut Ui<'_>,
+        tokens: &theme::Tokens,
+    ) -> settings_panel::SettingsPanelOutcome {
+        let args = settings_panel::SettingsPanelArgs {
+            section: self.settings_overlay.section,
+            theme_pref: self.settings.theme,
+            font_form: &mut self.font_form,
+            fonts_toml: &self.fonts_toml_path,
+            font_status: &self.font_validation_status,
+            font_status_ok: self.font_validation_ok,
+            theme_save_warning: self.theme_save_warning.as_deref(),
+            backup_message: self.backup_message.as_deref(),
+            backup_error: self.backup_error.as_deref(),
+            has_project: self.workspace.is_some(),
+            templates: &mut self.templates_ui,
+        };
+        settings_panel::show_settings_panel(ui, args, tokens, self.ui_fonts)
+    }
+
+    /// 处理设置面板一帧的交互结果：主题持久化、字体重载 / 重查、备份文件对话框与关闭。
+    pub(crate) fn apply_settings_panel_outcome(
+        &mut self,
+        ui: &mut Ui<'_>,
+        outcome: settings_panel::SettingsPanelOutcome,
+    ) {
+        if outcome.close_clicked || outcome.scrim_clicked {
+            self.settings_overlay.close();
+        }
+        if let Some(next) = outcome.section_changed
+            && next != self.settings_overlay.section
+        {
+            self.settings_overlay.section = next;
+            self.enter_settings_section(next);
+        }
+        if let Some(next) = outcome.theme_changed {
+            self.persist_theme(next);
+        }
+        if outcome.font_saved {
+            self.reload_fonts_after_settings_save();
+        }
+        if outcome.recheck_fonts_requested {
+            self.recheck_fonts_status();
+        }
+        if outcome.export_backup_clicked {
+            self.backup_message = None;
+            self.backup_error = None;
+            ui.show_file_dialog(
+                inspector::BACKUP_EXPORT_SAVE_KEY,
+                FileDialog::save_file()
+                    .title("导出项目属性备份")
+                    .file_name("属性备份.toml")
+                    .filter("TOML 属性备份", &["toml"]),
+            );
+        }
+        if outcome.restore_backup_clicked {
+            self.backup_message = None;
+            self.backup_error = None;
+            ui.show_file_dialog(
+                inspector::BACKUP_OPEN_FILE_KEY,
+                FileDialog::open_file()
+                    .title("选择要恢复的属性备份")
+                    .filter("TOML 属性备份", &["toml"]),
+            );
+        }
+    }
+
+    /// 每帧统一处理模板库与属性备份的请求、文件对话框结果与模态对话框（所有屏幕共用，
+    /// 面板关闭时也不丢失写作页回调）。对话框通过 cpui 的模态层绘制，位于设置面板之上。
+    pub(crate) fn process_settings_requests(&mut self, ui: &mut Ui<'_>, tokens: &theme::Tokens) {
+        if let Some(paths) = ui.file_dialog_result(inspector::BACKUP_EXPORT_SAVE_KEY)
+            && let Some(target) = paths.first()
+        {
+            self.handle_backup_export_save_result(target);
+        }
+        if let Some(paths) = ui.file_dialog_result(inspector::BACKUP_OPEN_FILE_KEY)
+            && let Some(selected) = paths.first()
+        {
+            self.handle_backup_open_result(selected);
+        }
+        for request in std::mem::take(&mut self.templates_ui.requests) {
+            self.handle_template_request(request);
+        }
+        inspector::show_template_dialogs(ui, &mut self.templates_ui, tokens);
+
+        if self.pending_backup_restore_confirm {
+            self.pending_backup_restore_confirm = false;
+            ui.open_dialog(inspector::BACKUP_RESTORE_CONFIRM_KEY);
+        }
+        if self.pending_restore_backup.is_some()
+            && ui.is_dialog_open(inspector::BACKUP_RESTORE_CONFIRM_KEY)
+        {
+            let confirmed = ui
+                .alert_dialog(
+                    inspector::BACKUP_RESTORE_CONFIRM_KEY,
+                    "从备份恢复项目属性？",
+                )
+                .description(
+                    "将覆盖项目属性与全部公文的属性；正文、资源与版本历史不受影响。未保存的属性草稿会被丢弃。",
+                )
+                .confirm("确认恢复")
+                .cancel("取消")
+                .danger()
+                .confirmed();
+            if confirmed {
+                self.confirm_restore_backup();
+            }
+            if !ui.is_dialog_open(inspector::BACKUP_RESTORE_CONFIRM_KEY) {
+                self.pending_restore_backup = None;
+            }
+        } else if self.pending_restore_backup.is_some() {
+            self.pending_restore_backup = None;
+        }
+    }
+
     /// 渲染首页项目库（S5.3 §3.2）：界面结果转交导航/编排方法，并处理首页的文件对话框回调。
     pub(crate) fn show_home_screen(&mut self, ui: &mut Ui<'_>, tokens: &theme::Tokens) {
         let outcome = home::show_home(ui, &mut self.library, tokens, self.ui_fonts);
@@ -2103,6 +2258,9 @@ impl DnxApp {
             self.library.pending_new_project_parent = Some(dir.clone());
             self.library.new_project_name.clear();
             self.library.new_project_error = None;
+        }
+        if outcome.settings_clicked {
+            self.open_settings_at(SettingsSection::General);
         }
     }
 
@@ -2153,6 +2311,9 @@ impl DnxApp {
             if outcome.settings_clicked {
                 self.project_page.settings_open = true;
                 self.project_page.settings_error = None;
+            }
+            if outcome.global_settings_clicked {
+                self.open_settings_at(SettingsSection::General);
             }
             if outcome.close_settings_clicked {
                 match self.flush() {
@@ -2225,7 +2386,7 @@ impl DnxApp {
     }
 
     /// 渲染写作页（S5.5 C 方向写作页外框：窄图标栏、写作顶栏、纸面编辑区、左侧滑出、
-    /// 文档属性悬浮面板；旧右侧抽屉只暂留历史/设置）。
+    /// 文档属性悬浮面板；S5.6 历史栏与历史面板；S5.7 设置由全局悬浮面板承载）。
     pub(crate) fn show_writing_screen(&mut self, ui: &mut Ui<'_>, tokens: &theme::Tokens) {
         let ui_fonts = self.ui_fonts;
         // 离开写作页或重置后，若属性对话框还留着上一轮的打开状态则先关闭。
@@ -2247,21 +2408,6 @@ impl DnxApp {
             }
             return;
         }
-        if self.shell.drawer_open
-            && self.shell.drawer_tab == shell::DrawerTab::Settings
-            && self.shell.settings_subtab == shell::SettingsSubtab::General
-            && self.last_settings_general_open != Some(true)
-        {
-            self.recheck_fonts_status();
-            self.templates_ui.refreshed_once = true;
-            self.refresh_templates_library();
-            self.font_form = FontSetupForm::from_config_file(&self.fonts_toml_path);
-        }
-        self.last_settings_general_open = Some(
-            self.shell.drawer_open
-                && self.shell.drawer_tab == shell::DrawerTab::Settings
-                && self.shell.settings_subtab == shell::SettingsSubtab::General,
-        );
         self.tick_autosave();
         if self.history_dirty {
             self.refresh_history();
@@ -2269,19 +2415,11 @@ impl DnxApp {
         let (commit_enabled, commit_blocked_reason) = self.commit_button_state();
         let workspace_dirty = self.workspace_dirty();
         let export_enabled = self.editor.is_some();
-        let has_project = self.workspace.is_some();
-        let custom_template_count = self
-            .templates_ui
-            .items
-            .iter()
-            .filter(|i| !i.choice.is_builtin())
-            .count();
         let outcome = editor_screen::show_editor_screen(
             ui,
             editor_screen::EditorScreenArgs {
                 writing: &mut self.writing_ui,
-                state: &mut self.shell,
-                theme_pref: self.settings.theme,
+                state: &self.shell,
                 ui_fonts,
                 workspace: &mut self.workspace,
                 sidebar: &mut self.sidebar_state,
@@ -2295,26 +2433,14 @@ impl DnxApp {
                 commit_blocked_reason: commit_blocked_reason.clone(),
                 workspace_dirty,
                 export_enabled,
-                templates: &mut self.templates_ui,
-                font_form: &mut self.font_form,
-                fonts_toml: &self.fonts_toml_path,
-                font_status: &self.font_validation_status,
-                font_status_ok: self.font_validation_ok,
-                theme_save_warning: self.theme_save_warning.as_deref(),
-                backup_message: self.backup_message.as_deref(),
-                backup_error: self.backup_error.as_deref(),
-                has_project,
-                custom_template_count,
+                settings_open: self.settings_overlay.open,
             },
             tokens,
         );
         if outcome.back_clicked {
             let left = self.back_to_project();
-            if left.is_ok() {
-                self.shell.drawer_open = false;
-                if ui.is_dialog_open(editor_screen::META_PANEL_KEY) {
-                    ui.close_dialog(editor_screen::META_PANEL_KEY);
-                }
+            if left.is_ok() && ui.is_dialog_open(editor_screen::META_PANEL_KEY) {
+                ui.close_dialog(editor_screen::META_PANEL_KEY);
             }
         }
         if let Some(doc_id) = outcome.doc_clicked.clone() {
@@ -2322,79 +2448,8 @@ impl DnxApp {
                 self.writing_ui.left_panel = None;
             }
         }
-        if let Some(next) = outcome.theme_changed {
-            self.persist_theme(next);
-        }
-        if outcome.font_saved {
-            self.reload_fonts_after_settings_save();
-        }
-        if outcome.recheck_fonts_clicked {
-            self.recheck_fonts_status();
-        }
-        if outcome.backup_export_clicked {
-            self.backup_message = None;
-            self.backup_error = None;
-            ui.show_file_dialog(
-                inspector::BACKUP_EXPORT_SAVE_KEY,
-                FileDialog::save_file()
-                    .title("导出项目属性备份")
-                    .file_name("属性备份.toml")
-                    .filter("TOML 属性备份", &["toml"]),
-            );
-        }
-        if outcome.backup_restore_clicked {
-            self.backup_message = None;
-            self.backup_error = None;
-            ui.show_file_dialog(
-                inspector::BACKUP_OPEN_FILE_KEY,
-                FileDialog::open_file()
-                    .title("选择要恢复的属性备份")
-                    .filter("TOML 属性备份", &["toml"]),
-            );
-        }
-        if let Some(paths) = ui.file_dialog_result(inspector::BACKUP_EXPORT_SAVE_KEY)
-            && let Some(target) = paths.first()
-        {
-            self.handle_backup_export_save_result(target);
-        }
-        if let Some(paths) = ui.file_dialog_result(inspector::BACKUP_OPEN_FILE_KEY)
-            && let Some(selected) = paths.first()
-        {
-            self.handle_backup_open_result(selected);
-        }
-        for request in std::mem::take(&mut self.templates_ui.requests) {
-            self.handle_template_request(request);
-        }
-        inspector::show_template_dialogs(ui, &mut self.templates_ui, tokens);
-
-        if self.pending_backup_restore_confirm {
-            self.pending_backup_restore_confirm = false;
-            ui.open_dialog(inspector::BACKUP_RESTORE_CONFIRM_KEY);
-        }
-        if let Some(pending) = self.pending_restore_backup.clone()
-            && ui.is_dialog_open(inspector::BACKUP_RESTORE_CONFIRM_KEY)
-        {
-            let confirmed = ui
-                .alert_dialog(
-                    inspector::BACKUP_RESTORE_CONFIRM_KEY,
-                    "从备份恢复项目属性？",
-                )
-                .description(
-                    "将覆盖项目属性与全部公文的属性；正文、资源与版本历史不受影响。未保存的属性草稿会被丢弃。",
-                )
-                .confirm("确认恢复")
-                .cancel("取消")
-                .danger()
-                .confirmed();
-            if confirmed {
-                self.confirm_restore_backup();
-            }
-            if !ui.is_dialog_open(inspector::BACKUP_RESTORE_CONFIRM_KEY) {
-                self.pending_restore_backup = None;
-            }
-            let _ = pending;
-        } else if self.pending_restore_backup.is_some() {
-            self.pending_restore_backup = None;
+        if outcome.open_settings_clicked {
+            self.open_settings_at(SettingsSection::General);
         }
         if outcome.commit_clicked {
             ui.open_dialog(inspector::COMMIT_DIALOG_KEY);
