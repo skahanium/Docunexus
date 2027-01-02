@@ -1,4 +1,4 @@
-//! S4.1 离屏集成测试：字体门禁（C-64）、外壳渲染、主题切换持久化、令牌唯一色值来源。
+//! S4.1 离屏集成测试：无字体门禁启动（S5.8 起）、外壳渲染、主题切换持久化、令牌唯一色值来源。
 //!
 //! 文字定位用 `Context::accessibility()` 的可访问性节点（文本在 `value()` 或 `label()`），
 //! 再按节点的逻辑矩形检查像素：既证明文字渲染出来，也证明它与底色对比清晰。
@@ -187,7 +187,7 @@ fn click_at(ctx: &mut Context, target: &mut Offscreen, app: &mut DnxApp, x: f32,
 }
 
 #[test]
-fn missing_fonts_config_enters_home_with_badge_and_no_font_gate() {
+fn missing_fonts_config_enters_home_with_badge_without_gate() {
     let dir = TempDir::new("no-fonts");
     let mut app = DnxApp::new(dir.join("ui.toml"), dir.join("fonts.toml"), dir.join("templates"));
     assert_eq!(app.screen, Screen::Home, "S5.8：无字体配置仍直接进入首页");
@@ -214,7 +214,7 @@ fn missing_fonts_config_enters_home_with_badge_and_no_font_gate() {
 }
 
 #[test]
-fn valid_fonts_config_renders_shell_directly_without_font_gate() {
+fn valid_fonts_config_renders_shell_directly_without_gate() {
     let dir = TempDir::new("valid-fonts");
     let font_path = pick_system_cjk_font();
     let (fonts_toml, _) = valid_fonts_config(&dir, &font_path);

@@ -109,17 +109,11 @@ pub const LIST_ROW_HEIGHT: f32 = 32.0;
 /// 写作页底部状态栏高度 28（沿用 S4 外壳状态栏高度）。
 pub const STATUS_BAR_HEIGHT: f32 = 28.0;
 
-/// 左侧栏宽度 240（S4 旧布局过渡期兼容保留；新页面改用 C 布局常量）。
-pub const SIDEBAR_WIDTH: f32 = 240.0;
-/// 右侧抽屉宽度 360（旧布局过渡期兼容保留；S5.7 起设置迁到悬浮面板）。
-pub const DRAWER_WIDTH: f32 = 360.0;
-/// 顶栏高度 44（旧布局过渡期兼容保留；C 方向用 56 / 48）。
-pub const TOPBAR_HEIGHT: f32 = 44.0;
 /// 按钮与输入框高度 32。
 pub const CONTROL_HEIGHT: f32 = 32.0;
 /// 查找条高度 36。
 pub const FIND_BAR_HEIGHT: f32 = 36.0;
-/// 旧列表行高度 28（过渡期兼容保留；C 方向列表行 32）。
+/// 紧凑列表行高度 28（cpui 主题行高与写作页左侧滑出面板的公文 / 大纲行沿用）。
 pub const ROW_HEIGHT: f32 = 28.0;
 /// 按钮 / 输入框 / 标签圆角 4。
 pub const RADIUS_SM: f32 = 4.0;
@@ -852,10 +846,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_layout_constants_remain_available() {
-        assert_eq!(SIDEBAR_WIDTH, 240.0);
-        assert_eq!(DRAWER_WIDTH, 360.0);
-        assert_eq!(TOPBAR_HEIGHT, 44.0);
+    fn layout_constants_remain_available() {
         assert_eq!(ROW_HEIGHT, 28.0);
         assert_eq!(LIST_ROW_HEIGHT, 32.0);
         assert_eq!(STATUS_BAR_HEIGHT, 28.0);
